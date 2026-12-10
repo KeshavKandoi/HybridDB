@@ -122,10 +122,10 @@ wait "$writer_two"
 check '200|200' 'SELECT count(*), count(DISTINCT ctid) FROM concurrent_ids'
 
 expect_error "INSERT INTO hybrid_users VALUES (7, repeat('x', 20000), 'oversized')" 'tuple is too large'
-expect_error 'CREATE INDEX ON hybrid_users (id)' 'indexes are not supported'
+expect_error 'CREATE INDEX ON hybrid_users USING hash (id)' 'require non-concurrent B-tree'
 expect_error 'UPDATE hybrid_users SET name = name WHERE id = 1' 'UPDATE is not supported'
 expect_error 'DELETE FROM hybrid_users WHERE id = 1' 'DELETE is not supported'
-expect_error 'VACUUM hybrid_users' 'VACUUM is not supported'
+
 
 sql <<'SQL'
 CREATE TABLE bulk_lsm (id int, payload text) USING lsm;
@@ -192,6 +192,62 @@ grep -q 'redo starts at' "$scratch/server.log"
 check '1,4,5,6' "SELECT string_agg(id::text, ',' ORDER BY id) FROM hybrid_users"
 check 10000 'SELECT count(*) FROM bulk_lsm'
 check '200|200' 'SELECT count(*), count(DISTINCT ctid) FROM concurrent_ids'
+check 1 "SELECT id FROM hybrid_users WHERE ctid = '(0,1)'"
+check 0 "SELECT count(*) FROM hybrid_users WHERE ctid = '(0,2)'"
+check 0 "SELECT count(*) FROM hybrid_users WHERE ctid = '(1000,1)'"
+sql -c 'CREATE TABLE lsm_freeze (id int, payload text) USING lsm' >/dev/null
+freeze_before=$(sql -Atc "SELECT relfrozenxid FROM pg_class WHERE oid = 'lsm_freeze'::regclass")
+sql -c "INSERT INTO lsm_freeze VALUES (1, 'committed')"
+sql -c "BEGIN; INSERT INTO lsm_freeze VALUES (2, 'aborted-vacuum-payload'); ROLLBACK"
+
+sql >"$scratch/vacuum-reader.log" 2>&1 <<SQL &
+BEGIN ISOLATION LEVEL REPEATABLE READ;
+SELECT * FROM lsm_freeze;
+\! touch '$scratch/vacuum-reader-ready'
+\! while [ ! -f '$scratch/vacuum-reader-release' ]; do sleep 0.025; done
+COMMIT;
+SQL
+reader=$!
+wait_file "$scratch/vacuum-reader-ready"
+sql -c 'VACUUM (FREEZE, VERBOSE) lsm_freeze' >/dev/null
+check "$freeze_before" "SELECT relfrozenxid FROM pg_class WHERE oid = 'lsm_freeze'::regclass"
+touch "$scratch/vacuum-reader-release"
+wait "$reader"
+
+if pg_config --configure | grep -q -- '--enable-injection-points'; then
+    sql -c "SELECT injection_points_attach('lsm-vacuum-after-rewrite', 'wait')" >/dev/null
+    PGAPPNAME=lsm_vacuum_crash sql -c 'VACUUM (FREEZE) lsm_freeze' >"$scratch/vacuum-crash.log" 2>&1 &
+    writer=$!
+    ready=f
+    for attempt in {1..200}; do
+        ready=$(sql -Atc "SELECT EXISTS (SELECT FROM pg_stat_activity
+                            WHERE application_name = 'lsm_vacuum_crash'
+                              AND wait_event = 'lsm-vacuum-after-rewrite')")
+        if [ "$ready" = t ]; then break; fi
+        sleep 0.025
+    done
+    test "$ready" = t
+    sql -c 'INSERT INTO wal_barrier VALUES (2)' >/dev/null
+    pg_ctl -w -m immediate stop >/dev/null
+    if wait "$writer"; then
+        echo 'Expected immediate shutdown to interrupt vacuum' >&2
+        exit 1
+    fi
+    start
+    check "$freeze_before" "SELECT relfrozenxid FROM pg_class WHERE oid = 'lsm_freeze'::regclass"
+    check 1 'SELECT id FROM lsm_freeze'
+fi
+
+sql -c 'VACUUM (FREEZE, ANALYZE) lsm_freeze'
+check t "SELECT relfrozenxid::text <> '$freeze_before' AND reltuples = 1
+         FROM pg_class WHERE oid = 'lsm_freeze'::regclass"
+check 1 "SELECT id FROM lsm_freeze WHERE ctid = '(0,1)'"
+check 0 "SELECT count(*) FROM lsm_freeze WHERE ctid = '(0,2)'"
+sql -c 'CHECKPOINT' >/dev/null
+check 0 "SELECT position('aborted-vacuum-payload'::bytea IN
+         pg_read_binary_file(pg_relation_filepath('lsm_freeze')))"
+sql -c "INSERT INTO lsm_freeze VALUES (3, 'after vacuum')"
+check '(0,3)' 'SELECT ctid FROM lsm_freeze WHERE id = 3'
 sql -Atc 'SELECT id, ctid FROM hybrid_users ORDER BY id' | diff - "$scratch/tids"
 sql -c "INSERT INTO hybrid_users VALUES (9, 'After restart', 'restart@example.test')" >/dev/null
 check 5 'SELECT count(DISTINCT ctid) FROM hybrid_users'

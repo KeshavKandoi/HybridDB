@@ -15,6 +15,7 @@
 #include "access/lsm_block.h"
 #include "access/lsm_run.h"
 #include "access/xact.h"
+#include "miscadmin.h"
 #include "port/pg_crc32c.h"
 #include "storage/bufmgr.h"
 #include "storage/lmgr.h"
@@ -311,4 +312,123 @@ LsmRunLastKey(Relation rel)
 		return run.fences[run.nblocks - 1].last;
 	}
 	return 0;
+}
+
+/*
+ * The published runs of a SQL relation are in increasing key order. Every
+ * nonzero page points back to its manifest, allowing bisection over physical
+ * blocks without an auxiliary directory or a per-backend reconstruction.
+ * Blank pages from interrupted extension are ignored.
+ */
+bool
+LsmRunFind(Relation rel, uint64 key, LsmRun *run, LsmRunLookupStats *stats)
+{
+	BlockNumber limit = RelationGetNumberOfBlocks(rel);
+	BlockNumber lo = 0;
+	BlockNumber hi = limit;
+
+	while (lo < hi)
+	{
+		BlockNumber probe = lo + (hi - lo) / 2;
+		BlockNumber block = probe;
+		BlockNumber manifest = InvalidBlockNumber;
+		BlockNumber next;
+
+		for (;;)
+		{
+			Buffer		buffer;
+			const LsmRunPageHeader *header;
+
+			CHECK_FOR_INTERRUPTS();
+			buffer = ReadBuffer(rel, block);
+			stats->probe_pages++;
+			LockBuffer(buffer, BUFFER_LOCK_SHARE);
+			if (!PageIsNew(BufferGetPage(buffer)))
+			{
+				header = lsm_run_header(BufferGetPage(buffer));
+				if (header->ordinal > LSM_RUN_MAX_BLOCKS || header->ordinal > block)
+					lsm_run_corrupt(rel, block);
+				manifest = block - header->ordinal;
+				lsm_run_check_page(rel, buffer, manifest, header->ordinal);
+			}
+			UnlockReleaseBuffer(buffer);
+			if (BlockNumberIsValid(manifest) || block == lo)
+				break;
+			block--;
+		}
+
+		if (!BlockNumberIsValid(manifest))
+		{
+			lo = probe + 1;
+			continue;
+		}
+
+		next = manifest;
+		stats->manifests++;
+		if (!LsmRunNext(rel, limit, &next, run))
+		{
+			/* The sampled relation size can cut off a concurrent append. */
+			hi = manifest;
+			continue;
+		}
+		if (run->manifest != manifest || next <= block)
+			lsm_run_corrupt(rel, block);
+
+		if (key < run->fences[0].first)
+			hi = manifest;
+		else if (key > run->fences[run->nblocks - 1].last)
+			lo = Max(next, probe + 1);
+		else
+			return true;
+	}
+
+	return false;
+}
+
+/* Inspect a pinned page returned by ANALYZE's physical block sampler. */
+bool
+LsmRunSampleBuffer(Relation rel, Buffer buffer, char *bytes)
+{
+	BlockNumber block = BufferGetBlockNumber(buffer);
+	const LsmRunPageHeader *header;
+	bool		found = false;
+
+	LockBuffer(buffer, BUFFER_LOCK_SHARE);
+	if (!PageIsNew(BufferGetPage(buffer)))
+	{
+		header = lsm_run_header(BufferGetPage(buffer));
+		if (header->ordinal > LSM_RUN_MAX_BLOCKS || header->ordinal > block)
+			lsm_run_corrupt(rel, block);
+		header = lsm_run_check_page(rel, buffer, block - header->ordinal,
+									header->ordinal);
+		if (header->ordinal != 0)
+		{
+			memcpy(bytes, header + 1, LSM_RUN_BLOCK_BYTES);
+			found = true;
+		}
+	}
+	UnlockReleaseBuffer(buffer);
+	return found;
+}
+
+/*
+ * VACUUM holds AccessExclusiveLock. The original fences remain as durable
+ * allocated-key bounds, even when an entire data block becomes empty.
+ */
+void
+LsmRunRewriteBlock(Relation rel, const LsmRun *run, uint32 ordinal,
+				   const char *bytes)
+{
+	GenericXLogState *state = GenericXLogStart(rel);
+	Buffer		buffer = ReadBuffer(rel, run->manifest + ordinal + 1);
+	Page		image;
+
+	LockBuffer(buffer, BUFFER_LOCK_EXCLUSIVE);
+	lsm_run_check_page(rel, buffer, run->manifest, ordinal + 1);
+	image = GenericXLogRegisterBuffer(state, buffer, GENERIC_XLOG_FULL_IMAGE);
+	lsm_run_write_page(image, RelationGetRelid(rel), run->manifest, ordinal + 1,
+					   bytes, LSM_RUN_BLOCK_BYTES);
+	GenericXLogFinish(state);
+	INJECTION_POINT("lsm-vacuum-after-rewrite");
+	UnlockReleaseBuffer(buffer);
 }
