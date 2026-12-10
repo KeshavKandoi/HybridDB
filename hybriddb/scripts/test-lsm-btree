@@ -109,7 +109,18 @@ for query in     'SELECT * FROM users WHERE id = 4200'     "SELECT * FROM users 
 done
 PGOPTIONS='-c enable_seqscan=off -c client_min_messages=debug2' \
     sql -Atc 'SELECT id FROM users WHERE id = 4200' >"$scratch/lookup.log" 2>&1
-grep -E 'LSM lookup: .*1 data block, 1 records' "$scratch/lookup.log"
+grep -E 'LSM lookup: .*1 data blocks?, 1 records' "$scratch/lookup.log"
+for direction in ASC DESC; do
+    PGOPTIONS='-c enable_seqscan=off -c client_min_messages=debug2' \
+        sql -Atc "SELECT id FROM users WHERE id BETWEEN 4100 AND 4199 ORDER BY id $direction" \
+        >"$scratch/range.out" 2>"$scratch/range.log"
+    test "$(wc -l <"$scratch/range.out")" -eq 100
+    awk '/LSM lookup:/ { manifests += $7; blocks += $9; records += $12 }
+         END { print "Range:", manifests, "manifest probes,", blocks, "block reads,", records, "records";
+               exit !(records == 100 && manifests > 0 && manifests < 100 &&
+                      blocks > 0 && blocks < 100) }' "$scratch/range.log"
+done
+
 
 unique_race 10002 COMMIT
 unique_race 10003 ROLLBACK
@@ -153,4 +164,36 @@ if pg_config --configure | grep -q -- '--enable-injection-points'; then
     sql -c "BEGIN; INSERT INTO users VALUES (10006, 'retry', 'unpublished@example.test'); ROLLBACK"
 fi
 
+# A post-insert wait occurs after native index maintenance, before commit.
+sql -c 'CREATE TABLE lsm_commit_barrier (id int)' >/dev/null
+sql >"$scratch/precommit-crash.log" 2>&1 <<SQL &
+BEGIN;
+INSERT INTO users VALUES (10007, 'precommit', 'precommit@example.test');
+\! touch '$scratch/precommit-ready'
+SELECT pg_sleep(60);
+COMMIT;
+SQL
+writer=$!
+wait_file "$scratch/precommit-ready"
+sql -c 'INSERT INTO lsm_commit_barrier VALUES (1)' >/dev/null
+pg_ctl -w -m immediate stop >/dev/null
+if wait "$writer"; then
+    echo 'Expected uncommitted indexed insert to be interrupted' >&2
+    exit 1
+fi
+start
+PGOPTIONS='-c enable_seqscan=off' check 0 "SELECT count(*) FROM users WHERE email = 'precommit@example.test'"
+check 0 'SELECT count(*) FROM users WHERE id = 10007'
+sql -c "INSERT INTO users VALUES (10007, 'retried', 'precommit@example.test')"
+
+# Async commit may survive the crash or be lost. Heap and index visibility
+# must agree either way. A later sync commit makes preceding WAL durable.
+PGOPTIONS='-c synchronous_commit=off' sql -c     "INSERT INTO users VALUES (10008, 'async durable', 'async-durable@example.test')"
+sql -c 'INSERT INTO lsm_commit_barrier VALUES (2)' >/dev/null
+PGOPTIONS='-c synchronous_commit=off' sql -c     "INSERT INTO users VALUES (10009, 'async pending', 'async-pending@example.test')"
+pg_ctl -w -m immediate stop >/dev/null
+start
+PGOPTIONS='-c enable_seqscan=off' check 10008 "SELECT id FROM users WHERE email = 'async-durable@example.test'"
+async_rows=$(PGOPTIONS='-c enable_indexscan=off' sql -Atc "SELECT count(*) FROM users WHERE id = 10009")
+PGOPTIONS='-c enable_seqscan=off' check "$async_rows" "SELECT count(*) FROM users WHERE email = 'async-pending@example.test'"
 echo 'Native B-tree plans, MVCC uniqueness, vacuum and crash recovery passed'
