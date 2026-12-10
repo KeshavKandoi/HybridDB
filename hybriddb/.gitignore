@@ -1,0 +1,4 @@
+/data/
+/results/*
+!/results/baseline.md
+__pycache__/
