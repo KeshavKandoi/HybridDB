@@ -1,4 +1,5 @@
 /data/
 /results/*
 !/results/baseline.md
+!/results/phase4.md
 __pycache__/

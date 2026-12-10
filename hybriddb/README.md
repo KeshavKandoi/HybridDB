@@ -4,7 +4,8 @@ HybridDB is an experimental PostgreSQL 17 kernel project. The current
 implementation includes a reproducible PostgreSQL baseline and C primitives
 for an LSM MemTable, immutable sorted data blocks, and WAL-managed
 relation runs. The built-in `lsm` table access method supports permanent
-insert-only tables with MVCC snapshots. PostgreSQL's upstream
+insert-only tables with MVCC snapshots, synchronous B-tree indexes, VACUUM
+and ANALYZE. PostgreSQL's upstream
 README, HISTORY, copyright and license are retained at the repository root.
 
 ## Build and test the pinned baseline
@@ -74,13 +75,16 @@ require their original binaries.
 
 ```sql
 CREATE TABLE hybrid_users (
-    id bigint NOT NULL,
+    id bigint PRIMARY KEY,
     name text NOT NULL,
     email text NOT NULL
 ) USING lsm;
 
+CREATE INDEX hybrid_users_name_idx ON hybrid_users USING btree (name);
+CREATE UNIQUE INDEX hybrid_users_email_idx ON hybrid_users USING btree (email);
 INSERT INTO hybrid_users VALUES (1, 'Alice', 'alice@example.test');
-SELECT ctid, * FROM hybrid_users;
+SELECT ctid, * FROM hybrid_users WHERE id = 1;
+EXPLAIN (ANALYZE, BUFFERS) SELECT * FROM hybrid_users WHERE email = 'alice@example.test';
 ```
 
 For a disposable ARM64 cluster with assertions and crash injection enabled:
@@ -93,6 +97,18 @@ docker run --pull=never --rm --network none --platform linux/arm64 \
             /repo/hybriddb/scripts/test-lsm-sql'
 ```
 
-The SQL test includes COPY and heap differential checks at 10,000 rows,
-concurrent transactions, and immediate shutdown recovery. The current LSM
-path has no vacuum or XID freezing, so use a disposable research cluster.
+Also run `/repo/hybriddb/scripts/test-lsm-btree` in the same assertion-enabled
+image to test native B-tree plans, concurrent uniqueness conflicts, vacuum,
+and indexed recovery. The SQL test includes COPY and heap differential
+checks at 10,000 rows, concurrent transactions, and immediate shutdown
+recovery. Use a disposable research cluster. LSM vacuum skips a relation
+when an exclusive lock is unavailable.
+
+Use the same insert-only benchmark profile for both services:
+
+```sh
+HYBRIDDB_INSERT_ONLY=1 HYBRIDDB_WARMUP=1 hybriddb/scripts/benchmark baseline 10000 5 4
+HYBRIDDB_INSERT_ONLY=1 HYBRIDDB_WARMUP=1 hybriddb/scripts/benchmark modified 10000 5 4
+```
+
+See the [Phase 4 benchmark report](results/phase4.md) for the measured heap and LSM comparison.
