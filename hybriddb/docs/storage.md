@@ -114,20 +114,56 @@ writes. The recovery test uses a dedicated fixture relation to exercise
 PostgreSQL file creation, truncation and deletion. Its test-only C
 functions inspect physical records inside a disposable cluster.
 
+## Logical lookup and B-tree access
+
+The relation's allocated key ranges are monotonically ordered. Every run
+page points to its manifest, so lookup can bisect physical block numbers,
+compare manifest fences, and narrow to one candidate data block. The
+block's directory then binary-searches the key. This takes logarithmic
+manifest probes on ordinary append histories, plus probes to skip any
+zero-filled extension gaps. There is constant lookup state, no auxiliary
+row copy, and no per-backend manifest cache to invalidate. `DEBUG2` reports
+probe pages, manifest consultations, data-block reads and matching records.
+`EXPLAIN (ANALYZE, BUFFERS)` reports the actual buffer accesses.
+
+Native B-tree entries store the logical IDs as PostgreSQL TIDs. Inserts
+publish the LSM run before PostgreSQL synchronously maintains its indexes.
+B-tree fetches apply the requested snapshot after resolving the TID.
+`SnapshotDirty` reports an in-progress inserting XID so B-tree uniqueness
+checks can wait and retry after commit or abort. Ordinary builds exclude
+writers and use `SnapshotSelf` to include committed rows outside the
+building transaction's MVCC snapshot and that transaction's own inserts.
+The planner suppresses index-only scans. Bitmap scans stay disabled
+through the Table AM's callback capabilities.
+
+## Vacuum and ANALYZE
+
+VACUUM conditionally acquires an exclusive relation lock and skips busy
+relations. It freezes committed XIDs older than PostgreSQL's oldest
+nonremovable XID and discards aborted tuples older than that cutoff. It
+rebuilds individual data blocks in place with Generic WAL. The manifest
+retains the original allocation fences, even on an empty block, so removing
+aborted rows cannot reuse IDs. Vacuum flushes those rewrites before advancing
+the catalog horizons and removes orphaned TIDs through native B-tree vacuum.
+A crash can interrupt the page rewrites or index cleanup. Rewrites completed
+before the crash stay valid, and later vacuum can remove orphaned entries.
+An index lookup treats a missing record as invisible. ANALYZE samples data
+pages and reports visible and dead tuple estimates.
+
+The exclusive lock means a reader holding the relation open causes VACUUM
+to skip it. Autovacuum uses the same try-lock behavior. Removed records no
+longer occupy space within their data blocks. File size does not shrink
+because compaction and block reuse are pending.
+
 ## Remaining storage contracts
 
-- Vacuum and freezing need a safe rewrite or equivalent immutable metadata
-  so old XIDs can be frozen and aborted rows removed. LSM tables retain
-  their initial frozen horizon. This limits long-running experimental
-  clusters and keeps PostgreSQL from discarding transaction status needed
-  by surviving tuples.
-- Stable IDs need efficient lookup across runs and index lifetime rules.
-  B-tree uniqueness checks need `SnapshotDirty` and must report conflicting
-  transactions. Attaching indexes is disabled until those contracts work.
-- UPDATE, DELETE and row locks need version chains or tombstones with
-  snapshot-aware reclamation. Compaction needs atomic manifest generations
-  and reader pins on retired generations.
-- Parallel and backward scans, Serializable isolation, logical decoding,
-  external TOAST, temporary and unlogged LSM tables, ANALYZE and VACUUM
-  remain unsupported. On the default 8 KiB block size, serialized tuples
-  are limited to 8,096 bytes.
+Concurrent and parallel index builds, index-only scans, bitmap scans,
+non-B-tree indexes, speculative insertion and ON CONFLICT remain disabled.
+UPDATE, DELETE and row locking need version chains or tombstones with
+snapshot-aware reclamation. Compaction needs publication of manifest
+generations and must preserve the logical ID high-water mark. Hot-standby
+reads are disabled until vacuum can publish standby snapshot-conflict
+horizons. Parallel and backward sequential scans, Serializable isolation,
+logical decoding, external TOAST, and temporary and unlogged LSM tables
+remain unsupported. The maximum serialized tuple is 8,096 bytes on an
+8 KiB page. LSM insertion and vacuum require `wal_level=replica`.

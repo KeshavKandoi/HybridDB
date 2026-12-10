@@ -1,0 +1,156 @@
+#!/usr/bin/env bash
+set -euo pipefail
+scratch=$(mktemp -d)
+export PGDATA="$scratch/data" PGHOST="$scratch"
+cleanup() {
+    local status=$?
+    pg_ctl -w -m immediate stop >/dev/null 2>&1 || true
+    if [ "$status" -ne 0 ]; then
+        for log in "$scratch"/*.log; do
+            [ ! -f "$log" ] || tail -80 "$log" >&2
+        done
+    fi
+    rm -rf -- "$scratch"
+}
+trap cleanup EXIT
+initdb --no-sync --data-checksums --locale=C --auth=trust >/dev/null
+start() {
+    pg_ctl -w -l "$scratch/server.log" \
+        -o "-k $PGHOST -c listen_addresses='' -c autovacuum=off" start >/dev/null
+}
+sql() {
+    psql -X -v ON_ERROR_STOP=1 -d postgres "$@"
+}
+check() {
+    local expected=$1 query=$2 actual
+    actual=$(sql -Atc "$query")
+    if [ "$actual" != "$expected" ]; then
+        printf 'Expected %s, got %s for %s\n' "$expected" "$actual" "$query" >&2
+        return 1
+    fi
+}
+check_error() {
+    if sql -c "$1" >"$scratch/error.log" 2>&1; then
+        printf 'Expected error for %s\n' "$1" >&2
+        return 1
+    fi
+    grep -Fq "$2" "$scratch/error.log"
+}
+wait_file() {
+    for attempt in {1..200}; do
+        if [ -f "$1" ]; then return 0; fi
+        sleep 0.025
+    done
+    return 1
+}
+unique_race() {
+    local id=$1 finish=$2 ready=f
+    sql >"$scratch/first-$id.log" 2>&1 <<SQL &
+BEGIN;
+INSERT INTO users VALUES ($id, 'first', '$id@example.test');
+\! touch '$scratch/first-ready-$id'
+\! while [ ! -f '$scratch/first-release-$id' ]; do sleep 0.025; done
+$finish;
+SQL
+    local first=$!
+    wait_file "$scratch/first-ready-$id"
+    PGAPPNAME=lsm_unique_race sql -c "INSERT INTO users VALUES ($id, 'second', 'second-$id@example.test')" >"$scratch/second-$id.log" 2>&1 &
+    local second=$!
+    for attempt in {1..200}; do
+        ready=$(sql -Atc "SELECT EXISTS (SELECT FROM pg_stat_activity
+            WHERE application_name = 'lsm_unique_race' AND wait_event = 'transactionid')")
+        if [ "$ready" = t ]; then break; fi
+        sleep 0.025
+    done
+    test "$ready" = t
+    PGOPTIONS='-c enable_seqscan=off' check 0 "SELECT count(*) FROM users WHERE id = $id"
+    touch "$scratch/first-release-$id"
+    wait "$first"
+    if [ "$finish" = COMMIT ]; then
+        if wait "$second"; then return 1; fi
+        grep -q 'duplicate key value' "$scratch/second-$id.log"
+        check first "SELECT name FROM users WHERE id = $id"
+    else
+        wait "$second"
+        check second "SELECT name FROM users WHERE id = $id"
+    fi
+}
+start
+sql <<'SQL'
+CREATE TABLE users (id bigint PRIMARY KEY, name text NOT NULL, email text NOT NULL) USING lsm;
+CREATE TABLE heap_users (LIKE users INCLUDING ALL) USING heap;
+INSERT INTO heap_users
+SELECT i, 'name-' || (i % 20), i || '@example.test' FROM generate_series(1,10000) i;
+SQL
+sql -c 'COPY heap_users TO STDOUT' | sql -c 'COPY users FROM STDIN'
+sql <<'SQL'
+CREATE INDEX users_name_idx ON users USING btree(name);
+CREATE UNIQUE INDEX users_email_idx ON users USING btree(email);
+ANALYZE users;
+SQL
+check 500 "SELECT count(*) FROM users WHERE name = 'name-1'"
+check 9999 "SELECT id FROM users WHERE email = '9999@example.test'"
+check '100,99,98' "SELECT string_agg(id::text, ',' ORDER BY id DESC)
+                     FROM (SELECT id FROM users WHERE id BETWEEN 98 AND 100 ORDER BY id DESC) r"
+check 0 'SELECT count(*) FROM ((TABLE users EXCEPT ALL TABLE heap_users)
+    UNION ALL (TABLE heap_users EXCEPT ALL TABLE users)) differences'
+check_error "INSERT INTO users VALUES (1, 'dup', 'unused')" 'duplicate key value'
+check_error "INSERT INTO users VALUES (10001, 'dup', '1@example.test')" 'duplicate key value'
+check_error 'CREATE INDEX CONCURRENTLY bad_idx ON users (name)' 'require non-concurrent B-tree'
+check_error 'CREATE INDEX bad_hash ON users USING hash (name)' 'require non-concurrent B-tree'
+check_error "INSERT INTO users VALUES (10001, 'x', 'x') ON CONFLICT DO NOTHING" 'ON CONFLICT is not supported'
+check_error 'VACUUM FULL users' 'Relation rewrites is not supported'
+
+for query in     'SELECT * FROM users WHERE id = 4200'     "SELECT * FROM users WHERE email = '4200@example.test'"     "SELECT * FROM users WHERE name = 'name-1' LIMIT 1"     'SELECT id FROM users WHERE id BETWEEN 4100 AND 4200 ORDER BY id DESC'; do
+    plan=$(PGOPTIONS='-c enable_seqscan=off' sql -Atc "EXPLAIN (ANALYZE, BUFFERS) $query")
+    printf '%s\n' "$plan"
+    grep -q 'Index Scan' <<<"$plan"
+    grep -q 'Buffers:' <<<"$plan"
+done
+PGOPTIONS='-c enable_seqscan=off -c client_min_messages=debug2' \
+    sql -Atc 'SELECT id FROM users WHERE id = 4200' >"$scratch/lookup.log" 2>&1
+grep -E 'LSM lookup: .*1 data block, 1 records' "$scratch/lookup.log"
+
+unique_race 10002 COMMIT
+unique_race 10003 ROLLBACK
+sql -c 'BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM users; CREATE INDEX users_rr_idx ON users (id, name); COMMIT' >/dev/null
+check '1|1' 'SELECT count(*), count(DISTINCT ctid) FROM users WHERE id = 10003'
+sql -Atc 'SELECT id, ctid FROM users WHERE id IN (1,4200,10002,10003) ORDER BY id' >"$scratch/tids"
+sql -c 'VACUUM (FREEZE, ANALYZE) users'
+sql -c 'CHECKPOINT' >/dev/null
+sql -c "INSERT INTO users VALUES (10004, 'crash', 'durable@example.test')"
+sql -c "BEGIN; INSERT INTO users VALUES (10005, 'crash', 'aborted@example.test'); ROLLBACK"
+pg_ctl -w -m immediate stop >/dev/null
+start
+check 10004 "SELECT id FROM users WHERE email = 'durable@example.test'"
+check 0 "SELECT count(*) FROM users WHERE email = 'aborted@example.test'"
+sql -Atc 'SELECT id, ctid FROM users WHERE id IN (1,4200,10002,10003) ORDER BY id' | diff - "$scratch/tids"
+sql -c 'VACUUM (FREEZE, ANALYZE) users'
+check 10003 'SELECT count(*) FROM users'
+check 10003 "SELECT reltuples::int FROM pg_class WHERE oid = 'users_email_idx'::regclass"
+if pg_config --configure | grep -q -- '--enable-injection-points'; then
+    sql -c 'CREATE EXTENSION injection_points; CREATE TABLE btree_wal_barrier (id int)' >/dev/null
+    sql -c "SELECT injection_points_attach('lsm-run-after-wal', 'wait')" >/dev/null
+    PGAPPNAME=lsm_btree_after_wal sql -c "INSERT INTO users VALUES (10006, 'crashed', 'unpublished@example.test')" >"$scratch/index-crash.log" 2>&1 &
+    writer=$!
+    ready=f
+    for attempt in {1..200}; do
+        ready=$(sql -Atc "SELECT EXISTS (SELECT FROM pg_stat_activity
+            WHERE application_name = 'lsm_btree_after_wal' AND wait_event = 'lsm-run-after-wal')")
+        if [ "$ready" = t ]; then break; fi
+        sleep 0.025
+    done
+    test "$ready" = t
+    sql -c 'INSERT INTO btree_wal_barrier VALUES (1)' >/dev/null
+    pg_ctl -w -m immediate stop >/dev/null
+    if wait "$writer"; then
+        echo 'Expected the unpublished indexed write to be interrupted' >&2
+        exit 1
+    fi
+    start
+    PGOPTIONS='-c enable_seqscan=off' check 0 "SELECT count(*) FROM users WHERE email = 'unpublished@example.test'"
+    check 0 "SELECT count(*) FROM users WHERE id = 10006"
+    sql -c "BEGIN; INSERT INTO users VALUES (10006, 'retry', 'unpublished@example.test'); ROLLBACK"
+fi
+
+echo 'Native B-tree plans, MVCC uniqueness, vacuum and crash recovery passed'
