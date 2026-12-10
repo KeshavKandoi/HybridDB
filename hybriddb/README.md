@@ -2,8 +2,8 @@
 
 HybridDB is an experimental PostgreSQL 17 kernel project. The current
 implementation includes a reproducible PostgreSQL baseline and C primitives
-for an LSM MemTable and immutable sorted data blocks. The SQL table access
-method and durable storage path are still pending. PostgreSQL's upstream
+for an LSM MemTable, immutable sorted data blocks, and WAL-managed
+relation runs. The SQL table access method is still pending. PostgreSQL's upstream
 README, HISTORY, copyright and license are retained at the repository root.
 
 ## Build and test the pinned baseline
@@ -52,7 +52,15 @@ docker run --pull=never --rm --network none --platform linux/arm64 \
   /repo/hybriddb/scripts/test-storage
 ```
 
-The modified build contains both C modules. The tests exercise ordering,
+The storage primitive tests exercise ordering,
 lookups, bounded memory, freezing, relocation, byte preservation, multiblock packing from a frozen MemTable
 and corruption detection. See the [storage design](docs/storage.md) for the
 format and remaining integration work.
+
+Run the WAL replay and relation lifecycle test in a disposable cluster:
+
+```sh
+docker run --pull=never --rm --network none --platform linux/arm64 \
+  --mount "type=bind,src=$PWD,dst=/repo,readonly" hybriddb-modified:local \
+  /repo/hybriddb/scripts/test-run-recovery
+```
