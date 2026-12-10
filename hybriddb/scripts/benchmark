@@ -17,17 +17,17 @@ shift "$(( $# < 4 ? $# : 4 ))"
 insert_only=${HYBRIDDB_INSERT_ONLY:-0}
 warmup=${HYBRIDDB_WARMUP:-0}
 [[ $warmup =~ ^[0-9]+$ ]]
-if [ "$am" = lsm ]; then
+if [ "$am" = lsm ] && [ "${HYBRIDDB_LSM_CRUD:-0}" != 1 ]; then
     insert_only=1
 fi
 for workload in "$@"; do
     case $workload in
-        read|miss|range|secondary|mixed90|mixed50|mixed10|update|delete|delete-rollback|insert|insert-random|read-insert) ;;
+        read|miss|range|secondary|mixed90|mixed50|mixed10|update|delete|delete-rollback|insert|insert-random|insert-random-disjoint|read-insert|update-indexed|delete-reinsert) ;;
         *) echo "Unknown workload: $workload" >&2; exit 2 ;;
     esac
     if [ "$insert_only" = 1 ]; then
         case $workload in
-            read|miss|range|secondary|insert|insert-random|read-insert) ;;
+            read|miss|range|secondary|insert|insert-random|insert-random-disjoint|read-insert) ;;
             *) echo "Unsupported in insert-only mode: $workload" >&2; exit 2 ;;
         esac
     fi
@@ -42,6 +42,7 @@ environment=(
     -e "HYBRIDDB_COMPACT_BEFORE_WORKLOAD=${HYBRIDDB_COMPACT_BEFORE_WORKLOAD:-0}"
     -e "HYBRIDDB_COMPACT_INSERTS=${HYBRIDDB_COMPACT_INSERTS:-0}"
     -e "HYBRIDDB_REPORT_WAL_STATS=${HYBRIDDB_REPORT_WAL_STATS:-0}"
+    -e "HYBRIDDB_MEASURE_MAINTENANCE=${HYBRIDDB_MEASURE_MAINTENANCE:-0}"
 )
 if [ "${HYBRIDDB_BENCH_SCRATCH:-0}" = 1 ]; then
     image=hybriddb-baseline:7b538b9f2c

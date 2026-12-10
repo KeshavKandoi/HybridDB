@@ -129,8 +129,10 @@ zero-filled extension gaps. An index fetch retains one manifest and one
 validated block image, with no retained buffer pin. Adjacent TIDs within
 the cached fences reuse them in either scan direction. Each fetch still
 interprets the tuple using its current snapshot. Index reset invalidates
-the cache, and scan end frees it. The scan's relation lock excludes
-vacuum rewrites and replacement. Compact inserts can extend the newest run. Existing keys and payloads
+the cache, and scan end frees it. Non-MVCC probes and probes in a
+transaction with an assigned XID refresh the cached data block so they
+can see new mutation metadata. The scan's relation lock excludes vacuum
+rewrites and replacement. Compact inserts can extend the newest run. Existing keys and payloads
 keep their offsets. Requests beyond the cached fence resolve the run
 again before loading the extended block. Any future concurrent compaction will need generation
 pinning or invalidation before it can rewrite or recycle those pages.
@@ -141,19 +143,53 @@ and matching records.
 Native B-tree entries store the logical IDs as PostgreSQL TIDs. Inserts
 publish the LSM run before PostgreSQL synchronously maintains its indexes.
 B-tree fetches apply the requested snapshot after resolving the TID.
-`SnapshotDirty` reports an in-progress inserting XID so B-tree uniqueness
-checks can wait and retry after commit or abort. Ordinary builds exclude
-writers and use `SnapshotSelf` to include committed rows outside the
-building transaction's MVCC snapshot and that transaction's own inserts.
+`SnapshotDirty` reports in-progress inserting and retiring XIDs so
+B-tree uniqueness can wait and retry after commit or abort. Ordinary
+builds exclude writers, retain recently dead versions needed by existing
+snapshots, and use `SnapshotSelf` to identify the entries that participate
+in uniqueness checks.
 The planner suppresses index-only scans. Bitmap scans stay disabled
 through the Table AM's callback capabilities.
+
+## UPDATE, DELETE and logical row locks
+
+Existing insert records keep their original representation. A retiring
+transaction writes its XID and command ID into the serialized tuple
+header, using the same block and key. The outer record retains the
+insertion command ID. DELETE leaves a self-link. UPDATE appends a new
+logical tuple version and links the old version to it. A successor
+record stores the original row's logical ID after its payload. The lock
+identity stays stable after compaction and reclamation of the original
+version. All row payloads remain in LSM storage.
+
+Each metadata change seals and WAL-logs the updated block image under
+the same staging lock that guards append. PostgreSQL's transaction
+status determines whether a retirement took effect. Aborting the
+transaction makes its successor invisible and leaves the old version
+visible. The same rules apply to savepoints and crash recovery.
+PostgreSQL maintains every native B-tree entry for the new version
+before commit. Old entries continue to resolve their own versions for
+older snapshots.
+
+Lock tags contain the database, relation and original logical row ID.
+The lock manager supplies the four row-lock strengths, NOWAIT,
+SKIP LOCKED, deadlock detection and automatic transaction and
+subtransaction cleanup. Non-key updates use the lock strength compatible
+with FOR KEY SHARE. Changing a unique key or deleting takes the
+exclusive row-lock strength. At Read Committed, the executor can
+follow a committed successor and recheck its predicates. A concurrent
+update at Repeatable Read produces PostgreSQL's serialization failure.
+Locks are heavyweight and visible as `lsmrow` in `pg_locks`. Bulk
+updates and deletes can exhaust shared lock memory because each locked
+row uses a lock-table entry through transaction end.
 
 ## Vacuum and ANALYZE
 
 VACUUM conditionally acquires an exclusive relation lock and skips busy
 relations. It freezes committed XIDs older than PostgreSQL's oldest
-nonremovable XID and discards aborted tuples older than that cutoff. It
-rebuilds individual data blocks in place with Generic WAL. The manifest
+nonremovable XID. It discards sufficiently old aborted inserts and
+committed supersessions or deletes, and clears sufficiently old aborted
+mutation markers. It rebuilds individual data blocks in place with Generic WAL. The manifest
 retains the original allocation fences, even on an empty block, so removing
 aborted rows cannot reuse IDs. Vacuum flushes those rewrites before advancing
 the catalog horizons and removes orphaned TIDs through native B-tree vacuum.
@@ -164,21 +200,21 @@ pages and reports visible and dead tuple estimates.
 
 The exclusive lock means a reader holding the relation open causes VACUUM
 to skip it. Autovacuum uses the same try-lock behavior. Removed records no
-longer occupy space within their data blocks. File size does not shrink
-because compaction and block reuse are pending.
+longer occupy space within their data blocks. Manual compaction can
+return file space to the operating system.
 
 ## Remaining storage contracts
 
 Concurrent and parallel index builds, index-only scans, bitmap scans,
 non-B-tree indexes, speculative insertion and ON CONFLICT remain disabled.
-UPDATE, DELETE and row locking need version chains or tombstones with
-snapshot-aware reclamation. Compaction needs publication of manifest
-generations and must preserve the logical ID high-water mark. Hot-standby
+MERGE and updates that move rows between partitions remain unsupported.
+Hot-standby
 reads are disabled until vacuum can publish standby snapshot-conflict
 horizons. Parallel and backward sequential scans, Serializable isolation,
 logical decoding, external TOAST, and temporary and unlogged LSM tables
 remain unsupported. The maximum serialized tuple is 8,096 bytes on an
-8 KiB page. LSM insertion and vacuum require `wal_level=replica`.
+8 KiB page, with eight fewer bytes available for successor versions.
+LSM writes and vacuum require `wal_level=replica`.
 
 
 ## Compact WAL-logged tail pages
@@ -214,8 +250,9 @@ truncate/drop use PostgreSQL's physical relation lifecycle.
 returns the new generation number. It requires ownership, a writable
 primary, and an exclusive relation lock held through transaction end.
 It streams logically ordered runs into dense replacement blocks, removes
-versions with known-aborted XIDs, and retains every other tuple's bytes
-and logical TID. The preexisting frozen XID and MultiXact catalog
+versions with known-aborted insertions and versions retired by globally
+removable committed transactions. It retains the bytes and logical TID
+of surviving tuples. The preexisting frozen XID and MultiXact catalog
 horizons carry forward. B-tree indexes still reference the same TIDs.
 
 The replacement main fork has four regions in order:
@@ -245,7 +282,11 @@ manager and checkpoint lifecycle. Compaction temporarily needs room
 for both files. A transaction that runs abort cleanup removes its
 replacement. A server crash before abort cleanup can leave an
 unreferenced replacement file, which the directory never exposes as
-live storage. Phase 7 has no crash-orphan sweep or per-block free list.
+live storage. A cleanup protocol needs durable rewrite ownership keyed
+by database, tablespace, relation file and creating transaction, with
+replay-aware retirement and abort processing. A catalog lookup alone
+cannot prove that cleanup is safe. Automatic cleanup and a per-block
+free list remain unimplemented.
 
 Physical lifetime and SQL visibility are separate. A transaction that
 has opened the table holds a relation lock and can finish reading the

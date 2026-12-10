@@ -1,0 +1,350 @@
+#!/usr/bin/env bash
+set -euo pipefail
+scratch=$(mktemp -d)
+export PGDATA="$scratch/data" PGHOST="$scratch"
+cleanup() {
+    local status=$?
+    pg_ctl -w -m immediate stop >/dev/null 2>&1 || true
+    if [ "$status" -ne 0 ]; then
+        for log in "$scratch"/*.log; do
+            [ ! -f "$log" ] || tail -70 "$log" >&2
+        done
+    fi
+    rm -rf -- "$scratch"
+}
+trap cleanup EXIT
+initdb --no-sync --wal-segsize=1 --data-checksums --locale=C -A trust >/dev/null
+start() {
+    pg_ctl -w -l "$scratch/server.log" -o "-k $PGHOST -c listen_addresses='' -c autovacuum=off -c deadlock_timeout=100ms -c min_wal_size=2MB -c max_wal_size=4MB" start >/dev/null
+}
+sql() { psql -X -v ON_ERROR_STOP=1 -d postgres "$@"; }
+check() {
+    local expected=$1 query=$2 actual
+    actual=$(sql -Atc "$query")
+    if [ "$actual" != "$expected" ]; then
+        printf 'Expected %s, got %s for %s\n' "$expected" "$actual" "$query" >&2
+        return 1
+    fi
+}
+wait_event() {
+    local app=$1 event=$2
+    for attempt in {1..200}; do
+        if [ "$(sql -Atc "SELECT EXISTS (SELECT FROM pg_stat_activity
+            WHERE application_name='$app' AND (wait_event='$event' OR wait_event_type='$event'))")" = t ]; then
+            return 0
+        fi
+        sleep 0.025
+    done
+    printf 'Timed out waiting for %s at %s\n' "$app" "$event" >&2
+    return 1
+}
+wait_file() {
+    for attempt in {1..200}; do
+        if [ -f "$1" ]; then return 0; fi
+        sleep 0.025
+    done
+    printf 'Timed out waiting for %s\n' "$1" >&2
+    return 1
+}
+expect_error() {
+    local pattern=$1 statement=$2
+    if sql -c "$statement" >"$scratch/expected-error.log" 2>&1; then
+        printf 'Expected error %s for %s\n' "$pattern" "$statement" >&2
+        return 1
+    fi
+    grep -q "$pattern" "$scratch/expected-error.log"
+}
+check_rows() {
+    check 0 'SELECT count(*) FROM ((TABLE lsm_rows EXCEPT ALL TABLE heap_rows)
+        UNION ALL (TABLE heap_rows EXCEPT ALL TABLE lsm_rows)) d'
+}
+
+start
+sql <<'SQL'
+CREATE TABLE lsm_rows (id int PRIMARY KEY, email text NOT NULL UNIQUE, value int NOT NULL) USING lsm;
+CREATE TABLE heap_rows (LIKE lsm_rows INCLUDING ALL) USING heap;
+CREATE TABLE wal_barrier (payload text);
+INSERT INTO lsm_rows SELECT i, 'initial-' || i, i FROM generate_series(1, 100) i;
+INSERT INTO heap_rows SELECT * FROM lsm_rows;
+SQL
+
+for table in heap_rows lsm_rows; do
+    sql -At >"$scratch/$table-returns" <<SQL
+BEGIN;
+UPDATE $table SET value = value + 10 WHERE id = 1 RETURNING id, email, value;
+UPDATE $table SET value = value + 1 WHERE id = 1 RETURNING id, email, value;
+SAVEPOINT original;
+UPDATE $table SET id = 1001, email = 'discarded' WHERE id = 1 RETURNING id, email, value;
+ROLLBACK TO original;
+UPDATE $table SET id = 101, email = 'new' WHERE id = 1 RETURNING id, email, value;
+DELETE FROM $table WHERE email = 'initial-2' RETURNING id, email, value;
+INSERT INTO $table VALUES (2, 'initial-2', 200);
+COMMIT;
+BEGIN;
+DELETE FROM $table WHERE id BETWEEN 40 AND 60;
+UPDATE $table SET value = 0;
+ROLLBACK;
+SQL
+done
+diff "$scratch/heap_rows-returns" "$scratch/lsm_rows-returns"
+check_rows
+
+# Old snapshots that have not opened the LSM relation must survive file replacement.
+sql >"$scratch/snapshot.log" 2>&1 <<SQL &
+BEGIN ISOLATION LEVEL REPEATABLE READ;
+SELECT count(*) FROM wal_barrier;
+\! touch '$scratch/snapshot-ready'
+\! for i in \$(seq 1 400); do [ ! -f '$scratch/snapshot-release' ] || break; sleep .025; done
+DO \$\$ BEGIN
+    IF (SELECT value FROM lsm_rows WHERE id=2) IS DISTINCT FROM 200 THEN
+        RAISE EXCEPTION 'old snapshot lost its indexed version';
+    END IF;
+END \$\$;
+COMMIT;
+SQL
+reader=$!
+wait_file "$scratch/snapshot-ready"
+sql -c 'UPDATE lsm_rows SET value=201 WHERE id=2' -c 'UPDATE heap_rows SET value=201 WHERE id=2' >/dev/null
+sql -c 'VACUUM lsm_rows' -c "SELECT lsm_compact('lsm_rows')" >/dev/null
+touch "$scratch/snapshot-release"
+wait "$reader"
+check_rows
+
+for table in heap_rows lsm_rows; do
+    # RC rechecks the successor when qualified; an unrelated row can still lock.
+    sql >"$scratch/holder.log" 2>&1 <<SQL &
+BEGIN;
+UPDATE $table SET value=value+1 WHERE id=3;
+\! touch '$scratch/holder-ready'
+\! for i in \$(seq 1 400); do [ ! -f '$scratch/holder-release' ] || break; sleep .025; done
+COMMIT;
+SQL
+    holder=$!
+    wait_file "$scratch/holder-ready"
+    check 3 "SELECT id FROM $table WHERE id=3 FOR KEY SHARE NOWAIT"
+    check 4 "SELECT id FROM $table WHERE id=4 FOR UPDATE NOWAIT"
+    check '' "SELECT id FROM $table WHERE id=3 FOR UPDATE SKIP LOCKED"
+    expect_error 'could not obtain lock' "SELECT id FROM $table WHERE id=3 FOR UPDATE NOWAIT"
+    PGAPPNAME=p8_waiter sql -Atc "UPDATE $table SET value=value+10 WHERE id=3 RETURNING value" >"$scratch/waiter.log" 2>&1 &
+    waiter=$!
+    wait_event p8_waiter Lock
+    touch "$scratch/holder-release"
+    wait "$holder"
+    wait "$waiter"
+    grep -qx 14 "$scratch/waiter.log"
+    rm "$scratch/holder-ready" "$scratch/holder-release"
+
+    sql >"$scratch/key-share.log" 2>&1 <<SQL &
+BEGIN;
+SELECT id FROM $table WHERE id=4 FOR KEY SHARE;
+\! touch '$scratch/holder-ready'
+\! for i in \$(seq 1 400); do [ ! -f '$scratch/holder-release' ] || break; sleep .025; done
+COMMIT;
+SQL
+    holder=$!
+    wait_file "$scratch/holder-ready"
+    sql -c "UPDATE $table SET value=400 WHERE id=4" >/dev/null
+    expect_error 'could not obtain lock' "SELECT id FROM $table WHERE id=4 FOR UPDATE NOWAIT"
+    PGAPPNAME=p8_delete sql -Atc "DELETE FROM $table WHERE id=4 RETURNING value" >"$scratch/deleter.log" 2>&1 &
+    waiter=$!
+    wait_event p8_delete Lock
+    touch "$scratch/holder-release"
+    wait "$holder"
+    wait "$waiter"
+    grep -qx 400 "$scratch/deleter.log"
+    rm "$scratch/holder-ready" "$scratch/holder-release"
+
+    sql >"$scratch/repeatable.log" 2>&1 <<SQL &
+BEGIN ISOLATION LEVEL REPEATABLE READ;
+SELECT value FROM $table WHERE id=6;
+\! touch '$scratch/holder-ready'
+\! for i in \$(seq 1 400); do [ ! -f '$scratch/holder-release' ] || break; sleep .025; done
+UPDATE $table SET value=999 WHERE id=6;
+COMMIT;
+SQL
+    reader=$!
+    wait_file "$scratch/holder-ready"
+    sql -c "UPDATE $table SET value=600 WHERE id=6" >/dev/null
+    touch "$scratch/holder-release"
+    if wait "$reader"; then
+        echo 'Expected repeatable-read serialization failure' >&2
+        exit 1
+    fi
+    grep -q 'could not serialize access due to concurrent update' "$scratch/repeatable.log"
+    rm "$scratch/holder-ready" "$scratch/holder-release"
+
+    # A historical snapshot can key-share lock through a non-key update.
+    sql -At >"$scratch/key-share-history.log" 2>&1 <<SQL &
+BEGIN ISOLATION LEVEL REPEATABLE READ;
+SELECT value FROM $table WHERE id=12;
+\! touch '$scratch/holder-ready'
+\! for i in \$(seq 1 400); do [ ! -f '$scratch/holder-release' ] || break; sleep .025; done
+SELECT 'protected:' || value FROM $table WHERE id=12 FOR KEY SHARE;
+COMMIT;
+SQL
+    reader=$!
+    wait_file "$scratch/holder-ready"
+    sql -c "UPDATE $table SET value=1200 WHERE id=12" >/dev/null
+    touch "$scratch/holder-release"
+    wait "$reader"
+    grep -qx 'protected:12' "$scratch/key-share-history.log"
+    rm "$scratch/holder-ready" "$scratch/holder-release"
+
+    sql >"$scratch/unique-holder.log" 2>&1 <<SQL &
+BEGIN;
+UPDATE $table SET email='contended' WHERE id=7;
+\! touch '$scratch/holder-ready'
+\! for i in \$(seq 1 400); do [ ! -f '$scratch/holder-release' ] || break; sleep .025; done
+COMMIT;
+SQL
+    holder=$!
+    wait_file "$scratch/holder-ready"
+    PGAPPNAME=p8_unique sql -c "UPDATE $table SET email='contended' WHERE id=8" >"$scratch/unique-waiter.log" 2>&1 &
+    waiter=$!
+    wait_event p8_unique transactionid
+    touch "$scratch/holder-release"
+    wait "$holder"
+    if wait "$waiter"; then
+        echo 'Expected a concurrent unique-index violation' >&2
+        exit 1
+    fi
+    grep -q 'duplicate key' "$scratch/unique-waiter.log"
+    rm "$scratch/holder-ready" "$scratch/holder-release"
+
+    for side in 9 10; do
+        other=$((19 - side))
+        sql >"$scratch/deadlock-$side.log" 2>&1 <<SQL &
+BEGIN;
+SELECT id FROM $table WHERE id=$side FOR UPDATE;
+\! touch '$scratch/deadlock-$side-ready'
+\! for i in \$(seq 1 400); do [ ! -f '$scratch/deadlock-$other-ready' ] || break; sleep .025; done
+SELECT id FROM $table WHERE id=$other FOR UPDATE;
+COMMIT;
+SQL
+        if [ "$side" = 9 ]; then
+            deadlock_first=$!
+        else
+            deadlock_second=$!
+        fi
+        wait_file "$scratch/deadlock-$side-ready"
+    done
+    failures=0
+    wait "$deadlock_first" || failures=$((failures + 1))
+    wait "$deadlock_second" || failures=$((failures + 1))
+    test "$failures" = 1
+    grep -q 'deadlock detected' "$scratch"/deadlock-{9,10}.log
+    rm "$scratch"/deadlock-{9,10}-ready
+
+    check 11 "SELECT id FROM $table WHERE id=11 FOR SHARE"
+    check 11 "SELECT id FROM $table WHERE id=11 FOR NO KEY UPDATE"
+    sql >"$scratch/delete-holder.log" 2>&1 <<SQL &
+BEGIN;
+DELETE FROM $table WHERE id=11;
+\! touch '$scratch/holder-ready'
+\! for i in \$(seq 1 400); do [ ! -f '$scratch/holder-release' ] || break; sleep .025; done
+COMMIT;
+SQL
+    holder=$!
+    wait_file "$scratch/holder-ready"
+    PGAPPNAME=p8_second_delete sql -Atc "DELETE FROM $table WHERE id=11 RETURNING id" >"$scratch/second-delete.log" 2>&1 &
+    waiter=$!
+    wait_event p8_second_delete Lock
+    touch "$scratch/holder-release"
+    wait "$holder"
+    wait "$waiter"
+    grep -qx 'DELETE 0' "$scratch/second-delete.log"
+    rm "$scratch/holder-ready" "$scratch/holder-release"
+done
+check_rows
+
+sql <<'SQL'
+SELECT setseed(0.3125);
+DO $$
+DECLARE
+    i int;
+    k int;
+    op int;
+    heap_result int;
+    lsm_result int;
+BEGIN
+    FOR i IN 1..1000 LOOP
+        k := 200 + floor(random() * 100)::int;
+        op := floor(random() * 4)::int;
+        heap_result := NULL;
+        lsm_result := NULL;
+        CASE op WHEN 0 THEN
+            IF NOT EXISTS (SELECT FROM heap_rows WHERE id=k) THEN
+                INSERT INTO heap_rows VALUES (k, 'random-' || k, i) RETURNING value INTO heap_result;
+                INSERT INTO lsm_rows VALUES (k, 'random-' || k, i) RETURNING value INTO lsm_result;
+            END IF;
+        WHEN 1 THEN
+            UPDATE heap_rows SET value=i, email='random-' || k || '-' || i WHERE id=k RETURNING value INTO heap_result;
+            UPDATE lsm_rows SET value=i, email='random-' || k || '-' || i WHERE id=k RETURNING value INTO lsm_result;
+        WHEN 2 THEN
+            DELETE FROM heap_rows WHERE id=k RETURNING value INTO heap_result;
+            DELETE FROM lsm_rows WHERE id=k RETURNING value INTO lsm_result;
+        ELSE
+            SELECT value INTO heap_result FROM heap_rows WHERE id=k;
+            SELECT value INTO lsm_result FROM lsm_rows WHERE id=k;
+        END CASE;
+        IF heap_result IS DISTINCT FROM lsm_result THEN
+            RAISE EXCEPTION 'differential result mismatch at step %', i;
+        END IF;
+    END LOOP;
+END
+$$;
+SQL
+check_rows
+sql -Atc 'SELECT id, ctid FROM lsm_rows ORDER BY id' >"$scratch/tids"
+sql -c 'VACUUM (FREEZE, ANALYZE) lsm_rows' -c "SELECT lsm_compact('lsm_rows')" >/dev/null
+sql -Atc 'SELECT id, ctid FROM lsm_rows ORDER BY id' | diff - "$scratch/tids"
+PGOPTIONS='-c enable_seqscan=off' check 201 "SELECT value FROM lsm_rows WHERE email='initial-2'"
+check_rows
+
+if pg_config --configure | grep -q -- '--enable-injection-points'; then
+    sql -c 'CREATE EXTENSION injection_points' >/dev/null
+    for point in lsm-after-successor-insert lsm-after-version-mark after-update-index-maintenance; do
+        sql -c "SELECT injection_points_attach('$point','wait')" >/dev/null
+        PGAPPNAME=p8_fault sql -c "UPDATE lsm_rows SET value=-1, email='crash' WHERE id=2" >"$scratch/fault.log" 2>&1 &
+        worker=$!
+        wait_event p8_fault "$point"
+        sql -c "INSERT INTO wal_barrier VALUES ('$point')" >/dev/null
+        pg_ctl -w -m immediate stop >/dev/null
+        if wait "$worker"; then
+            echo "Expected crash at $point" >&2
+            exit 1
+        fi
+        start
+        check_rows
+        PGOPTIONS='-c enable_seqscan=off' check 201 "SELECT value FROM lsm_rows WHERE email='initial-2'"
+        PGOPTIONS='-c enable_seqscan=off' check 0 "SELECT count(*) FROM lsm_rows WHERE email='crash'"
+    done
+    sql -c "SELECT injection_points_attach('lsm-after-version-mark','wait')" >/dev/null
+    PGAPPNAME=p8_delete_fault sql -c 'DELETE FROM lsm_rows WHERE id=2' >"$scratch/fault.log" 2>&1 &
+    worker=$!
+    wait_event p8_delete_fault lsm-after-version-mark
+    sql -c "INSERT INTO wal_barrier VALUES ('delete')" >/dev/null
+    pg_ctl -w -m immediate stop >/dev/null
+    if wait "$worker"; then
+        echo 'Expected crash during DELETE' >&2
+        exit 1
+    fi
+    start
+    check_rows
+fi
+
+sql -c "UPDATE lsm_rows SET email='durable', value=202 WHERE id=2" -c 'DELETE FROM lsm_rows WHERE id=5' >/dev/null
+pg_ctl -w -m immediate stop >/dev/null
+start
+PGOPTIONS='-c enable_seqscan=off' check 202 "SELECT value FROM lsm_rows WHERE email='durable'"
+check 0 'SELECT count(*) FROM lsm_rows WHERE id=5'
+sql -c "UPDATE heap_rows SET email='durable', value=202 WHERE id=2" -c 'DELETE FROM heap_rows WHERE id=5' >/dev/null
+segment=$(sql -Atc 'SELECT pg_walfile_name(pg_current_wal_insert_lsn())')
+sql -c "INSERT INTO wal_barrier SELECT repeat(md5(i::text),16) FROM generate_series(1,24000) i" \
+    -c 'CHECKPOINT' -c 'CHECKPOINT' >/dev/null
+check t "SELECT NOT EXISTS (SELECT FROM pg_ls_waldir() WHERE name='$segment')"
+pg_ctl -w -m immediate stop >/dev/null
+start
+check_rows
+PGOPTIONS='-c enable_seqscan=off' sql -c "EXPLAIN (ANALYZE, BUFFERS) SELECT * FROM lsm_rows WHERE email='durable'"
+echo 'LSM native CRUD, row locking, differential and mutation recovery tests passed'

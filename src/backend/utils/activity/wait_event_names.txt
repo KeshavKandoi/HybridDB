@@ -418,5 +418,6 @@ object	"Waiting to acquire a lock on a non-relation database object."
 userlock	"Waiting to acquire a user lock."
 advisory	"Waiting to acquire an advisory user lock."
 applytransaction	"Waiting to acquire a lock on a remote transaction being applied by a logical replication subscriber."
+lsmrow	"Waiting to acquire a lock on a logical LSM row."
 
 # No "ABI_compatibility" region here as WaitEventLock has its own C code.
