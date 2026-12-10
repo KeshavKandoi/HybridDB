@@ -3,7 +3,8 @@
 HybridDB is an experimental PostgreSQL 17 kernel project. The current
 implementation includes a reproducible PostgreSQL baseline and C primitives
 for an LSM MemTable, immutable sorted data blocks, and WAL-managed
-relation runs. The SQL table access method is still pending. PostgreSQL's upstream
+relation runs. The built-in `lsm` table access method supports permanent
+insert-only tables with MVCC snapshots. PostgreSQL's upstream
 README, HISTORY, copyright and license are retained at the repository root.
 
 ## Build and test the pinned baseline
@@ -64,3 +65,34 @@ docker run --pull=never --rm --network none --platform linux/arm64 \
   --mount "type=bind,src=$PWD,dst=/repo,readonly" hybriddb-modified:local \
   /repo/hybriddb/scripts/test-run-recovery
 ```
+
+## Use the native LSM access method
+
+Initialize a fresh cluster with the modified binary. It has its own catalog
+version, so previously initialized PostgreSQL or HybridDB cluster directories
+require their original binaries.
+
+```sql
+CREATE TABLE hybrid_users (
+    id bigint NOT NULL,
+    name text NOT NULL,
+    email text NOT NULL
+) USING lsm;
+
+INSERT INTO hybrid_users VALUES (1, 'Alice', 'alice@example.test');
+SELECT ctid, * FROM hybrid_users;
+```
+
+For a disposable ARM64 cluster with assertions and crash injection enabled:
+
+```sh
+HYBRIDDB_ASSERTIONS=1 hybriddb/scripts/build modified
+docker run --pull=never --rm --network none --platform linux/arm64 \
+  --mount "type=bind,src=$PWD,dst=/repo,readonly" hybriddb-modified:assert \
+  bash -ec 'make -s -C src/test/modules/injection_points install
+            /repo/hybriddb/scripts/test-lsm-sql'
+```
+
+The SQL test includes COPY and heap differential checks at 10,000 rows,
+concurrent transactions, and immediate shutdown recovery. The current LSM
+path has no vacuum or XID freezing, so use a disposable research cluster.
