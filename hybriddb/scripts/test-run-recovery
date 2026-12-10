@@ -1,0 +1,101 @@
+#!/usr/bin/env bash
+# Run inside a disposable modified-build container as postgres.
+set -euo pipefail
+project=$(cd "$(dirname "$0")/.." && pwd)
+scratch=$(mktemp -d)
+export PGDATA="$scratch/data"
+export PGHOST="$scratch"
+cleanup() {
+    local status=$?
+    pg_ctl -D "$PGDATA" -m immediate stop >/dev/null 2>&1 || true
+    if [ "$status" -ne 0 ] && [ -f "$scratch/server.log" ]; then
+        cat "$scratch/server.log" >&2
+    fi
+    rm -rf -- "$scratch"
+}
+trap cleanup EXIT
+cp "$project/tests/run/"{Makefile,lsm_run_test.c} "$scratch/"
+make -s -C "$scratch"
+initdb --no-sync --data-checksums --locale=C --auth=trust >/dev/null
+start() {
+    pg_ctl -w -l "$scratch/server.log" \
+        -o "-k $PGHOST -c listen_addresses='' -c autovacuum=off" start >/dev/null
+}
+sql() {
+    psql -X -v ON_ERROR_STOP=1 -d postgres "$@"
+}
+check() {
+    local expected=$1 query=$2 actual
+    actual=$(sql -Atc "$query")
+    if [ "$actual" != "$expected" ]; then
+        printf 'Expected %s, got %s for %s\n' "$expected" "$actual" "$query" >&2
+        return 1
+    fi
+}
+start
+sql <<SQL
+CREATE TABLE run_storage (unused integer);
+CREATE FUNCTION append_run(regclass, bigint) RETURNS bigint
+    AS '$scratch/lsm_run_test', 'lsm_test_append' LANGUAGE C STRICT;
+CREATE FUNCTION lookup_run(regclass, bigint) RETURNS bigint
+    AS '$scratch/lsm_run_test', 'lsm_test_lookup' LANGUAGE C STRICT;
+CREATE FUNCTION extend_run(regclass) RETURNS void
+    AS '$scratch/lsm_run_test', 'lsm_test_extend' LANGUAGE C STRICT;
+CHECKPOINT;
+SQL
+check 0 "SELECT append_run('run_storage', 100)"
+sql -c "SELECT extend_run('run_storage')" >/dev/null
+check 5 "SELECT append_run('run_storage', 200)"
+check 121 "SELECT lookup_run('run_storage', 121)"
+check t "SELECT lookup_run('run_storage', 105) IS NULL"
+
+# Exercise concurrent extension of the same relation.
+sql -c "SELECT append_run('run_storage', 400)" >/dev/null &
+writer_one=$!
+sql -c "SELECT append_run('run_storage', 500)" >/dev/null &
+writer_two=$!
+wait "$writer_one"
+wait "$writer_two"
+
+# Interrupt a backend after reserving storage but before publishing a run.
+PGAPPNAME=lsm_unfinished_writer sql -c "
+    BEGIN;
+    SELECT extend_run('run_storage');
+    SELECT pg_sleep(60)" >"$scratch/unfinished.log" 2>&1 &
+unfinished_writer=$!
+ready=f
+for attempt in {1..100}; do
+    ready=$(sql -Atc "SELECT EXISTS (
+        SELECT FROM pg_stat_activity
+        WHERE application_name = 'lsm_unfinished_writer'
+          AND wait_event = 'PgSleep')")
+    if [ "$ready" = t ]; then
+        break
+    fi
+    sleep 0.05
+done
+test "$ready" = t
+
+# Replaying after an immediate shutdown must restore runs added after the
+# checkpoint, including their manifests and sparse indexes.
+pg_ctl -w -m immediate stop >/dev/null
+if wait "$unfinished_writer"; then
+    echo 'Unfinished writer survived the immediate shutdown' >&2
+    exit 1
+fi
+start
+grep -q 'redo starts at' "$scratch/server.log"
+check t "SELECT bool_and(lookup_run('run_storage', key) IS NOT DISTINCT FROM key)
+         FROM unnest(ARRAY[100,101,110,111,120,121,200,201,210,211,220,221,
+                           400,401,410,411,420,421,500,501,510,511,520,521]) key"
+check t "SELECT lookup_run('run_storage', 205) IS NULL"
+
+sql -c 'TRUNCATE run_storage' >/dev/null
+check t "SELECT lookup_run('run_storage', 100) IS NULL"
+check 0 "SELECT append_run('run_storage', 300)"
+pg_ctl -w -m fast stop >/dev/null
+start
+check 310 "SELECT lookup_run('run_storage', 310)"
+sql -c 'DROP TABLE run_storage' >/dev/null
+check t "SELECT to_regclass('run_storage') IS NULL"
+echo 'LSM run publication, lookup, crash recovery, restart and lifecycle tests passed'

@@ -1,0 +1,275 @@
+/*-------------------------------------------------------------------------
+ *
+ * lsm_run.c
+ *    Publish immutable sorted runs in PostgreSQL relation storage.
+ *
+ * A run starts with its own manifest, followed by one or more data pages.
+ * One Generic WAL record publishes the entire run. A failed extension can
+ * leave zero pages, which have no manifest and contain no visible data.
+ *
+ *-------------------------------------------------------------------------
+ */
+#include "postgres.h"
+
+#include "access/generic_xlog.h"
+#include "access/lsm_block.h"
+#include "access/lsm_run.h"
+#include "access/xact.h"
+#include "port/pg_crc32c.h"
+#include "storage/bufmgr.h"
+#include "storage/lmgr.h"
+
+#define LSM_RUN_MAGIC 0x4C534D52U
+#define LSM_RUN_VERSION 1
+
+typedef struct LsmRunPageHeader
+{
+	uint32		magic;
+	uint32		version;
+	Oid			relid;
+	BlockNumber manifest;
+	uint32		ordinal;		/* zero for the manifest */
+	pg_crc32c	crc;
+} LsmRunPageHeader;
+
+typedef struct LsmRunManifest
+{
+	uint32		nblocks;
+	uint32		reserved;
+	LsmRunFence fences[LSM_RUN_MAX_BLOCKS];
+} LsmRunManifest;
+
+StaticAssertDecl(sizeof(LsmRunPageHeader) == 24, "unexpected run header size");
+StaticAssertDecl(LSM_RUN_MAX_BLOCKS + 1 <= MAX_GENERIC_XLOG_PAGES,
+				 "an LSM run must fit in a single WAL record");
+
+static inline LsmRunPageHeader *
+lsm_run_header(Page page)
+{
+	return (LsmRunPageHeader *) PageGetContents(page);
+}
+
+static pg_crc32c
+lsm_run_crc(const LsmRunPageHeader *header)
+{
+	pg_crc32c	crc;
+
+	INIT_CRC32C(crc);
+	COMP_CRC32C(crc, header, offsetof(LsmRunPageHeader, crc));
+	COMP_CRC32C(crc, header + 1, LSM_RUN_BLOCK_BYTES);
+	FIN_CRC32C(crc);
+	return crc;
+}
+
+static void
+lsm_run_corrupt(Relation rel, BlockNumber block)
+{
+	ereport(ERROR,
+			(errcode(ERRCODE_DATA_CORRUPTED),
+			 errmsg("invalid LSM run page %u in relation \"%s\"",
+					block, RelationGetRelationName(rel))));
+}
+
+static void
+lsm_run_write_page(Page page, Oid relid, BlockNumber manifest, uint32 ordinal,
+				   const void *data, Size len)
+{
+	LsmRunPageHeader *header;
+
+	PageInit(page, BLCKSZ, 0);
+	/*
+	 * This is a packed page without a PostgreSQL line pointer array.
+	 * Keep the entire payload outside the Generic WAL page hole.
+	 */
+	((PageHeader) page)->pd_lower = BLCKSZ;
+	header = lsm_run_header(page);
+	header->magic = LSM_RUN_MAGIC;
+	header->version = LSM_RUN_VERSION;
+	header->relid = relid;
+	header->manifest = manifest;
+	header->ordinal = ordinal;
+	memcpy(header + 1, data, len);
+	header->crc = lsm_run_crc(header);
+}
+
+static const LsmRunPageHeader *
+lsm_run_check_page(Relation rel, Buffer buffer, BlockNumber manifest,
+				   uint32 ordinal)
+{
+	Page		page = BufferGetPage(buffer);
+	const LsmRunPageHeader *header = lsm_run_header(page);
+
+	if (((PageHeader) page)->pd_lower != BLCKSZ ||
+		((PageHeader) page)->pd_upper != BLCKSZ ||
+		((PageHeader) page)->pd_special != BLCKSZ ||
+		header->magic != LSM_RUN_MAGIC || header->version != LSM_RUN_VERSION ||
+		header->relid != RelationGetRelid(rel) ||
+		header->manifest != manifest || header->ordinal != ordinal ||
+		!EQ_CRC32C(header->crc, lsm_run_crc(header)))
+		lsm_run_corrupt(rel, BufferGetBlockNumber(buffer));
+
+	return header;
+}
+
+BlockNumber
+LsmRunAppend(Relation rel, const char *const *blocks, uint32 nblocks)
+{
+	LsmRunManifest manifest = {0};
+	GenericXLogState *state;
+	Buffer		buffers[LSM_RUN_MAX_BLOCKS + 1];
+	BlockNumber first;
+
+	if (!RelationIsPermanent(rel))
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("LSM runs require a permanent relation")));
+	if (nblocks == 0 || nblocks > LSM_RUN_MAX_BLOCKS)
+		elog(ERROR, "invalid LSM run block count: %u", nblocks);
+
+	manifest.nblocks = nblocks;
+	for (uint32 i = 0; i < nblocks; i++)
+	{
+		LsmBlockView view;
+		uint32		len;
+
+		if (!LsmBlockOpen(&view, blocks[i], LSM_RUN_BLOCK_BYTES) ||
+			view.count == 0)
+			elog(ERROR, "invalid data block for LSM run");
+
+		LsmBlockRecord(&view, 0, &manifest.fences[i].first, &len);
+		LsmBlockRecord(&view, view.count - 1, &manifest.fences[i].last, &len);
+		if (i > 0 && manifest.fences[i - 1].last >= manifest.fences[i].first)
+			elog(ERROR, "LSM run blocks must be in strictly increasing key order");
+	}
+
+	/*
+	 * A transaction that only emits Generic WAL can otherwise commit
+	 * without an XID and defer the WAL flush even with synchronous_commit.
+	 */
+	GetCurrentTransactionId();
+	state = GenericXLogStart(rel);
+	LockRelationForExtension(rel, ExclusiveLock);
+	for (uint32 i = 0; i <= nblocks; i++)
+		buffers[i] = ExtendBufferedRel(BMR_REL(rel), MAIN_FORKNUM, NULL,
+									   EB_SKIP_EXTENSION_LOCK | EB_LOCK_FIRST);
+	UnlockRelationForExtension(rel, ExclusiveLock);
+
+	first = BufferGetBlockNumber(buffers[0]);
+	/* Redo must restore all data pages before making the manifest visible. */
+	for (uint32 i = 1; i <= nblocks; i++)
+	{
+		Page		image;
+
+		Assert(BufferGetBlockNumber(buffers[i]) == first + i);
+		image = GenericXLogRegisterBuffer(state, buffers[i], GENERIC_XLOG_FULL_IMAGE);
+		lsm_run_write_page(image, RelationGetRelid(rel), first, i,
+						   blocks[i - 1], LSM_RUN_BLOCK_BYTES);
+	}
+	lsm_run_write_page(GenericXLogRegisterBuffer(state, buffers[0],
+											   GENERIC_XLOG_FULL_IMAGE),
+					   RelationGetRelid(rel), first, 0, &manifest, sizeof(manifest));
+
+	GenericXLogFinish(state);
+	/* Keep the manifest locked until every data page is available. */
+	for (uint32 i = nblocks; i > 0; i--)
+		UnlockReleaseBuffer(buffers[i]);
+	UnlockReleaseBuffer(buffers[0]);
+
+	return first;
+}
+
+bool
+LsmRunNext(Relation rel, BlockNumber limit, BlockNumber *next, LsmRun *run)
+{
+	while (*next < limit)
+	{
+		BlockNumber block = (*next)++;
+		Buffer		buffer = ReadBuffer(rel, block);
+		const LsmRunPageHeader *header;
+		const LsmRunManifest *manifest;
+
+		LockBuffer(buffer, BUFFER_LOCK_SHARE);
+		if (PageIsNew(BufferGetPage(buffer)))
+		{
+			UnlockReleaseBuffer(buffer);
+			continue;
+		}
+
+		/*
+		 * A standby can see data pages restored before their manifest.
+		 * Verify their identity, then skip them without exposing rows.
+		 */
+		header = lsm_run_header(BufferGetPage(buffer));
+		if (header->ordinal != 0)
+		{
+			if (header->ordinal > LSM_RUN_MAX_BLOCKS ||
+				header->ordinal > block ||
+				header->manifest != block - header->ordinal)
+				lsm_run_corrupt(rel, block);
+			lsm_run_check_page(rel, buffer, header->manifest, header->ordinal);
+			UnlockReleaseBuffer(buffer);
+			continue;
+		}
+
+		header = lsm_run_check_page(rel, buffer, block, 0);
+		manifest = (const LsmRunManifest *) (header + 1);
+
+		if (manifest->nblocks == 0 || manifest->nblocks > LSM_RUN_MAX_BLOCKS)
+			lsm_run_corrupt(rel, block);
+		/* An extension may have been in progress when limit was sampled. */
+		if (manifest->nblocks > limit - *next)
+		{
+			*next = limit;
+			UnlockReleaseBuffer(buffer);
+			return false;
+		}
+
+		for (uint32 i = 0; i < manifest->nblocks; i++)
+		{
+			if (manifest->fences[i].first > manifest->fences[i].last ||
+				(i > 0 && manifest->fences[i - 1].last >= manifest->fences[i].first))
+				lsm_run_corrupt(rel, block);
+		}
+		run->manifest = block;
+		run->nblocks = manifest->nblocks;
+		memcpy(run->fences, manifest->fences, sizeof(run->fences));
+		*next += run->nblocks;
+		UnlockReleaseBuffer(buffer);
+		return true;
+	}
+	return false;
+}
+
+void
+LsmRunReadBlock(Relation rel, const LsmRun *run, uint32 ordinal, char *bytes)
+{
+	Buffer		buffer;
+	const LsmRunPageHeader *header;
+
+	Assert(ordinal < run->nblocks);
+	buffer = ReadBuffer(rel, run->manifest + ordinal + 1);
+	LockBuffer(buffer, BUFFER_LOCK_SHARE);
+	header = lsm_run_check_page(rel, buffer, run->manifest, ordinal + 1);
+	memcpy(bytes, header + 1, LSM_RUN_BLOCK_BYTES);
+	UnlockReleaseBuffer(buffer);
+}
+
+uint32
+LsmRunFindBlock(const LsmRun *run, uint64 key)
+{
+	uint32		lo = 0;
+	uint32		hi = run->nblocks;
+
+	while (lo < hi)
+	{
+		uint32		mid = lo + (hi - lo) / 2;
+
+		if (run->fences[mid].last < key)
+			lo = mid + 1;
+		else
+			hi = mid;
+	}
+	if (lo == run->nblocks || key < run->fences[lo].first)
+		return run->nblocks;
+	return lo;
+}
