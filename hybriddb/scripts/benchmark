@@ -38,5 +38,6 @@ out=$(mktemp -d "$project/results/$service-$rows-$run_id.XXXXXX")
 printf 'Saving benchmark output in %s\n' "$out"
 "${compose[@]}" up -d --wait "$service"
 "${compose[@]}" exec -T -e "HYBRIDDB_INSERT_ONLY=$insert_only" \
-    -e "HYBRIDDB_WARMUP=$warmup" "$service" bash -s -- "$am" "$rows" "$duration" "$clients" "$@" \
+    -e "HYBRIDDB_WARMUP=$warmup" \
+    -e "HYBRIDDB_REPORT_WAL_STATS=${HYBRIDDB_REPORT_WAL_STATS:-0}" "$service" bash -s -- "$am" "$rows" "$duration" "$clients" "$@" \
     < "$project/benchmarks/run.sh" 2>&1 | tee "$out/benchmark.log"
