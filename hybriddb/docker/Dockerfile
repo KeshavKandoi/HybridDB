@@ -8,5 +8,6 @@ RUN useradd -m postgres && install -d -o postgres -g postgres /opt/pg
 COPY --chown=postgres:postgres . /src
 USER postgres
 WORKDIR /src
-RUN ./configure --prefix=/opt/pg && make -j6 && make install
+ARG PG_CONFIGURE_OPTIONS=
+RUN ./configure --prefix=/opt/pg $PG_CONFIGURE_OPTIONS && make -j6 && make install
 ENV PATH=/opt/pg/bin:$PATH

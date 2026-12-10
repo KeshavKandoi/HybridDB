@@ -23,11 +23,21 @@ and storage alignment. Insertion reports a full arena before changing any
 links or copying record data. Promotions use PostgreSQL's seeded PRNG at
 probability 1/4.
 
-An active table requires a caller-supplied shared/exclusive lock. The
-future shared-memory owner must publish frozen arenas under synchronization
-and keep them pinned until all readers release them. This module supplies
-the freeze state and forward iteration. Arena allocation, queueing,
-publication, flushing and reclamation require integration with that owner.
+The current write path uses synchronous staging. PostgreSQL's named dynamic
+shared memory registry owns sixteen reusable arenas, each with an exclusive
+LWLock. The database, tablespace and physical relation number select the
+shard. A write pins the arena through its lock, resets it for the operation,
+and freezes it before building sorted data blocks. Each arena has a 256 KiB
+cap and uses the smaller of that cap and the session's `work_mem`. Full arenas
+flush synchronously, and writers that map to a busy shard wait for its lock.
+An error or cancellation releases locks through PostgreSQL cleanup. A new
+owner resets the arena before use. Truncation and file replacement change
+the physical relation identity and carry no staged records into the new file.
+
+Readers scan published runs. They never retain an arena reference, so the
+synchronous path needs neither a separate reader pin count nor a flush
+queue. Per-relation active and frozen generations serving concurrent
+readers would require both.
 
 ## Immutable data blocks
 
@@ -53,8 +63,7 @@ access by ordinal.
 
 The codec accepts blocks no larger than PostgreSQL's `BLCKSZ`. It treats
 record bytes as opaque. The run layer supplies relation identity and the
-sparse inter-block index. Tuple serialization and MVCC remain integration
-work.
+sparse inter-block index.
 
 ## WAL-managed runs
 
@@ -71,11 +80,33 @@ One Generic WAL record registers all page images, with the manifest
 registered last for redo. The primary releases the manifest's buffer lock
 after releasing the data buffers. Recovery can leave zero-filled pages
 from an interrupted extension. Those pages have no manifest and scans
-skip them. PostgreSQL writes WAL before flushing dirty pages. Append
-assigns an XID so a transaction that only writes Generic WAL participates
-in synchronous commit. The physical records themselves have no XID
-field. Transaction visibility and tuple-version identity need separate
-integration.
+skip them. PostgreSQL writes WAL before flushing dirty pages. Appends
+participate in the writer's synchronous commit. A multi-insert can emit
+multiple run records. PostgreSQL's commit record determines SQL visibility
+for the whole transaction, even if it aborts after some runs publish.
+
+## SQL tuples and visibility
+
+The built-in `lsm` access method stores a versioned record containing the
+inserting XID, command ID and serialized PostgreSQL tuple. The PostgreSQL
+tuple layout supplies datum representation and executor slot materialization.
+Row bytes are written to sorted run pages in the LSM relation's main fork.
+The insert callback publishes the data into WAL-managed buffers before
+returning and flushes the run WAL before releasing the arena. LSM writes
+require `wal_level=replica`. The transaction commit record follows
+PostgreSQL's `synchronous_commit` setting. With asynchronous commit,
+PostgreSQL's usual crash-loss window still applies to that commit record.
+
+Forward sequential scans read immutable blocks and apply PostgreSQL MVCC
+snapshot checks. The current transaction sees its earlier commands. Other
+transactions see a record only if its XID committed and the snapshot allows
+it. Aborted records can remain physically present and are invisible to SQL.
+
+The monotonic storage key is a logical tuple-version ID. It is encoded as a
+PostgreSQL `ItemPointer` for `ctid`. Writers serialize key allocation and
+continue from the final published key. A new physical relation starts a
+new identity lifetime. Compaction must retain the allocation high-water
+mark even when it discards the newest record.
 
 The caller supplies an existing permanent relation file and holds a
 relation lock that prevents truncation and replacement during reads or
@@ -83,28 +114,20 @@ writes. The recovery test uses a dedicated fixture relation to exercise
 PostgreSQL file creation, truncation and deletion. Its test-only C
 functions inspect physical records inside a disposable cluster.
 
-## Integration requirements
+## Remaining storage contracts
 
-- Register a Table Access Method once it can create and drop relation
-  storage through PostgreSQL and safely write and read row records. The
-  implementation needs explicit errors for unsupported callbacks.
-- Connect run publication to a shared MemTable owner and tie the
-  relation file lifecycle to the Table Access Method. Compaction needs
-  a manifest generation that replaces several runs atomically and lets
-  readers pin the previous generation.
-- Tie each row version to PostgreSQL XIDs and command IDs. Vacuum must
-  reclaim aborted and obsolete versions and freeze surviving XIDs before
-  advancing the relation's horizon. A transaction-status check alone
-  becomes invalid once the relevant status history can be discarded.
-- Allocate tuple-version IDs independently of run positions. The eventual
-  mapping must resolve PostgreSQL `ItemPointer` values through flush and
-  compaction and survive restart. B-tree uniqueness probes use
-  `SnapshotDirty` and must be able to report a conflicting transaction to
-  the B-tree code even when the row is uncommitted.
-- Add recovery and concurrency validation before enabling background
-  compaction or synchronous indexes. Buffered secondary indexing requires
-  an index scan path that merges durable pending entries in key order
-  with the B-tree path. Standard B-tree scans have no pending-entry source.
-- Collect equality lookup and miss statistics at the index lookup
-  boundary for later Bloom filter experiments. Ordered range queries
-  require a separate path from membership filtering.
+- Vacuum and freezing need a safe rewrite or equivalent immutable metadata
+  so old XIDs can be frozen and aborted rows removed. LSM tables retain
+  their initial frozen horizon. This limits long-running experimental
+  clusters and keeps PostgreSQL from discarding transaction status needed
+  by surviving tuples.
+- Stable IDs need efficient lookup across runs and index lifetime rules.
+  B-tree uniqueness checks need `SnapshotDirty` and must report conflicting
+  transactions. Attaching indexes is disabled until those contracts work.
+- UPDATE, DELETE and row locks need version chains or tombstones with
+  snapshot-aware reclamation. Compaction needs atomic manifest generations
+  and reader pins on retired generations.
+- Parallel and backward scans, Serializable isolation, logical decoding,
+  external TOAST, temporary and unlogged LSM tables, ANALYZE and VACUUM
+  remain unsupported. On the default 8 KiB block size, serialized tuples
+  are limited to 8,096 bytes.

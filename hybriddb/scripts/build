@@ -7,6 +7,7 @@ pin=7b538b9f2c09b4da8785f3dbded9f6d8a141bde7
 stage=$(mktemp -d)
 trap 'rm -rf -- "$stage"' EXIT
 
+build_args=()
 case ${1:-baseline} in
   baseline)
     git -C "$root" archive "$pin" | tar -xf - -C "$stage"
@@ -19,8 +20,12 @@ case ${1:-baseline} in
       Makefile meson.build meson_options.txt COPYRIGHT |
       (cd "$root" && tar --null -T - -cf -) | tar -xf - -C "$stage"
     image=hybriddb-modified:local
+    if [[ ${HYBRIDDB_ASSERTIONS:-0} == 1 ]]; then
+      build_args+=(--build-arg 'PG_CONFIGURE_OPTIONS=--enable-cassert --enable-injection-points')
+      image=hybriddb-modified:assert
+    fi
     ;;
   *) echo 'Usage: build [baseline|modified]' >&2; exit 2 ;;
 esac
 
-docker build --platform linux/arm64 --file "$project/docker/Dockerfile" -t "$image" "$stage"
+docker build --platform linux/arm64 --file "$project/docker/Dockerfile"   -t "$image" ${build_args[@]+"${build_args[@]}"} "$stage"
