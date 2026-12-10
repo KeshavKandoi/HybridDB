@@ -8,6 +8,7 @@
 #ifndef LSM_RUN_H
 #define LSM_RUN_H
 
+#include "storage/buf.h"
 #include "storage/bufpage.h"
 #include "utils/relcache.h"
 
@@ -35,10 +36,21 @@ typedef struct LsmRun
 extern BlockNumber LsmRunAppend(Relation rel, const char *const *blocks,
 							   uint32 nblocks);
 extern uint64 LsmRunLastKey(Relation rel);
+typedef struct LsmRunLookupStats
+{
+	uint32		probe_pages;
+	uint32		manifests;
+} LsmRunLookupStats;
+
+extern bool LsmRunFind(Relation rel, uint64 key, LsmRun *run,
+					  LsmRunLookupStats *stats);
 extern bool LsmRunNext(Relation rel, BlockNumber limit, BlockNumber *next,
 					  LsmRun *run);
 extern void LsmRunReadBlock(Relation rel, const LsmRun *run, uint32 ordinal,
 						   char *bytes);
+extern bool LsmRunSampleBuffer(Relation rel, Buffer buffer, char *bytes);
+extern void LsmRunRewriteBlock(Relation rel, const LsmRun *run,
+							  uint32 ordinal, const char *bytes);
 /* Returns the candidate data block or run->nblocks for a key in a gap. */
 extern uint32 LsmRunFindBlock(const LsmRun *run, uint64 key);
 

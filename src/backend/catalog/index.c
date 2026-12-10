@@ -769,10 +769,11 @@ index_create(Relation heapRelation,
 	MultiXactId relminmxid;
 	bool		create_storage = !RelFileNumberIsValid(relFileNumber);
 
-	if (heapRelation->rd_rel->relam == LSM_TABLE_AM_OID)
+	if (heapRelation->rd_rel->relam == LSM_TABLE_AM_OID &&
+		(accessMethodId != BTREE_AM_OID || concurrent))
 		ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-				 errmsg("indexes are not supported for LSM tables")));
+				 errmsg("LSM tables require non-concurrent B-tree index builds")));
 
 	/* constraint flags can only be set when a constraint is requested */
 	Assert((constr_flags == 0) ||
@@ -3004,6 +3005,7 @@ index_build(Relation heapRelation,
 	 * Note that planner considers parallel safety for us.
 	 */
 	if (parallel && IsNormalProcessingMode() &&
+		heapRelation->rd_rel->relam != LSM_TABLE_AM_OID &&
 		indexRelation->rd_indam->amcanbuildparallel)
 		indexInfo->ii_ParallelWorkers =
 			plan_create_index_workers(RelationGetRelid(heapRelation),

@@ -7,6 +7,7 @@
  */
 #include "postgres.h"
 
+#include "access/genam.h"
 #include "access/htup_details.h"
 #include "access/lsm_block.h"
 #include "access/lsm_run.h"
@@ -17,12 +18,19 @@
 #include "access/transam.h"
 #include "access/xact.h"
 #include "access/xlog.h"
+#include "catalog/index.h"
 #include "catalog/storage.h"
-#include "executor/tuptable.h"
+#include "commands/progress.h"
+#include "commands/vacuum.h"
+#include "executor/executor.h"
 #include "fmgr.h"
 #include "miscadmin.h"
+#include "pgstat.h"
+#include "utils/backend_progress.h"
 #include "utils/fmgrprotos.h"
 #include "storage/bufmgr.h"
+#include "storage/lmgr.h"
+#include "storage/procarray.h"
 #include "utils/rel.h"
 #include "utils/snapmgr.h"
 
@@ -61,6 +69,8 @@ lsm_unsupported(const char *operation)
 static void
 lsm_check_isolation(void)
 {
+	if (RecoveryInProgress())
+		lsm_unsupported("Hot standby access");
 	if (IsolationIsSerializable())
 		lsm_unsupported("Serializable isolation");
 }
@@ -99,8 +109,10 @@ lsm_scan_begin(Relation rel, Snapshot snapshot, int nkeys,
 	LsmScan    *scan;
 
 	lsm_check_isolation();
-	if (pscan || nkeys || !snapshot || !IsMVCCSnapshot(snapshot) ||
-		(flags & SO_TYPE_SEQSCAN) == 0)
+	if (pscan || nkeys ||
+		((flags & SO_TYPE_ANALYZE) == 0 &&
+		 (!snapshot || (!IsMVCCSnapshot(snapshot) && snapshot != SnapshotSelf) ||
+		  (flags & (SO_TYPE_SEQSCAN | SO_TYPE_TIDSCAN)) == 0)))
 		lsm_unsupported("This scan type");
 
 	scan = palloc0(sizeof(*scan));
@@ -131,9 +143,62 @@ lsm_scan_rescan(TableScanDesc scan, ScanKey key, bool set_params,
 static bool
 lsm_visible(TransactionId xmin, CommandId cid, Snapshot snapshot)
 {
+	bool		dirty = snapshot->snapshot_type == SNAPSHOT_DIRTY;
+	bool		nonvacuumable = snapshot->snapshot_type == SNAPSHOT_NON_VACUUMABLE;
+
+	if (dirty)
+	{
+		snapshot->xmin = InvalidTransactionId;
+		snapshot->xmax = InvalidTransactionId;
+		snapshot->speculativeToken = 0;
+	}
+	else if (!IsMVCCSnapshot(snapshot) && !nonvacuumable &&
+			 snapshot->snapshot_type != SNAPSHOT_SELF)
+		lsm_unsupported("This snapshot type");
+
+	if (TransactionIdEquals(xmin, FrozenTransactionId))
+		return true;
 	if (TransactionIdIsCurrentTransactionId(xmin))
-		return cid < snapshot->curcid;
-	return !XidInMVCCSnapshot(xmin, snapshot) && TransactionIdDidCommit(xmin);
+		return !IsMVCCSnapshot(snapshot) || cid < snapshot->curcid;
+	if (IsMVCCSnapshot(snapshot))
+		return !XidInMVCCSnapshot(xmin, snapshot) && TransactionIdDidCommit(xmin);
+	if (TransactionIdIsInProgress(xmin))
+	{
+		if (dirty)
+			snapshot->xmin = xmin;
+		return dirty || nonvacuumable;
+	}
+	return TransactionIdDidCommit(xmin);
+}
+
+static void
+lsm_read_record(const void *data, uint32 len, LsmTupleRecord *record)
+{
+	if (len < sizeof(*record))
+		elog(ERROR, "truncated LSM tuple record");
+	memcpy(record, data, sizeof(*record));
+	if (record->version != LSM_TUPLE_VERSION ||
+		record->length < SizeofHeapTupleHeader ||
+		record->length != len - sizeof(*record) ||
+		(!TransactionIdIsNormal(record->xmin) &&
+		 !TransactionIdEquals(record->xmin, FrozenTransactionId)))
+		elog(ERROR, "invalid LSM tuple record");
+}
+
+static void
+lsm_store_record(Relation rel, uint64 key, const void *data,
+				 const LsmTupleRecord *record, TupleTableSlot *slot)
+{
+	HeapTuple	tuple = palloc(HEAPTUPLESIZE + record->length);
+
+	tuple->t_data = (HeapTupleHeader) ((char *) tuple + HEAPTUPLESIZE);
+	tuple->t_len = record->length;
+	tuple->t_tableOid = RelationGetRelid(rel);
+	lsm_set_tid(&tuple->t_self, key);
+	memcpy(tuple->t_data, (const char *) data + sizeof(*record), record->length);
+	if (TransactionIdEquals(record->xmin, FrozenTransactionId))
+		HeapTupleHeaderSetXminFrozen(tuple->t_data);
+	ExecStoreHeapTuple(tuple, slot, true);
 }
 
 static bool
@@ -150,7 +215,6 @@ lsm_scan_getnextslot(TableScanDesc descriptor, ScanDirection direction,
 	for (;;)
 	{
 		LsmTupleRecord record;
-		HeapTuple	tuple;
 		const void *data;
 		uint64		key;
 		uint32		len;
@@ -165,31 +229,18 @@ lsm_scan_getnextslot(TableScanDesc descriptor, ScanDirection direction,
 				scan->block = 0;
 			}
 			LsmRunReadBlock(rel, &scan->run, scan->block++, scan->bytes);
-			if (!LsmBlockOpen(&scan->view, scan->bytes, sizeof(scan->bytes)) ||
-				scan->view.count == 0)
+			if (!LsmBlockOpen(&scan->view, scan->bytes, sizeof(scan->bytes)))
 				elog(ERROR, "invalid LSM table data block");
 			scan->record = 0;
+			if (scan->view.count == 0)
+				continue;
 		}
 		data = LsmBlockRecord(&scan->view, scan->record++, &key, &len);
-		if (len < sizeof(record))
-			elog(ERROR, "truncated LSM tuple record");
-		memcpy(&record, data, sizeof(record));
-		if (record.version != LSM_TUPLE_VERSION ||
-			record.length < SizeofHeapTupleHeader ||
-			record.length != len - sizeof(record) ||
-			!TransactionIdIsNormal(record.xmin))
-			elog(ERROR, "invalid LSM tuple record");
+		lsm_read_record(data, len, &record);
 		if (!lsm_visible(record.xmin, record.cid, descriptor->rs_snapshot))
 			continue;
 
-		tuple = palloc(HEAPTUPLESIZE + record.length);
-		tuple->t_data = (HeapTupleHeader) ((char *) tuple + HEAPTUPLESIZE);
-		tuple->t_len = record.length;
-		tuple->t_tableOid = RelationGetRelid(rel);
-		lsm_set_tid(&tuple->t_self, key);
-		memcpy(tuple->t_data, (const char *) data + sizeof(record), record.length);
-		ExecStoreHeapTuple(tuple, slot, true);
-		slot->tts_tableOid = tuple->t_tableOid;
+		lsm_store_record(rel, key, data, &record, slot);
 		return true;
 	}
 }
@@ -271,6 +322,7 @@ lsm_multi_insert(Relation rel, TupleTableSlot **slots, int nslots,
 		LsmStageRelease(stage);
 		CHECK_FOR_INTERRUPTS();
 	}
+	pgstat_count_heap_insert(rel, nslots);
 }
 
 static void
@@ -340,79 +392,150 @@ lsm_parallelscan_reinitialize(Relation rel,
 	pg_unreachable();
 }
 
-static struct IndexFetchTableData *
+static bool lsm_tuple_fetch_row_version(Relation rel, ItemPointer tid,
+										 Snapshot snapshot, TupleTableSlot *slot);
+
+static IndexFetchTableData *
 lsm_index_fetch_begin(Relation rel)
 {
-	lsm_unsupported("Indexes");
-	pg_unreachable();
+	IndexFetchTableData *scan = palloc0(sizeof(*scan));
+
+	lsm_check_isolation();
+	scan->rel = rel;
+	return scan;
 }
 
 static void
-lsm_index_fetch_reset(struct IndexFetchTableData *data)
+lsm_index_fetch_reset(IndexFetchTableData *scan)
 {
-	lsm_unsupported("Indexes");
-	pg_unreachable();
+	/* There are no retained pins, locations, or version chains. */
 }
 
 static void
-lsm_index_fetch_end(struct IndexFetchTableData *data)
+lsm_index_fetch_end(IndexFetchTableData *scan)
 {
-	lsm_unsupported("Indexes");
-	pg_unreachable();
+	pfree(scan);
 }
 
 static bool
-lsm_index_fetch_tuple(struct IndexFetchTableData *scan,
-			ItemPointer tid,
-			Snapshot snapshot,
-			TupleTableSlot *slot,
-			bool *call_again, bool *all_dead)
+lsm_index_fetch_tuple(IndexFetchTableData *scan, ItemPointer tid,
+					  Snapshot snapshot, TupleTableSlot *slot,
+					  bool *call_again, bool *all_dead)
 {
-	lsm_unsupported("Indexes");
-	pg_unreachable();
+	*call_again = false;
+	if (all_dead)
+		*all_dead = false;
+	return lsm_tuple_fetch_row_version(scan->rel, tid, snapshot, slot);
 }
 
 static bool
-lsm_tuple_fetch_row_version(Relation rel,
-			ItemPointer tid,
-			Snapshot snapshot,
-			TupleTableSlot *slot)
+lsm_decode_tid(ItemPointer tid, uint64 *key)
 {
-	lsm_unsupported("TID scans");
-	pg_unreachable();
+	OffsetNumber offset;
+	BlockNumber block;
+
+	if (!ItemPointerIsValid(tid))
+		return false;
+	offset = ItemPointerGetOffsetNumber(tid);
+	block = ItemPointerGetBlockNumber(tid);
+	if (offset > LSM_TID_OFFSETS || block > MaxBlockNumber)
+		return false;
+	*key = (uint64) block * LSM_TID_OFFSETS + offset;
+	return true;
+}
+
+static const void *
+lsm_find_record(Relation rel, ItemPointer tid, char *bytes, uint64 *key,
+				LsmTupleRecord *record)
+{
+	uint64		found;
+	LsmRun		run;
+	uint32		block;
+	uint32		len;
+	LsmBlockView view;
+	const void *data;
+	LsmRunLookupStats stats = {0};
+
+	if (!lsm_decode_tid(tid, key))
+		return NULL;
+	if (!LsmRunFind(rel, *key, &run, &stats) ||
+		(block = LsmRunFindBlock(&run, *key)) == run.nblocks)
+	{
+		elog(DEBUG2, "LSM lookup: %u probe pages, %u manifests, 0 data blocks, 0 records",
+			 stats.probe_pages, stats.manifests);
+		return NULL;
+	}
+	LsmRunReadBlock(rel, &run, block, bytes);
+	if (!LsmBlockOpen(&view, bytes, LSM_RUN_BLOCK_BYTES))
+		elog(ERROR, "invalid LSM table data block");
+	data = LsmBlockRecord(&view, LsmBlockLowerBound(&view, *key), &found, &len);
+	elog(DEBUG2, "LSM lookup: %u probe pages, %u manifests, 1 data block, %d records",
+		 stats.probe_pages, stats.manifests, data != NULL && found == *key);
+	if (!data || found != *key)
+		return NULL;
+	lsm_read_record(data, len, record);
+	return data;
 }
 
 static bool
-lsm_tuple_tid_valid(TableScanDesc scan,
-			ItemPointer tid)
+lsm_tuple_fetch_row_version(Relation rel, ItemPointer tid, Snapshot snapshot,
+							TupleTableSlot *slot)
 {
-	lsm_unsupported("TID scans");
-	pg_unreachable();
+	char		bytes[LSM_RUN_BLOCK_BYTES];
+	uint64		key;
+	LsmTupleRecord record;
+	const void *data;
+
+	lsm_check_isolation();
+	ExecClearTuple(slot);
+	if (snapshot->snapshot_type == SNAPSHOT_DIRTY)
+	{
+		snapshot->xmin = InvalidTransactionId;
+		snapshot->xmax = InvalidTransactionId;
+		snapshot->speculativeToken = 0;
+	}
+	data = lsm_find_record(rel, tid, bytes, &key, &record);
+	if (!data || !lsm_visible(record.xmin, record.cid, snapshot))
+		return false;
+	lsm_store_record(rel, key, data, &record, slot);
+	return true;
+}
+
+static bool
+lsm_tuple_tid_valid(TableScanDesc scan, ItemPointer tid)
+{
+	uint64		key;
+
+	return lsm_decode_tid(tid, &key);
 }
 
 static void
-lsm_tuple_get_latest_tid(TableScanDesc scan,
-			ItemPointer tid)
+lsm_tuple_get_latest_tid(TableScanDesc scan, ItemPointer tid)
 {
-	lsm_unsupported("TID scans");
-	pg_unreachable();
+	/* Insert-only LSM tuples have no successor versions. */
 }
 
 static bool
-lsm_tuple_satisfies_snapshot(Relation rel,
-			TupleTableSlot *slot,
-			Snapshot snapshot)
+lsm_tuple_satisfies_snapshot(Relation rel, TupleTableSlot *slot,
+							 Snapshot snapshot)
 {
-	lsm_unsupported("Snapshot rechecks");
-	pg_unreachable();
+	bool		should_free;
+	HeapTuple	tuple = ExecFetchSlotHeapTuple(slot, false, &should_free);
+	bool		visible = lsm_visible(HeapTupleHeaderGetXmin(tuple->t_data),
+									  HeapTupleHeaderGetRawCommandId(tuple->t_data),
+									  snapshot);
+
+	if (should_free)
+		heap_freetuple(tuple);
+	return visible;
 }
 
 static TransactionId
-lsm_index_delete_tuples(Relation rel,
-			TM_IndexDeleteOp *delstate)
+lsm_index_delete_tuples(Relation rel, TM_IndexDeleteOp *delstate)
 {
-	lsm_unsupported("Indexes");
-	pg_unreachable();
+	/* Reserve deletion for VACUUM, which holds the relation exclusively. */
+	delstate->ndeltids = 0;
+	return InvalidTransactionId;
 }
 
 static void
@@ -506,49 +629,240 @@ lsm_relation_copy_for_cluster(Relation OldTable,
 	pg_unreachable();
 }
 
+static bool
+lsm_index_vacuum_dead(ItemPointer tid, void *state)
+{
+	Relation	rel = state;
+	char		bytes[LSM_RUN_BLOCK_BYTES];
+	uint64		key;
+	LsmTupleRecord record;
+
+	/* Includes orphans left if a prior vacuum stopped after its rewrites. */
+	return lsm_find_record(rel, tid, bytes, &key, &record) == NULL;
+}
+
 static void
-lsm_relation_vacuum(Relation rel,
-			struct VacuumParams *params,
-			BufferAccessStrategy bstrategy)
+lsm_vacuum_indexes(Relation rel, List *indexes, double live,
+				   BufferAccessStrategy strategy, bool verbose)
 {
-	lsm_unsupported("VACUUM");
-	pg_unreachable();
+	ListCell   *cell;
+
+	foreach(cell, indexes)
+	{
+		Relation	index = index_open(lfirst_oid(cell), RowExclusiveLock);
+		IndexVacuumInfo info = {0};
+		IndexBulkDeleteResult *stats;
+
+		info.index = index;
+		info.heaprel = rel;
+		info.num_heap_tuples = live;
+		info.message_level = verbose ? INFO : DEBUG2;
+		info.strategy = strategy;
+		stats = index_bulk_delete(&info, NULL, lsm_index_vacuum_dead, rel);
+		stats = index_vacuum_cleanup(&info, stats);
+		if (stats)
+		{
+			vac_update_relstats(index, stats->num_pages, stats->num_index_tuples,
+								0, false, InvalidTransactionId, InvalidMultiXactId,
+								NULL, NULL, false);
+			pfree(stats);
+		}
+		index_close(index, RowExclusiveLock);
+	}
+}
+
+static void
+lsm_relation_vacuum(Relation rel, struct VacuumParams *params,
+					BufferAccessStrategy bstrategy)
+{
+	Oid			relid = RelationGetRelid(rel);
+	struct VacuumCutoffs cutoffs;
+	BlockNumber limit;
+	BlockNumber next = 0;
+	LsmRun		run;
+	int64		live = 0;
+	int64		dead = 0;
+	bool		rewrote = false;
+	List	   *indexes;
+
+	if (wal_level != WAL_LEVEL_REPLICA)
+		lsm_unsupported("VACUUM with wal_level other than replica");
+	/* Do not wait for an upgrade while holding the normal vacuum lock. */
+	if (!ConditionalLockRelationOid(relid, AccessExclusiveLock))
+	{
+		if (params->options & VACOPT_VERBOSE)
+			ereport(INFO, (errmsg("skipping LSM vacuum of \"%s\": relation is busy",
+								 RelationGetRelationName(rel))));
+		return;
+	}
+
+	vacuum_get_cutoffs(rel, params, &cutoffs);
+	limit = RelationGetNumberOfBlocks(rel);
+	while (LsmRunNext(rel, limit, &next, &run))
+	{
+		for (uint32 block = 0; block < run.nblocks; block++)
+		{
+			char		bytes[LSM_RUN_BLOCK_BYTES];
+			char		rewrite[LSM_RUN_BLOCK_BYTES];
+			LsmBlockView view;
+			LsmBlockBuilder builder;
+			bool		changed = false;
+
+			CHECK_FOR_INTERRUPTS();
+			LsmRunReadBlock(rel, &run, block, bytes);
+			if (!LsmBlockOpen(&view, bytes, sizeof(bytes)))
+				elog(ERROR, "invalid LSM table data block");
+			LsmBlockBegin(&builder, rewrite, sizeof(rewrite));
+			for (uint32 i = 0; i < view.count; i++)
+			{
+				LsmTupleRecord record;
+				uint64		key;
+				uint32		len;
+				const void *data = LsmBlockRecord(&view, i, &key, &len);
+
+				lsm_read_record(data, len, &record);
+				if (!TransactionIdEquals(record.xmin, FrozenTransactionId) &&
+					TransactionIdPrecedes(record.xmin, cutoffs.OldestXmin))
+				{
+					changed = true;
+					if (!TransactionIdDidCommit(record.xmin))
+						continue;
+					record.xmin = FrozenTransactionId;
+					memcpy((char *) data, &record, sizeof(record));
+				}
+
+				if (TransactionIdEquals(record.xmin, FrozenTransactionId) ||
+					TransactionIdDidCommit(record.xmin))
+					live++;
+				else
+					dead++;
+
+				if (LsmBlockAppend(&builder, key, data, len) != LSM_BLOCK_APPENDED)
+					elog(ERROR, "could not rebuild LSM data block");
+			}
+			if (changed)
+			{
+				LsmBlockSeal(&builder);
+				LsmRunRewriteBlock(rel, &run, block, rewrite);
+				rewrote = true;
+			}
+		}
+	}
+	/* Catalog horizons can only follow durable rewrites of all survivors. */
+	if (rewrote)
+		XLogFlush(XactLastRecEnd);
+	indexes = RelationGetIndexList(rel);
+	if (params->index_cleanup != VACOPTVALUE_DISABLED)
+		lsm_vacuum_indexes(rel, indexes, live, bstrategy, params->options & VACOPT_VERBOSE);
+	vac_update_relstats(rel, limit, live, 0, indexes != NIL,
+						cutoffs.OldestXmin, cutoffs.OldestMxact, NULL, NULL, false);
+	list_free(indexes);
+	pgstat_report_vacuum(relid, rel->rd_rel->relisshared, live, dead);
+	UnlockRelationOid(relid, AccessExclusiveLock);
 }
 
 static bool
-lsm_scan_analyze_next_block(TableScanDesc scan,
-			ReadStream *stream)
+lsm_scan_analyze_next_block(TableScanDesc descriptor, ReadStream *stream)
 {
-	lsm_unsupported("ANALYZE");
-	pg_unreachable();
+	LsmScan    *scan = (LsmScan *) descriptor;
+	Buffer		buffer = read_stream_next_buffer(stream, NULL);
+
+	if (!BufferIsValid(buffer))
+		return false;
+	scan->view.count = 0;
+	scan->record = 0;
+	if (LsmRunSampleBuffer(descriptor->rs_rd, buffer, scan->bytes) &&
+		!LsmBlockOpen(&scan->view, scan->bytes, sizeof(scan->bytes)))
+		elog(ERROR, "invalid LSM table data block");
+	return true;
 }
 
 static bool
-lsm_scan_analyze_next_tuple(TableScanDesc scan,
-			TransactionId OldestXmin,
-			double *liverows,
-			double *deadrows,
-			TupleTableSlot *slot)
+lsm_scan_analyze_next_tuple(TableScanDesc descriptor, TransactionId OldestXmin,
+							double *liverows, double *deadrows, TupleTableSlot *slot)
 {
-	lsm_unsupported("ANALYZE");
-	pg_unreachable();
+	LsmScan    *scan = (LsmScan *) descriptor;
+
+	ExecClearTuple(slot);
+	while (scan->record < scan->view.count)
+	{
+		LsmTupleRecord record;
+		uint64		key;
+		uint32		len;
+		const void *data = LsmBlockRecord(&scan->view, scan->record++, &key, &len);
+
+		lsm_read_record(data, len, &record);
+		if (TransactionIdEquals(record.xmin, FrozenTransactionId) ||
+			TransactionIdIsCurrentTransactionId(record.xmin) ||
+			(!TransactionIdIsInProgress(record.xmin) &&
+			 TransactionIdDidCommit(record.xmin)))
+		{
+			(*liverows)++;
+			lsm_store_record(descriptor->rs_rd, key, data, &record, slot);
+			return true;
+		}
+		if (!TransactionIdIsInProgress(record.xmin))
+			(*deadrows)++;
+	}
+	return false;
 }
 
 static double
-lsm_index_build_range_scan(Relation table_rel,
-			Relation index_rel,
-			struct IndexInfo *index_info,
-			bool allow_sync,
-			bool anyvisible,
-			bool progress,
-			BlockNumber start_blockno,
-			BlockNumber numblocks,
-			IndexBuildCallback callback,
-			void *callback_state,
-			TableScanDesc scan)
+lsm_index_build_range_scan(Relation table_rel, Relation index_rel,
+						   IndexInfo *index_info, bool allow_sync, bool anyvisible,
+						   bool progress, BlockNumber start_blockno,
+						   BlockNumber numblocks, IndexBuildCallback callback,
+						   void *callback_state, TableScanDesc scan)
 {
-	lsm_unsupported("Indexes");
-	pg_unreachable();
+	EState	   *estate;
+	ExprContext *econtext;
+	ExprState  *predicate;
+	TupleTableSlot *slot;
+	Datum		values[INDEX_MAX_KEYS];
+	bool		isnull[INDEX_MAX_KEYS];
+	double		live = 0;
+
+	if (index_info->ii_Concurrent || anyvisible || scan ||
+		start_blockno != 0 || BlockNumberIsValid(numblocks))
+		lsm_unsupported("This index build mode");
+
+	/*
+	 * A normal build holds a lock excluding writers. SnapshotSelf includes
+	 * all committed rows, including those newer than a transaction snapshot,
+	 * plus this transaction's inserts.
+	 */
+	estate = CreateExecutorState();
+	econtext = GetPerTupleExprContext(estate);
+	slot = table_slot_create(table_rel, NULL);
+	econtext->ecxt_scantuple = slot;
+	predicate = ExecPrepareQual(index_info->ii_Predicate, estate);
+	scan = lsm_scan_begin(table_rel, SnapshotSelf, 0, NULL, NULL, SO_TYPE_SEQSCAN);
+	if (progress)
+		pgstat_progress_update_param(PROGRESS_SCAN_BLOCKS_TOTAL, ((LsmScan *) scan)->limit);
+
+	while (lsm_scan_getnextslot(scan, ForwardScanDirection, slot))
+	{
+		CHECK_FOR_INTERRUPTS();
+		ResetExprContext(econtext);
+		if (progress && ((LsmScan *) scan)->record == 1)
+			pgstat_progress_update_param(PROGRESS_SCAN_BLOCKS_DONE,
+										 ((LsmScan *) scan)->run.manifest +
+										 ((LsmScan *) scan)->block - 1);
+		live++;
+		if (predicate && !ExecQual(predicate, econtext))
+			continue;
+		FormIndexDatum(index_info, slot, estate, values, isnull);
+		callback(index_rel, &slot->tts_tid, values, isnull, true, callback_state);
+	}
+
+	if (progress)
+		pgstat_progress_update_param(PROGRESS_SCAN_BLOCKS_DONE, ((LsmScan *) scan)->limit);
+	lsm_scan_end(scan);
+	ExecDropSingleTupleTableSlot(slot);
+	FreeExecutorState(estate);
+	index_info->ii_ExpressionsState = NIL;
+	index_info->ii_PredicateState = NULL;
+	return live;
 }
 
 static void
