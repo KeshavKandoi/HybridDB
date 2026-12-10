@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+set -euo pipefail
+project=$(cd "$(dirname "$0")/.." && pwd)
+exec docker compose -f "$project/docker/compose.yaml" "$@"

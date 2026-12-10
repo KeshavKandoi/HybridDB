@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+project=$(cd "$(dirname "$0")/.." && pwd)
+case ${1:-baseline} in
+  baseline) service=baseline; am=heap ;;
+  modified) service=modified; am=lsm ;;
+  *) echo 'Usage: benchmark [baseline|modified] [rows] [seconds] [clients] [workload ...]' >&2; exit 2 ;;
+esac
+rows=${2:-1000000}
+duration=${3:-10}
+clients=${4:-4}
+case $rows in 10000|100000|1000000) ;; *) exit 2 ;; esac
+[[ $duration =~ ^[1-9][0-9]*$ && $clients =~ ^[1-9][0-9]*$ ]]
+[[ -s "$project/data/users-$rows.csv" ]]
+shift "$(( $# < 4 ? $# : 4 ))"
+for workload in "$@"; do
+    case $workload in
+        read|miss|range|secondary|mixed90|mixed50|mixed10|update|delete|delete-rollback|insert|insert-random) ;;
+        *) echo "Unknown workload: $workload" >&2; exit 2 ;;
+    esac
+done
+compose=("$project/scripts/compose")
+run_id=$(date -u +%Y%m%dT%H%M%SZ)
+out=$(mktemp -d "$project/results/$service-$rows-$run_id.XXXXXX")
+printf 'Saving benchmark output in %s\n' "$out"
+"${compose[@]}" up -d --wait "$service"
+"${compose[@]}" exec -T "$service" bash -s -- "$am" "$rows" "$duration" "$clients" "$@" \
+    < "$project/benchmarks/run.sh" 2>&1 | tee "$out/benchmark.log"

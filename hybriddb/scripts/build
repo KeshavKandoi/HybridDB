@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+project=$(cd "$(dirname "$0")/.." && pwd)
+root=$(dirname "$project")
+pin=7b538b9f2c09b4da8785f3dbded9f6d8a141bde7
+stage=$(mktemp -d)
+trap 'rm -rf -- "$stage"' EXIT
+
+case ${1:-baseline} in
+  baseline)
+    git -C "$root" archive "$pin" | tar -xf - -C "$stage"
+    image=hybriddb-baseline:7b538b9f2c
+    ;;
+  modified)
+    # Include untracked kernel source and exclude ignored build artifacts.
+    git -C "$root" ls-files -z --cached --others --exclude-standard -- \
+      config src contrib doc configure configure.ac aclocal.m4 GNUmakefile.in \
+      Makefile meson.build meson_options.txt COPYRIGHT |
+      (cd "$root" && tar --null -T - -cf -) | tar -xf - -C "$stage"
+    image=hybriddb-modified:local
+    ;;
+  *) echo 'Usage: build [baseline|modified]' >&2; exit 2 ;;
+esac
+
+docker build --platform linux/arm64 --file "$project/docker/Dockerfile" -t "$image" "$stage"
