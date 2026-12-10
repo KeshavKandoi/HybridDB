@@ -17,6 +17,13 @@ if [ "${#workloads[@]}" -eq 0 ]; then
         fi
     fi
 fi
+if [ "${HYBRIDDB_COMPACT_INSERTS:-0}" = 1 ]; then
+    if [ "$am" != lsm ]; then
+        echo 'Compact inserts require the modified LSM service' >&2
+        exit 2
+    fi
+    export PGOPTIONS="${PGOPTIONS:+$PGOPTIONS }-c lsm.compact_inserts=on"
+fi
 db="hybriddb_benchmark_$(date +%s)_$$"
 scratch=$(mktemp -d)
 createdb "$db"
@@ -28,6 +35,9 @@ postgres --version
 pg_config --configure
 uname -m
 "${sql[@]}" -c 'SHOW fsync' -c 'SHOW synchronous_commit' -c 'SHOW full_page_writes' -c 'SHOW shared_buffers'
+if [ "${HYBRIDDB_COMPACT_INSERTS:-0}" = 1 ]; then
+    "${sql[@]}" -c 'SHOW lsm.compact_inserts'
+fi
 "${sql[@]}" -v am="$am" -f "$base/schema.sql"
 "${sql[@]}" -c 'CREATE SEQUENCE insert_ids' -c "CREATE SEQUENCE delete_ids MAXVALUE $rows"
 wal_before=$("${sql[@]}" -Atc 'SELECT pg_current_wal_insert_lsn()')

@@ -264,7 +264,8 @@ lsm_multi_insert(Relation rel, TupleTableSlot **slots, int nslots,
 	while (i < nslots)
 	{
 		LsmStage   *stage = LsmStageAcquire(rel);
-		uint64		key = LsmRunLastKey(rel);
+		LsmRun		tail;
+		uint64		key = LsmRunLastKey(rel, &tail);
 
 		for (int start = i; i < nslots; i++)
 		{
@@ -316,7 +317,7 @@ lsm_multi_insert(Relation rel, TupleTableSlot **slots, int nslots,
 			if (result != LSM_MEMTABLE_INSERTED)
 				elog(ERROR, "could not stage an LSM tuple");
 		}
-		LsmStagePublish(stage, rel);
+		LsmStagePublish(stage, rel, &tail);
 		/*
 		 * Publication copied the run into permanent buffers and inserted
 		 * their WAL images. The staging arena is no longer referenced.
@@ -399,7 +400,8 @@ lsm_parallelscan_reinitialize(Relation rel,
 /*
  * Each index fetch owns one manifest and one validated block image. The
  * scan's relation lock excludes vacuum rewrites and file replacement.
- * Appends leave these pages unchanged. There are no retained buffer pins.
+ * Tail appends leave existing keys and bytes unchanged. A key beyond the
+ * cached fence forces resolution again. There are no retained buffer pins.
  */
 typedef struct LsmLookup
 {
