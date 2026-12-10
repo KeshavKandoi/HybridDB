@@ -1,6 +1,9 @@
 PostgreSQL Database Management System
 =====================================
 
+This checkout also contains [HybridDB](hybriddb/README.md), an experimental
+LSM storage project for PostgreSQL 17.
+
 This directory contains the source code distribution of the PostgreSQL
 database management system.
 
