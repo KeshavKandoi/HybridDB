@@ -208,28 +208,63 @@ the transaction status of the original inserter. Vacuum can reclaim
 and freeze packed tuples through the existing rewrite path, and
 truncate/drop use PostgreSQL's physical relation lifecycle.
 
-## Buffered-write and compaction prerequisites
+## Transactional compaction and the generation directory
 
-The staging arena remains transient. Compact tail pages accumulate
-records across transactions in PostgreSQL's buffer manager. They
-are already sorted by logical TID and are directly readable using
-native B-tree indexes. There is no relation-specific active shared
-skip list, frozen generation, flush queue or LSM background worker.
+`SELECT lsm_compact('table_name')` runs a manual whole-relation rewrite and
+returns the new generation number. It requires ownership, a writable
+primary, and an exclusive relation lock held through transaction end.
+It streams logically ordered runs into dense replacement blocks, removes
+versions with known-aborted XIDs, and retains every other tuple's bytes
+and logical TID. The preexisting frozen XID and MultiXact catalog
+horizons carry forward. B-tree indexes still reference the same TIDs.
 
-A future generation directory needs a WAL-managed root and a logical
-allocation high-water mark independent of physical run addresses.
-A flusher could write replacement extents that readers cannot yet
-reach, then publish the new root after all constituent WAL records
-have been inserted. Readers need to pin the directory version they
-resolve through. The old root remains authoritative if a crash
-interrupts the build before publication. After publication, readers
-with the old root still need its pages, and reclamation must wait
-for those readers and the required checkpoint state.
+The replacement main fork has four regions in order:
 
-The persistent tail can serve as the recovery source for any future
-active MemTable mirroring its contents. Switching readers from that
-tail to a flushed generation requires an atomic routing change that
-preserves the original XID, command ID and logical TID. Vacuum must
-account for every reachable generation before advancing transaction
-horizons. This protocol requires a new directory and explicit reader
-lifetime tracking. Neither is part of compact tail mode.
+1. A generation root at block zero.
+2. The compacted data runs.
+3. Checksummed directory pages containing logical fences and physical
+   manifest/block references.
+4. An ordinary append-ordered suffix used for later inserts.
+
+The root stores the format version, relation OID, physical file number,
+current and preceding generation IDs, region boundaries, entry count,
+and the logical TID high-water mark. The mark survives compaction even
+when no tuples survive. A point lookup within the directory's coverage
+binary-searches the directory pages and entries. A later key uses the
+existing physical bisection on the suffix. The relation cache holds only
+the immutable root and its locator. The scan-local cache retains a
+validated data block, with the usual per-tuple MVCC checks.
+
+PostgreSQL creates and WAL-logs the replacement file inside the
+transaction. The compactor writes all data and directory pages before
+writing the root. The transaction's catalog update to the physical
+file number becomes authoritative at commit. An abort or a crash
+before commit retains the old authoritative file. PostgreSQL retires
+the old file at commit and reclaims its space through the storage
+manager and checkpoint lifecycle. Compaction temporarily needs room
+for both files. A transaction that runs abort cleanup removes its
+replacement. A server crash before abort cleanup can leave an
+unreferenced replacement file, which the directory never exposes as
+live storage. Phase 7 has no crash-orphan sweep or per-block free list.
+
+Physical lifetime and SQL visibility are separate. A transaction that
+has opened the table holds a relation lock and can finish reading the
+old file before the compactor proceeds. A transaction with an older
+snapshot that opens the table after the rewrite uses the replacement
+file and still evaluates the original tuple XIDs and command IDs.
+Storage replacement also invalidates cached locations. VACUUM and
+ANALYZE route around directory pages and ordinary table scans skip them.
+
+## Remaining online storage work
+
+Compaction is caller-triggered and exclusive. There are no LSM background
+workers, shared active or frozen MemTable generations, flush queues,
+or online extent reuse. The persistent tail remains the durable source
+for newly inserted records, and PostgreSQL can checkpoint it directly.
+
+Online work needs versioned directory handles with reader pins independent
+of SQL snapshots, plus a way to route inserts and point lookups during a
+generation switch. Reclamation will need to wait for readers that retained
+the retired directory and for the required checkpoint state. A shared
+skip-list mirror should be tested against the durable tail before accepting
+its extra memory and publication cost.
