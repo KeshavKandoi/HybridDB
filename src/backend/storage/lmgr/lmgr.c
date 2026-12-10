@@ -1264,6 +1264,14 @@ DescribeLockTag(StringInfo buf, const LOCKTAG *tag)
 							 tag->locktag_field2,
 							 tag->locktag_field1);
 			break;
+		case LOCKTAG_LSM_ROW:
+			appendStringInfo(buf,
+							 _("LSM row (%u,%u) of relation %u of database %u"),
+							 tag->locktag_field3,
+							 tag->locktag_field4,
+							 tag->locktag_field2,
+							 tag->locktag_field1);
+			break;
 		case LOCKTAG_TUPLE:
 			appendStringInfo(buf,
 							 _("tuple (%u,%u) of relation %u of database %u"),

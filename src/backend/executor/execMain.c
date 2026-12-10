@@ -1031,12 +1031,10 @@ CheckValidResultRelNew(ResultRelInfo *resultRelInfo, CmdType operation,
 		   IsInplaceUpdateRelation(resultRel));
 
 	if (resultRel->rd_rel->relam == LSM_TABLE_AM_OID &&
-		(operation != CMD_INSERT || onConflictAction != ONCONFLICT_NONE))
+		(operation == CMD_MERGE || onConflictAction != ONCONFLICT_NONE))
 		ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				 errmsg("%s is not supported for LSM tables",
-						operation == CMD_UPDATE ? "UPDATE" :
-						operation == CMD_DELETE ? "DELETE" :
 						operation == CMD_MERGE ? "MERGE" : "ON CONFLICT")));
 
 

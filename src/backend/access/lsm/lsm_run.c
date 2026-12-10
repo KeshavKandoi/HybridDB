@@ -496,8 +496,8 @@ LsmRunSampleBuffer(Relation rel, Buffer buffer, char *bytes)
 }
 
 /*
- * VACUUM holds AccessExclusiveLock. The original fences remain as durable
- * allocated-key bounds, even when an entire data block becomes empty.
+ * The caller serializes modifications of the block. Original fences remain
+ * durable allocated-key bounds even if VACUUM empties the block.
  */
 void
 LsmRunRewriteBlock(Relation rel, const LsmRun *run, uint32 ordinal,
@@ -513,6 +513,5 @@ LsmRunRewriteBlock(Relation rel, const LsmRun *run, uint32 ordinal,
 	lsm_run_write_page(image, RelationGetRelid(rel), run->manifest, ordinal + 1,
 					   bytes, LSM_RUN_BLOCK_BYTES);
 	GenericXLogFinish(state);
-	INJECTION_POINT("lsm-vacuum-after-rewrite");
 	UnlockReleaseBuffer(buffer);
 }

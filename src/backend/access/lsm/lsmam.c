@@ -34,6 +34,7 @@
 #include "pgstat.h"
 #include "utils/acl.h"
 #include "utils/backend_progress.h"
+#include "utils/datum.h"
 #include "utils/injection_point.h"
 #include "utils/lsyscache.h"
 #include "utils/fmgrprotos.h"
@@ -44,6 +45,8 @@
 #include "utils/snapmgr.h"
 
 #define LSM_TUPLE_VERSION 1
+#define LSM_MUTATED_TUPLE_VERSION 2
+#define LSM_SUCCESSOR_TUPLE_VERSION 3
 #define LSM_MAX_TUPLE_BYTES (LSM_RUN_BLOCK_BYTES - 32 - sizeof(LsmTupleRecord))
 #define LSM_TID_OFFSETS MaxOffsetNumber
 
@@ -63,6 +66,7 @@ typedef struct LsmScan
 	LsmRun		run;
 	uint32		block;
 	uint32		record;
+	bool		current_live;
 	LsmBlockView view;
 	char		bytes[LSM_RUN_BLOCK_BYTES];
 } LsmScan;
@@ -120,7 +124,8 @@ lsm_scan_begin(Relation rel, Snapshot snapshot, int nkeys,
 	lsm_check_isolation();
 	if (pscan || nkeys ||
 		((flags & SO_TYPE_ANALYZE) == 0 &&
-		 (!snapshot || (!IsMVCCSnapshot(snapshot) && snapshot != SnapshotSelf) ||
+		 (!snapshot || (!IsMVCCSnapshot(snapshot) && snapshot != SnapshotSelf &&
+			 snapshot->snapshot_type != SNAPSHOT_NON_VACUUMABLE) ||
 		  (flags & (SO_TYPE_SEQSCAN | SO_TYPE_TIDSCAN)) == 0)))
 		lsm_unsupported("This scan type");
 
@@ -150,7 +155,7 @@ lsm_scan_rescan(TableScanDesc scan, ScanKey key, bool set_params,
 }
 
 static bool
-lsm_visible(TransactionId xmin, CommandId cid, Snapshot snapshot)
+lsm_insertion_visible(TransactionId xmin, CommandId cid, Snapshot snapshot)
 {
 	bool		dirty = snapshot->snapshot_type == SNAPSHOT_DIRTY;
 	bool		nonvacuumable = snapshot->snapshot_type == SNAPSHOT_NON_VACUUMABLE;
@@ -161,6 +166,8 @@ lsm_visible(TransactionId xmin, CommandId cid, Snapshot snapshot)
 		snapshot->xmax = InvalidTransactionId;
 		snapshot->speculativeToken = 0;
 	}
+	else if (snapshot->snapshot_type == SNAPSHOT_ANY)
+		return true;
 	else if (!IsMVCCSnapshot(snapshot) && !nonvacuumable &&
 			 snapshot->snapshot_type != SNAPSHOT_SELF)
 		lsm_unsupported("This snapshot type");
@@ -186,12 +193,82 @@ lsm_read_record(const void *data, uint32 len, LsmTupleRecord *record)
 	if (len < sizeof(*record))
 		elog(ERROR, "truncated LSM tuple record");
 	memcpy(record, data, sizeof(*record));
-	if (record->version != LSM_TUPLE_VERSION ||
+	if ((record->version != LSM_TUPLE_VERSION &&
+		 record->version != LSM_MUTATED_TUPLE_VERSION &&
+		 record->version != LSM_SUCCESSOR_TUPLE_VERSION) ||
 		record->length < SizeofHeapTupleHeader ||
-		record->length != len - sizeof(*record) ||
+		(uint64) sizeof(*record) + record->length +
+		(record->version == LSM_SUCCESSOR_TUPLE_VERSION ? sizeof(uint64) : 0) != len ||
 		(!TransactionIdIsNormal(record->xmin) &&
 		 !TransactionIdEquals(record->xmin, FrozenTransactionId)))
 		elog(ERROR, "invalid LSM tuple record");
+}
+
+/*
+ * The serialized tuple header supplies xmax, cmax and the successor TID.
+ * The outer record retains cmin independently, including for self-updates.
+ * Copy the header because sorted records have no alignment guarantee.
+ */
+static void
+lsm_record_header(const void *data, HeapTupleHeaderData *header)
+{
+	memcpy(header, (const char *) data + sizeof(LsmTupleRecord),
+		   SizeofHeapTupleHeader);
+}
+
+/* All versions of one row use the original logical ID as their lock tag. */
+static uint64
+lsm_record_root(const void *data, const LsmTupleRecord *record, uint64 key)
+{
+	uint64 root;
+
+	if (record->version != LSM_SUCCESSOR_TUPLE_VERSION)
+		return key;
+	memcpy(&root, (const char *) data + sizeof(*record) + record->length,
+		   sizeof(root));
+	if (root == 0 || root >= key)
+		elog(ERROR, "invalid LSM row lock identity");
+	return root;
+}
+
+static TransactionId
+lsm_record_xmax(HeapTupleHeader header)
+{
+	return (header->t_infomask & HEAP_XMAX_INVALID) ?
+		InvalidTransactionId : HeapTupleHeaderGetRawXmax(header);
+}
+
+static bool
+lsm_version_visible(const void *data, const LsmTupleRecord *record, Snapshot snapshot)
+{
+	HeapTupleHeaderData header;
+	TransactionId xmax;
+
+	if (!lsm_insertion_visible(record->xmin, record->cid, snapshot))
+		return false;
+	if (snapshot->snapshot_type == SNAPSHOT_ANY)
+		return true;
+
+	lsm_record_header(data, &header);
+	xmax = lsm_record_xmax(&header);
+	if (!TransactionIdIsValid(xmax))
+		return true;
+	if (TransactionIdIsCurrentTransactionId(xmax))
+		return IsMVCCSnapshot(snapshot) ?
+			HeapTupleHeaderGetRawCommandId(&header) >= snapshot->curcid :
+			snapshot->snapshot_type == SNAPSHOT_NON_VACUUMABLE;
+	if (IsMVCCSnapshot(snapshot))
+		return XidInMVCCSnapshot(xmax, snapshot) || !TransactionIdDidCommit(xmax);
+	if (TransactionIdIsInProgress(xmax))
+	{
+		if (snapshot->snapshot_type == SNAPSHOT_DIRTY)
+			snapshot->xmax = xmax;
+		return true;
+	}
+	if (!TransactionIdDidCommit(xmax))
+		return true;
+	return snapshot->snapshot_type == SNAPSHOT_NON_VACUUMABLE &&
+		!GlobalVisTestIsRemovableXid(snapshot->vistest, xmax);
 }
 
 static void
@@ -246,19 +323,22 @@ lsm_scan_getnextslot(TableScanDesc descriptor, ScanDirection direction,
 		}
 		data = LsmBlockRecord(&scan->view, scan->record++, &key, &len);
 		lsm_read_record(data, len, &record);
-		if (!lsm_visible(record.xmin, record.cid, descriptor->rs_snapshot))
+		if (!lsm_version_visible(data, &record, descriptor->rs_snapshot))
 			continue;
 
+		if (descriptor->rs_snapshot->snapshot_type == SNAPSHOT_NON_VACUUMABLE)
+			scan->current_live = lsm_version_visible(data, &record, SnapshotSelf);
 		lsm_store_record(rel, key, data, &record, slot);
 		return true;
 	}
 }
 
 static void
-lsm_multi_insert(Relation rel, TupleTableSlot **slots, int nslots,
-				 CommandId cid, int options, struct BulkInsertStateData *bistate)
+lsm_insert_versions(Relation rel, TupleTableSlot **slots, int nslots,
+					CommandId cid, int options, uint64 root)
 {
 	TransactionId xid;
+	Size root_size = root == 0 ? 0 : sizeof(root);
 	int			i = 0;
 
 	lsm_check_isolation();
@@ -281,24 +361,21 @@ lsm_multi_insert(Relation rel, TupleTableSlot **slots, int nslots,
 			TupleTableSlot *slot = slots[i];
 			LsmTupleRecord record;
 			LsmMemTableInsertResult result;
-			HeapTuple	source;
 			HeapTuple	tuple;
-			bool		free_source;
+			bool		free_tuple;
 			char		bytes[LSM_RUN_BLOCK_BYTES];
 
-			source = ExecFetchSlotHeapTuple(slot, false, &free_source);
-			if (HeapTupleHasExternal(source))
+			tuple = ExecFetchSlotHeapTuple(slot, true, &free_tuple);
+			if (HeapTupleHasExternal(tuple))
 				lsm_unsupported("External TOAST values");
-			tuple = heap_copytuple(source);
-			if (free_source)
-				heap_freetuple(source);
-			if (tuple->t_len > LSM_MAX_TUPLE_BYTES)
+			if (tuple->t_len > LSM_MAX_TUPLE_BYTES - root_size)
 				ereport(ERROR,
 						(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
 						 errmsg("tuple is too large for LSM storage"),
 						 errdetail("The maximum serialized tuple size is %zu bytes.",
-								   (Size) LSM_MAX_TUPLE_BYTES)));
+								   (Size) LSM_MAX_TUPLE_BYTES - root_size)));
 
+			tuple->t_tableOid = RelationGetRelid(rel);
 			lsm_set_tid(&tuple->t_self, key + 1);
 			tuple->t_data->t_ctid = tuple->t_self;
 			tuple->t_data->t_infomask &= ~HEAP_XACT_MASK;
@@ -307,20 +384,24 @@ lsm_multi_insert(Relation rel, TupleTableSlot **slots, int nslots,
 			HeapTupleHeaderSetXmin(tuple->t_data, xid);
 			HeapTupleHeaderSetXmax(tuple->t_data, InvalidTransactionId);
 			HeapTupleHeaderSetCmin(tuple->t_data, cid);
-			record.version = LSM_TUPLE_VERSION;
+			record.version = root == 0 ? LSM_TUPLE_VERSION : LSM_SUCCESSOR_TUPLE_VERSION;
 			record.xmin = xid;
 			record.cid = cid;
 			record.length = tuple->t_len;
 			memcpy(bytes, &record, sizeof(record));
 			memcpy(bytes + sizeof(record), tuple->t_data, record.length);
-			result = LsmStageInsert(stage, key + 1, bytes, sizeof(record) + record.length);
+			if (root_size)
+				memcpy(bytes + sizeof(record) + record.length, &root, root_size);
+			result = LsmStageInsert(stage, key + 1, bytes,
+									sizeof(record) + record.length + root_size);
 			if (result == LSM_MEMTABLE_INSERTED)
 			{
 				key++;
 				slot->tts_tid = tuple->t_self;
 				slot->tts_tableOid = RelationGetRelid(rel);
 			}
-			heap_freetuple(tuple);
+			if (free_tuple)
+				heap_freetuple(tuple);
 			if (result == LSM_MEMTABLE_FULL && i > start)
 				break;
 			if (result != LSM_MEMTABLE_INSERTED)
@@ -336,7 +417,15 @@ lsm_multi_insert(Relation rel, TupleTableSlot **slots, int nslots,
 		LsmStageRelease(stage);
 		CHECK_FOR_INTERRUPTS();
 	}
-	pgstat_count_heap_insert(rel, nslots);
+	if (root == 0)
+		pgstat_count_heap_insert(rel, nslots);
+}
+
+static void
+lsm_multi_insert(Relation rel, TupleTableSlot **slots, int nslots,
+				 CommandId cid, int options, struct BulkInsertStateData *bistate)
+{
+	lsm_insert_versions(rel, slots, nslots, cid, options, 0);
 }
 
 static void
@@ -555,8 +644,12 @@ lsm_fetch(Relation rel, ItemPointer tid, Snapshot snapshot,
 		snapshot->xmax = InvalidTransactionId;
 		snapshot->speculativeToken = 0;
 	}
+	/* Dirty and self checks must see changes made after a cached read. */
+	if ((!IsMVCCSnapshot(snapshot) ||
+		 TransactionIdIsValid(GetTopTransactionIdIfAny())) && lookup->run.nblocks != 0)
+		lookup->block = lookup->run.nblocks;
 	data = lsm_find_record(rel, tid, lookup, &key, &record);
-	if (!data || !lsm_visible(record.xmin, record.cid, snapshot))
+	if (!data || !lsm_version_visible(data, &record, snapshot))
 		return false;
 	lsm_store_record(rel, key, data, &record, slot);
 	return true;
@@ -583,22 +676,41 @@ lsm_tuple_tid_valid(TableScanDesc scan, ItemPointer tid)
 static void
 lsm_tuple_get_latest_tid(TableScanDesc scan, ItemPointer tid)
 {
-	/* Insert-only LSM tuples have no successor versions. */
+		LsmLookup lookup = {0};
+
+	for (;;)
+	{
+		LsmTupleRecord record;
+		HeapTupleHeaderData header;
+		TransactionId xmax;
+		uint64 key;
+		const void *data;
+
+		CHECK_FOR_INTERRUPTS();
+		lookup.block = lookup.run.nblocks;
+		data = lsm_find_record(scan->rs_rd, tid, &lookup, &key, &record);
+		if (!data)
+			return;
+		lsm_record_header(data, &header);
+		xmax = lsm_record_xmax(&header);
+		if (ItemPointerEquals(tid, &header.t_ctid) ||
+			!TransactionIdIsValid(xmax) ||
+			(!TransactionIdIsCurrentTransactionId(xmax) && !TransactionIdDidCommit(xmax)))
+			return;
+		*tid = header.t_ctid;
+	}
 }
 
 static bool
 lsm_tuple_satisfies_snapshot(Relation rel, TupleTableSlot *slot,
 							 Snapshot snapshot)
 {
-	bool		should_free;
-	HeapTuple	tuple = ExecFetchSlotHeapTuple(slot, false, &should_free);
-	bool		visible = lsm_visible(HeapTupleHeaderGetXmin(tuple->t_data),
-									  HeapTupleHeaderGetRawCommandId(tuple->t_data),
-									  snapshot);
+	LsmLookup	lookup = {0};
+	LsmTupleRecord record;
+	uint64		key;
+	const void *data = lsm_find_record(rel, &slot->tts_tid, &lookup, &key, &record);
 
-	if (should_free)
-		heap_freetuple(tuple);
-	return visible;
+	return data && lsm_version_visible(data, &record, snapshot);
 }
 
 static TransactionId
@@ -631,49 +743,341 @@ lsm_tuple_complete_speculative(Relation rel,
 	pg_unreachable();
 }
 
-static TM_Result
-lsm_tuple_delete(Relation rel,
-			ItemPointer tid,
-			CommandId cid,
-			Snapshot snapshot,
-			Snapshot crosscheck,
-			bool wait,
-			TM_FailureData *tmfd,
-			bool changingPart)
+/*
+ * Unlike heap, LSM uses transaction-scoped heavyweight locks as the
+ * authoritative row-lock state. The lock manager handles subtransactions,
+ * waits and deadlocks. No locker-only XIDs are stored in tuple headers.
+ */
+static const LOCKMODE lsm_tuple_lock_modes[] = {
+	[LockTupleKeyShare] = AccessShareLock,
+	[LockTupleShare] = RowShareLock,
+	[LockTupleNoKeyExclusive] = ExclusiveLock,
+	[LockTupleExclusive] = AccessExclusiveLock,
+};
+
+/*
+ * A key-share lock protects every version via the shared lock tag. It can
+ * still return the snapshot's version if intervening committed updates
+ * kept the key. Check for a committed key change anywhere in the chain.
+ */
+static bool
+lsm_keyshare_preserves_version(Relation rel, ItemPointer tid,
+							   const HeapTupleHeaderData *first, uint64 root)
 {
-	lsm_unsupported("DELETE");
-	pg_unreachable();
+	LsmLookup lookup = {0};
+	HeapTupleHeaderData header = *first;
+	ItemPointerData current = *tid;
+
+	for (;;)
+	{
+		TransactionId xmax = lsm_record_xmax(&header);
+		LsmTupleRecord record;
+		const void *data;
+		uint64 key;
+
+		CHECK_FOR_INTERRUPTS();
+		if (!TransactionIdIsValid(xmax) || TransactionIdIsInProgress(xmax) ||
+			!TransactionIdDidCommit(xmax))
+			return true;
+		if ((header.t_infomask2 & HEAP_KEYS_UPDATED) ||
+			ItemPointerEquals(&current, &header.t_ctid))
+			return false;
+
+		current = header.t_ctid;
+		lookup.block = lookup.run.nblocks;
+		data = lsm_find_record(rel, &current, &lookup, &key, &record);
+		if (!data || !TransactionIdEquals(record.xmin, xmax) ||
+			lsm_record_root(data, &record, key) != root)
+			elog(ERROR, "invalid LSM update chain");
+		lsm_record_header(data, &header);
+	}
 }
 
 static TM_Result
-lsm_tuple_update(Relation rel,
-			ItemPointer otid,
-			TupleTableSlot *slot,
-			CommandId cid,
-			Snapshot snapshot,
-			Snapshot crosscheck,
-			bool wait,
-			TM_FailureData *tmfd,
-			LockTupleMode *lockmode,
-			TU_UpdateIndexes *update_indexes)
+lsm_lock_version(Relation rel, ItemPointer tid, Snapshot snapshot, CommandId cid,
+				 LockTupleMode mode, LockWaitPolicy policy, uint8 flags,
+				 TupleTableSlot *slot, TM_FailureData *tmfd, uint64 *root_out)
 {
-	lsm_unsupported("UPDATE");
-	pg_unreachable();
+	LsmLookup lookup = {0};
+	LsmTupleRecord record;
+	TransactionId expected = InvalidTransactionId;
+	LOCKMODE lockmode = lsm_tuple_lock_modes[mode];
+	ItemPointerData current = *tid;
+	ItemPointerData locktid;
+	LOCKTAG locktag;
+	const void *data;
+	uint64 key;
+	uint64 root;
+	TM_Result result;
+
+	lsm_check_isolation();
+	tmfd->traversed = false;
+	tmfd->ctid = current;
+	tmfd->xmax = InvalidTransactionId;
+	tmfd->cmax = InvalidCommandId;
+	data = lsm_find_record(rel, tid, &lookup, &key, &record);
+	if (!data)
+		return TM_Deleted;
+	root = lsm_record_root(data, &record, key);
+	lsm_set_tid(&locktid, root);
+	SET_LOCKTAG_TUPLE(locktag, rel->rd_lockInfo.lockRelId.dbId,
+					  RelationGetRelid(rel), ItemPointerGetBlockNumber(&locktid),
+					  ItemPointerGetOffsetNumber(&locktid));
+	locktag.locktag_type = LOCKTAG_LSM_ROW;
+	if (LockAcquire(&locktag, lockmode, false, policy != LockWaitBlock) ==
+		LOCKACQUIRE_NOT_AVAIL)
+	{
+		if (policy == LockWaitSkip)
+			return TM_WouldBlock;
+		ereport(ERROR,
+				(errcode(ERRCODE_LOCK_NOT_AVAILABLE),
+				 errmsg("could not obtain lock on row in relation \"%s\"",
+						RelationGetRelationName(rel))));
+	}
+
+	for (;;)
+	{
+		HeapTupleHeaderData header;
+		TransactionId xmax;
+
+		CHECK_FOR_INTERRUPTS();
+		lookup.block = lookup.run.nblocks;
+		data = lsm_find_record(rel, &current, &lookup, &key, &record);
+		if (!data || (TransactionIdIsValid(expected) &&
+					  !TransactionIdEquals(record.xmin, expected)))
+		{
+			result = TM_Deleted;
+			break;
+		}
+		if (lsm_record_root(data, &record, key) != root)
+			elog(ERROR, "invalid LSM update chain lock identity");
+
+		lsm_record_header(data, &header);
+		xmax = lsm_record_xmax(&header);
+		if (TransactionIdIsValid(xmax))
+		{
+			tmfd->ctid = header.t_ctid;
+			tmfd->xmax = xmax;
+			if (TransactionIdIsCurrentTransactionId(xmax))
+			{
+				tmfd->cmax = HeapTupleHeaderGetRawCommandId(&header);
+				result = TM_SelfModified;
+				break;
+			}
+			if (!TransactionIdIsInProgress(xmax) && TransactionIdDidCommit(xmax))
+			{
+				if (ItemPointerEquals(&current, &header.t_ctid))
+				{
+					result = TM_Deleted;
+					break;
+				}
+				if (mode == LockTupleKeyShare &&
+					(flags & TUPLE_LOCK_FLAG_LOCK_UPDATE_IN_PROGRESS) &&
+					!tmfd->traversed &&
+					lsm_keyshare_preserves_version(rel, &current, &header, root))
+					goto check_visibility;
+				if (!(flags & TUPLE_LOCK_FLAG_FIND_LAST_VERSION))
+				{
+					result = TM_Updated;
+					break;
+				}
+				current = header.t_ctid;
+				expected = xmax;
+				tmfd->traversed = true;
+				continue;
+			}
+		}
+
+check_visibility:
+		if ((TransactionIdIsCurrentTransactionId(record.xmin) && record.cid >= cid) ||
+			(!tmfd->traversed &&
+			 !lsm_insertion_visible(record.xmin, record.cid,
+										snapshot ? snapshot : SnapshotSelf)))
+		{
+			result = TM_Invisible;
+			break;
+		}
+		*tid = current;
+		if (slot)
+			lsm_store_record(rel, key, data, &record, slot);
+		if (root_out)
+			*root_out = root;
+		return TM_Ok;
+	}
+	LockRelease(&locktag, lockmode, false);
+	return result;
+}
+
+/*
+ * Serialize the read-modify-write with neighboring mutations and tail
+ * extension. Waits on row locks must occur before taking the staging lock.
+ */
+static void
+lsm_mark_version(Relation rel, ItemPointer tid, ItemPointer successor,
+				 CommandId cid, bool changed_key)
+{
+	TransactionId xid = GetCurrentTransactionId();
+	LsmStage *stage = LsmStageAcquire(rel);
+	LsmLookup lookup = {0};
+	LsmBlockBuilder builder;
+	LsmTupleRecord record;
+	HeapTupleHeaderData header;
+	uint64 key;
+	const void *data = lsm_find_record(rel, tid, &lookup, &key, &record);
+
+	if (!data || !LsmBlockResume(&builder, lookup.bytes, sizeof(lookup.bytes)))
+		elog(ERROR, "could not reopen locked LSM tuple block");
+	lsm_record_header(data, &header);
+	header.t_infomask &= ~(HEAP_XMAX_BITS | HEAP_COMBOCID);
+	header.t_infomask2 &= ~HEAP_KEYS_UPDATED;
+	if (changed_key)
+		header.t_infomask2 |= HEAP_KEYS_UPDATED;
+	HeapTupleHeaderSetXmax(&header, xid);
+	HeapTupleHeaderSetCmax(&header, cid, false);
+	header.t_ctid = *successor;
+	if (record.version == LSM_TUPLE_VERSION)
+		record.version = LSM_MUTATED_TUPLE_VERSION;
+	memcpy((char *) data, &record, sizeof(record));
+	memcpy((char *) data + sizeof(record), &header, SizeofHeapTupleHeader);
+	LsmBlockSeal(&builder);
+	LsmRunRewriteBlock(rel, &lookup.run, lookup.block, lookup.bytes);
+	LsmStageRelease(stage);
+	INJECTION_POINT("lsm-after-version-mark");
 }
 
 static TM_Result
-lsm_tuple_lock(Relation rel,
-			ItemPointer tid,
-			Snapshot snapshot,
-			TupleTableSlot *slot,
-			CommandId cid,
-			LockTupleMode mode,
-			LockWaitPolicy wait_policy,
-			uint8 flags,
-			TM_FailureData *tmfd)
+lsm_tuple_delete(Relation rel, ItemPointer tid, CommandId cid, Snapshot snapshot,
+				 Snapshot crosscheck, bool wait, TM_FailureData *tmfd,
+				 bool changingPart)
 {
-	lsm_unsupported("Row locking");
-	pg_unreachable();
+	TM_Result result;
+
+	if (wal_level != WAL_LEVEL_REPLICA)
+		lsm_unsupported("DELETE with wal_level other than replica");
+	if (changingPart)
+		lsm_unsupported("Moving rows between partitions");
+	result = lsm_lock_version(rel, tid, NULL, cid, LockTupleExclusive,
+							  wait ? LockWaitBlock : LockWaitSkip, 0, NULL, tmfd, NULL);
+	if (result != TM_Ok)
+		return result == TM_WouldBlock ? TM_BeingModified : result;
+	if (crosscheck)
+	{
+		LsmLookup lookup = {0};
+		LsmTupleRecord record;
+		uint64 key;
+		const void *data = lsm_find_record(rel, tid, &lookup, &key, &record);
+
+		if (!lsm_version_visible(data, &record, crosscheck))
+			return TM_Updated;
+	}
+	lsm_mark_version(rel, tid, tid, cid, true);
+	pgstat_count_heap_delete(rel);
+	return TM_Ok;
+}
+
+static LockTupleMode
+lsm_update_lockmode(Relation rel, ItemPointer tid, TupleTableSlot *slot)
+{
+	Bitmapset *keys = RelationGetIndexAttrBitmap(rel, INDEX_ATTR_BITMAP_KEY);
+	LsmLookup lookup = {0};
+	LsmTupleRecord record;
+	uint64 key;
+	const void *data;
+	HeapTupleHeader aligned;
+	HeapTupleData old;
+	int column = -1;
+	LockTupleMode mode = LockTupleNoKeyExclusive;
+
+	if (bms_is_empty(keys))
+	{
+		bms_free(keys);
+		return mode;
+	}
+	data = lsm_find_record(rel, tid, &lookup, &key, &record);
+	if (!data)
+	{
+		bms_free(keys);
+		return mode;
+	}
+	aligned = palloc(record.length);
+	memcpy(aligned, (const char *) data + sizeof(record), record.length);
+	old.t_data = aligned;
+	old.t_len = record.length;
+	while ((column = bms_next_member(keys, column)) >= 0)
+	{
+		AttrNumber attnum = column + FirstLowInvalidHeapAttributeNumber;
+		Form_pg_attribute attr;
+		Datum previous;
+		Datum next;
+		bool was_null;
+		bool is_null;
+
+		if (attnum <= 0)
+		{
+			mode = LockTupleExclusive;
+			break;
+		}
+		attr = TupleDescAttr(RelationGetDescr(rel), attnum - 1);
+		previous = heap_getattr(&old, attnum, RelationGetDescr(rel), &was_null);
+		next = slot_getattr(slot, attnum, &is_null);
+		if (was_null != is_null ||
+			(!was_null && !datumIsEqual(previous, next, attr->attbyval, attr->attlen)))
+		{
+			mode = LockTupleExclusive;
+			break;
+		}
+	}
+	pfree(aligned);
+	bms_free(keys);
+	return mode;
+}
+
+static TM_Result
+lsm_tuple_update(Relation rel, ItemPointer otid, TupleTableSlot *slot,
+				 CommandId cid, Snapshot snapshot, Snapshot crosscheck, bool wait,
+				 TM_FailureData *tmfd, LockTupleMode *lockmode,
+				 TU_UpdateIndexes *update_indexes)
+{
+	TM_Result result;
+	uint64 root;
+
+	*lockmode = lsm_update_lockmode(rel, otid, slot);
+	*update_indexes = TU_All;
+	result = lsm_lock_version(rel, otid, NULL, cid, *lockmode,
+							  wait ? LockWaitBlock : LockWaitSkip, 0, NULL, tmfd, &root);
+	if (result != TM_Ok)
+		return result == TM_WouldBlock ? TM_BeingModified : result;
+	if (crosscheck)
+	{
+		LsmLookup lookup = {0};
+		LsmTupleRecord record;
+		uint64 key;
+		const void *data = lsm_find_record(rel, otid, &lookup, &key, &record);
+
+		if (!lsm_version_visible(data, &record, crosscheck))
+			return TM_Updated;
+	}
+	lsm_insert_versions(rel, &slot, 1, cid, 0, root);
+	INJECTION_POINT("lsm-after-successor-insert");
+	lsm_mark_version(rel, otid, &slot->tts_tid, cid, *lockmode == LockTupleExclusive);
+	pgstat_count_heap_update(rel, false, true);
+	return TM_Ok;
+}
+
+static TM_Result
+lsm_tuple_lock(Relation rel, ItemPointer tid, Snapshot snapshot, TupleTableSlot *slot,
+			   CommandId cid, LockTupleMode mode, LockWaitPolicy wait_policy,
+			   uint8 flags, TM_FailureData *tmfd)
+{
+	ItemPointerData requested = *tid;
+	TM_Result result;
+
+	ExecClearTuple(slot);
+	result = lsm_lock_version(rel, &requested, snapshot, cid, mode, wait_policy,
+							  flags, slot, tmfd, NULL);
+	if (result == TM_Ok)
+		*tid = requested;
+	return result;
 }
 
 static void
@@ -792,7 +1196,25 @@ lsm_relation_vacuum(Relation rel, struct VacuumParams *params,
 				uint32		len;
 				const void *data = LsmBlockRecord(&view, i, &key, &len);
 
+				HeapTupleHeaderData header;
+				TransactionId xmax;
+
 				lsm_read_record(data, len, &record);
+				lsm_record_header(data, &header);
+				xmax = lsm_record_xmax(&header);
+				if (TransactionIdIsValid(xmax) &&
+					TransactionIdPrecedes(xmax, cutoffs.OldestXmin))
+				{
+					changed = true;
+					if (TransactionIdDidCommit(xmax))
+						continue;
+					header.t_infomask &= ~HEAP_XMAX_BITS;
+					header.t_infomask |= HEAP_XMAX_INVALID;
+					header.t_infomask2 &= ~HEAP_KEYS_UPDATED;
+					HeapTupleHeaderSetXmax(&header, InvalidTransactionId);
+					lsm_set_tid(&header.t_ctid, key);
+					memcpy((char *) data + sizeof(record), &header, SizeofHeapTupleHeader);
+				}
 				if (!TransactionIdEquals(record.xmin, FrozenTransactionId) &&
 					TransactionIdPrecedes(record.xmin, cutoffs.OldestXmin))
 				{
@@ -816,6 +1238,7 @@ lsm_relation_vacuum(Relation rel, struct VacuumParams *params,
 			{
 				LsmBlockSeal(&builder);
 				LsmRunRewriteBlock(rel, &run, block, rewrite);
+				INJECTION_POINT("lsm-vacuum-after-rewrite");
 				rewrote = true;
 			}
 		}
@@ -876,10 +1299,7 @@ lsm_scan_analyze_next_tuple(TableScanDesc descriptor, TransactionId OldestXmin,
 		const void *data = LsmBlockRecord(&scan->view, scan->record++, &key, &len);
 
 		lsm_read_record(data, len, &record);
-		if (TransactionIdEquals(record.xmin, FrozenTransactionId) ||
-			TransactionIdIsCurrentTransactionId(record.xmin) ||
-			(!TransactionIdIsInProgress(record.xmin) &&
-			 TransactionIdDidCommit(record.xmin)))
+		if (lsm_version_visible(data, &record, SnapshotSelf))
 		{
 			(*liverows)++;
 			lsm_store_record(descriptor->rs_rd, key, data, &record, slot);
@@ -905,38 +1325,43 @@ lsm_index_build_range_scan(Relation table_rel, Relation index_rel,
 	Datum		values[INDEX_MAX_KEYS];
 	bool		isnull[INDEX_MAX_KEYS];
 	double		live = 0;
+	SnapshotData snapshot;
 
 	if (index_info->ii_Concurrent || anyvisible || scan ||
 		start_blockno != 0 || BlockNumberIsValid(numblocks))
 		lsm_unsupported("This index build mode");
 
 	/*
-	 * A normal build holds a lock excluding writers. SnapshotSelf includes
-	 * all committed rows, including those newer than a transaction snapshot,
-	 * plus this transaction's inserts.
+	 * A normal build excludes concurrent writers. Retain recently dead
+	 * index entries for older snapshots, without treating them as live for
+	 * uniqueness checking.
 	 */
 	estate = CreateExecutorState();
 	econtext = GetPerTupleExprContext(estate);
 	slot = table_slot_create(table_rel, NULL);
 	econtext->ecxt_scantuple = slot;
 	predicate = ExecPrepareQual(index_info->ii_Predicate, estate);
-	scan = lsm_scan_begin(table_rel, SnapshotSelf, 0, NULL, NULL, SO_TYPE_SEQSCAN);
+	InitNonVacuumableSnapshot(snapshot, GlobalVisTestFor(table_rel));
+	scan = lsm_scan_begin(table_rel, &snapshot, 0, NULL, NULL, SO_TYPE_SEQSCAN);
 	if (progress)
 		pgstat_progress_update_param(PROGRESS_SCAN_BLOCKS_TOTAL, ((LsmScan *) scan)->limit);
 
 	while (lsm_scan_getnextslot(scan, ForwardScanDirection, slot))
 	{
+		bool tuple_is_alive = ((LsmScan *) scan)->current_live;
+
 		CHECK_FOR_INTERRUPTS();
 		ResetExprContext(econtext);
 		if (progress && ((LsmScan *) scan)->record == 1)
 			pgstat_progress_update_param(PROGRESS_SCAN_BLOCKS_DONE,
 										 ((LsmScan *) scan)->run.manifest +
 										 ((LsmScan *) scan)->block - 1);
-		live++;
+		if (tuple_is_alive)
+			live++;
 		if (predicate && !ExecQual(predicate, econtext))
 			continue;
 		FormIndexDatum(index_info, slot, estate, values, isnull);
-		callback(index_rel, &slot->tts_tid, values, isnull, true, callback_state);
+		callback(index_rel, &slot->tts_tid, values, isnull, tuple_is_alive, callback_state);
 	}
 
 	if (progress)
@@ -1034,6 +1459,7 @@ lsm_compact_copy(Relation oldrel, Relation newrel)
 {
 	BlockNumber limit = smgrnblocks(RelationGetSmgr(oldrel), MAIN_FORKNUM);
 	BlockNumber next = 0;
+	GlobalVisState *visibility = GlobalVisTestFor(newrel);
 	LsmRun		run;
 	LsmBlockBuilder builder;
 	char		output[LSM_RUN_MAX_BLOCKS][LSM_RUN_BLOCK_BYTES];
@@ -1062,10 +1488,17 @@ lsm_compact_copy(Relation oldrel, Relation newrel)
 				uint32		len;
 				const void *data = LsmBlockRecord(&view, i, &key, &len);
 				LsmBlockAppendResult result;
+				HeapTupleHeaderData header;
+				TransactionId xmax;
 
 				lsm_read_record(data, len, &record);
 				if (TransactionIdIsNormal(record.xmin) &&
 					TransactionIdDidAbort(record.xmin))
+					continue;
+				lsm_record_header(data, &header);
+				xmax = lsm_record_xmax(&header);
+				if (TransactionIdIsValid(xmax) && TransactionIdDidCommit(xmax) &&
+					GlobalVisTestIsRemovableXid(visibility, xmax))
 					continue;
 
 				result = LsmBlockAppend(&builder, key, data, len);
