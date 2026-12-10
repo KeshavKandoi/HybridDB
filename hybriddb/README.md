@@ -112,3 +112,21 @@ HYBRIDDB_INSERT_ONLY=1 HYBRIDDB_WARMUP=1 hybriddb/scripts/benchmark modified 100
 ```
 
 See the [Phase 4 benchmark report](results/phase4.md) for the measured heap and LSM comparison.
+
+
+### Phase 5 storage profiling
+
+Run the indexed range and WAL profile in a scratch server inside the
+optimized image.
+
+```sh
+docker run --pull=never --rm --network none --platform linux/arm64 \
+  --mount "type=bind,src=$PWD,dst=/repo,readonly" hybriddb-modified:local \
+  /repo/hybriddb/scripts/profile-lsm
+```
+
+For matched range and sequential insert measurements, pass `range insert`
+as workloads to the benchmark script and set `HYBRIDDB_REPORT_WAL_STATS=1`.
+The optional `HYBRIDDB_MODIFIED_IMAGE` selects a locally built comparison
+image for the modified service. The [Phase 5 report](results/phase5.md)
+records the variants and measured windows.
