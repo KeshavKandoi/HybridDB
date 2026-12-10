@@ -43,6 +43,7 @@
 #include "access/xact.h"
 #include "catalog/namespace.h"
 #include "catalog/partition.h"
+#include "catalog/pg_am_d.h"
 #include "commands/matview.h"
 #include "commands/trigger.h"
 #include "executor/executor.h"
@@ -1028,6 +1029,16 @@ CheckValidResultRelNew(ResultRelInfo *resultRelInfo, CmdType operation,
 	/* Expect a fully-formed ResultRelInfo from InitResultRelInfo(). */
 	Assert(resultRelInfo->ri_needLockTagTuple ==
 		   IsInplaceUpdateRelation(resultRel));
+
+	if (resultRel->rd_rel->relam == LSM_TABLE_AM_OID &&
+		(operation != CMD_INSERT || onConflictAction != ONCONFLICT_NONE))
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("%s is not supported for LSM tables",
+						operation == CMD_UPDATE ? "UPDATE" :
+						operation == CMD_DELETE ? "DELETE" :
+						operation == CMD_MERGE ? "MERGE" : "ON CONFLICT")));
+
 
 	switch (resultRel->rd_rel->relkind)
 	{
