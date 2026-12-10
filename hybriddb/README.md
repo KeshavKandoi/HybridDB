@@ -130,3 +130,23 @@ as workloads to the benchmark script and set `HYBRIDDB_REPORT_WAL_STATS=1`.
 The optional `HYBRIDDB_MODIFIED_IMAGE` selects a locally built comparison
 image for the modified service. The [Phase 5 report](results/phase5.md)
 records the variants and measured windows.
+
+
+### Compact tail WAL
+
+Compact inserts are opt-in and keep the same on-disk format:
+
+```sql
+SET lsm.compact_inserts = on;
+INSERT INTO hybrid_users VALUES (2, 'Bob', 'bob@example.test');
+```
+
+In the assertion-enabled image, run
+`/repo/hybriddb/scripts/test-lsm-tail` after installing the
+`injection_points` module. It checks compact WAL, full-page-image
+protection, indexed recovery after WAL recycling, and interrupted
+checkpoints and truncation.
+
+Set `HYBRIDDB_COMPACT_INSERTS=1` with the modified benchmark
+service to measure the opt-in path. See the
+[Phase 6 results](results/phase6.md) for the matched comparison.
