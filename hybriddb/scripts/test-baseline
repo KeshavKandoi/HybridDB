@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+set -euo pipefail
+project=$(cd "$(dirname "$0")/.." && pwd)
+docker run --pull=never --rm --network none --platform linux/arm64 \
+    --cpus 4 --memory 4g --shm-size 512m \
+    hybriddb-baseline:7b538b9f2c make -s -j4 check
+"$project/scripts/compose" up -d --wait baseline
+"$project/scripts/compose" exec -T baseline \
+    psql -X -d postgres -f /project/tests/baseline.sql

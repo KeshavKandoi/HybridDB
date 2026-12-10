@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+set -euo pipefail
+project=$(cd "$(dirname "$0")/.." && pwd)
+root=$(dirname "$project")
+scratch=$(mktemp -d)
+trap 'rm -rf -- "$scratch"' EXIT
+pg_config=${PG_CONFIG:-pg_config}
+server_include=$("$pg_config" --includedir-server)
+libdir=$("$pg_config" --libdir)
+"${CC:-cc}" -Wall -Wextra -Werror -Wno-unused-parameter \
+  -I"$root/src/include" -I"$server_include" \
+  "$project/tests/storage.c" "$root/src/backend/access/lsm/lsm_memtable.c" \
+  "$root/src/backend/access/lsm/lsm_block.c" \
+  -L"$libdir" -lpgcommon -lpgport -lm -o "$scratch/storage"
+"$scratch/storage"
+echo 'MemTable and sorted data block tests passed'
