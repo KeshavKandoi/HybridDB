@@ -34,6 +34,7 @@ typedef struct LsmRun
  */
 extern BlockNumber LsmRunAppend(Relation rel, const char *const *blocks,
 							   uint32 nblocks);
+extern uint64 LsmRunLastKey(Relation rel);
 extern bool LsmRunNext(Relation rel, BlockNumber limit, BlockNumber *next,
 					  LsmRun *run);
 extern void LsmRunReadBlock(Relation rel, const LsmRun *run, uint32 ordinal,
