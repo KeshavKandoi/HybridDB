@@ -1,0 +1,36 @@
+name: hybriddb-research
+x-postgres: &postgres
+  platform: linux/arm64
+  cpus: 4
+  mem_limit: 4g
+  shm_size: 512m
+  stop_grace_period: 60s
+  environment:
+    PGDATA: /home/postgres/data
+  command: ["/bin/sh", "/project/docker/start.sh"]
+  healthcheck:
+    test: ["CMD", "pg_isready", "-U", "postgres"]
+    interval: 2s
+    timeout: 2s
+    retries: 30
+services:
+  baseline:
+    <<: *postgres
+    image: hybriddb-baseline:7b538b9f2c
+    ports:
+      - "127.0.0.1:55471:5432"
+    volumes:
+      - baseline:/home/postgres
+      - ..:/project:ro
+  modified:
+    <<: *postgres
+    profiles: ["modified"]
+    image: hybriddb-modified:local
+    ports:
+      - "127.0.0.1:55472:5432"
+    volumes:
+      - modified:/home/postgres
+      - ..:/project:ro
+volumes:
+  baseline:
+  modified:
