@@ -147,9 +147,10 @@ typedef enum LockTagType
 	LOCKTAG_ADVISORY,			/* advisory user locks */
 	LOCKTAG_APPLY_TRANSACTION,	/* transaction being applied on a logical
 								 * replication subscriber */
+	LOCKTAG_LSM_ROW,			/* logical row across LSM tuple versions */
 } LockTagType;
 
-#define LOCKTAG_LAST_TYPE	LOCKTAG_APPLY_TRANSACTION
+#define LOCKTAG_LAST_TYPE	LOCKTAG_LSM_ROW
 
 extern PGDLLIMPORT const char *const LockTagTypeNames[];
 
