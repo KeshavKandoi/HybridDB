@@ -1,13 +1,13 @@
 # LSM storage design
 
-The kernel contains two primitives under `src/backend/access/lsm`, built
+The kernel storage code lives under `src/backend/access/lsm`, built
 through the PostgreSQL GNU Make and Meson source lists.
 
 ```mermaid
 flowchart LR
     M[Bounded MemTable] --> F[Sorted iteration after freeze]
     F --> B[Immutable data block builder]
-    B -. proposed .-> S[WAL-backed sorted runs]
+    B --> S[WAL-backed sorted runs]
     I[Native B-tree] -. proposed .-> T[Stable tuple-version lookup]
     T -. proposed .-> S
 ```
@@ -52,20 +52,46 @@ A validated block supports binary-search lower bounds and constant-time
 access by ordinal.
 
 The codec accepts blocks no larger than PostgreSQL's `BLCKSZ`. It treats
-record bytes as opaque. Relation identity, serialized tuple and MVCC
-records, run headers and sparse inter-block indexes still require formats.
-The block codec performs no disk I/O.
+record bytes as opaque. The run layer supplies relation identity and the
+sparse inter-block index. Tuple serialization and MVCC remain integration
+work.
+
+## WAL-managed runs
+
+The main fork reserved for LSM storage holds consecutive immutable runs.
+Each run has a manifest page and one to three data pages. The manifest's
+physical block number identifies the run within its relation file. Each
+page carries the format version, relation OID, manifest block number,
+ordinal and CRC-32C. The manifest stores the first and last key in each
+data block. Point lookup binary-searches these fences and then the selected
+block's directory.
+
+Writers reserve consecutive buffers under the relation extension lock.
+One Generic WAL record registers all page images, with the manifest
+registered last for redo. The primary releases the manifest's buffer lock
+after releasing the data buffers. Recovery can leave zero-filled pages
+from an interrupted extension. Those pages have no manifest and scans
+skip them. PostgreSQL writes WAL before flushing dirty pages. Append
+assigns an XID so a transaction that only writes Generic WAL participates
+in synchronous commit. The physical records themselves have no XID
+field. Transaction visibility and tuple-version identity need separate
+integration.
+
+The caller supplies an existing permanent relation file and holds a
+relation lock that prevents truncation and replacement during reads or
+writes. The recovery test uses a dedicated fixture relation to exercise
+PostgreSQL file creation, truncation and deletion. Its test-only C
+functions inspect physical records inside a disposable cluster.
 
 ## Integration requirements
 
 - Register a Table Access Method once it can create and drop relation
   storage through PostgreSQL and safely write and read row records. The
   implementation needs explicit errors for unsupported callbacks.
-- Decide how run data and the manifest use relation forks and WAL. For a
-  buffer-managed design, Generic WAL can describe modifications to a
-  bounded set of PostgreSQL pages. Publication of a multi-page run needs
-  a replay-safe manifest transition, relation lifecycle integration and
-  pinning for readers using the previous manifest.
+- Connect run publication to a shared MemTable owner and tie the
+  relation file lifecycle to the Table Access Method. Compaction needs
+  a manifest generation that replaces several runs atomically and lets
+  readers pin the previous generation.
 - Tie each row version to PostgreSQL XIDs and command IDs. Vacuum must
   reclaim aborted and obsolete versions and freeze surviving XIDs before
   advancing the relation's horizon. A transaction-status check alone
