@@ -167,6 +167,20 @@ if pg_config --configure | grep -q -- '--enable-injection-points'; then
     check 0 'SELECT count(*) FROM hybrid_users WHERE id = 80'
 
     sql -c "SELECT injection_points_attach('lsm-run-after-wal', 'wait')" >/dev/null
+    PGAPPNAME=lsm_after_wal sql -c "INSERT INTO hybrid_users VALUES (82, 'Terminated', 'terminated@example.test')" >"$scratch/terminate.log" 2>&1 &
+    writer=$!
+    wait_for_wal_writer
+    check t "SELECT pg_terminate_backend($pid)"
+    sql -c "SELECT injection_points_wakeup('lsm-run-after-wal')" >/dev/null
+    if wait "$writer"; then
+        echo 'Expected the after-WAL writer to be terminated' >&2
+        exit 1
+    fi
+    grep -q 'terminating connection' "$scratch/terminate.log"
+    sql -c "SELECT injection_points_detach('lsm-run-after-wal')" >/dev/null
+    check 0 'SELECT count(*) FROM hybrid_users WHERE id = 82'
+
+    sql -c "SELECT injection_points_attach('lsm-run-after-wal', 'wait')" >/dev/null
     PGAPPNAME=lsm_after_wal sql -c "INSERT INTO hybrid_users VALUES (81, 'Crash', 'crash@example.test')" >"$scratch/crash-writer.log" 2>&1 &
     writer=$!
     wait_for_wal_writer
