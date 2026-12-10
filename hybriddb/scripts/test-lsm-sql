@@ -155,7 +155,23 @@ if pg_config --configure | grep -q -- '--enable-injection-points'; then
     PGAPPNAME=lsm_after_wal sql -c "INSERT INTO hybrid_users VALUES (80, 'Cancel', 'cancel@example.test')" >"$scratch/cancel.log" 2>&1 &
     writer=$!
     wait_for_wal_writer
-    check 1 'SELECT id FROM hybrid_users LIMIT 1'
+    tail_reader=
+    if [ "$(sql -Atc "SELECT current_setting('lsm.compact_inserts', true)")" = on ]; then
+        # The fault holds the tail-page lock. A reader may wait until
+        # publication finishes, but must then return the existing row.
+        PGAPPNAME=lsm_tail_reader sql -Atc 'SELECT id FROM hybrid_users LIMIT 1' >"$scratch/tail-reader.log" 2>&1 &
+        tail_reader=$!
+        waiting=f
+        for attempt in {1..200}; do
+            waiting=$(sql -Atc "SELECT EXISTS (SELECT FROM pg_stat_activity
+                WHERE application_name = 'lsm_tail_reader' AND wait_event = 'BufferContent')")
+            if [ "$waiting" = t ]; then break; fi
+            sleep 0.025
+        done
+        test "$waiting" = t
+    else
+        check 1 'SELECT id FROM hybrid_users LIMIT 1'
+    fi
     check t "SELECT pg_cancel_backend($pid)"
     sql -c "SELECT injection_points_wakeup('lsm-run-after-wal')" >/dev/null
     if wait "$writer"; then
@@ -163,6 +179,10 @@ if pg_config --configure | grep -q -- '--enable-injection-points'; then
         exit 1
     fi
     grep -q 'canceling statement' "$scratch/cancel.log"
+    if [ -n "$tail_reader" ]; then
+        wait "$tail_reader"
+        test "$(cat "$scratch/tail-reader.log")" = 1
+    fi
     sql -c "SELECT injection_points_detach('lsm-run-after-wal')" >/dev/null
     check 0 'SELECT count(*) FROM hybrid_users WHERE id = 80'
 

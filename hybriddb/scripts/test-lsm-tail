@@ -1,0 +1,197 @@
+#!/usr/bin/env bash
+# Run in a disposable HybridDB container. Enables compact tail inserts.
+set -euo pipefail
+scratch=$(mktemp -d)
+export PGDATA="$scratch/data" PGHOST="$scratch"
+cleanup() {
+    local status=$?
+    pg_ctl -w -m immediate stop >/dev/null 2>&1 || true
+    if [ "$status" -ne 0 ] && [ -f "$scratch/server.log" ]; then
+        tail -100 "$scratch/server.log" >&2
+    fi
+    rm -rf -- "$scratch"
+}
+trap cleanup EXIT
+initdb --no-sync --wal-segsize=1 --data-checksums --locale=C --auth=trust >/dev/null
+start() {
+    pg_ctl -w -l "$scratch/server.log" \
+        -o "-k $PGHOST -c listen_addresses='' -c autovacuum=off -c lsm.compact_inserts=on -c min_wal_size=2MB -c max_wal_size=4MB" start >/dev/null
+}
+sql() {
+    psql -X -v ON_ERROR_STOP=1 -d postgres "$@"
+}
+check() {
+    local expected=$1 query=$2 actual
+    actual=$(sql -Atc "$query")
+    if [ "$actual" != "$expected" ]; then
+        printf 'Expected %s, got %s for %s\n' "$expected" "$actual" "$query" >&2
+        return 1
+    fi
+}
+restart_immediately() {
+    pg_ctl -w -m immediate stop >/dev/null
+    start
+}
+wait_injection() {
+    local point=$1
+    for attempt in {1..200}; do
+        if [ "$(sql -Atc "SELECT EXISTS (SELECT FROM pg_stat_activity WHERE wait_event = '$point')")" = t ]; then
+            return 0
+        fi
+        sleep 0.025
+    done
+    printf 'Timed out waiting for %s\n' "$point" >&2
+    return 1
+}
+
+start
+check on 'SHOW lsm.compact_inserts'
+sql <<'SQL'
+CREATE TABLE packed_rows (id int PRIMARY KEY, payload text) USING lsm;
+CREATE UNIQUE INDEX packed_payload ON packed_rows (payload);
+CREATE TABLE wal_barrier (payload text) USING heap;
+INSERT INTO packed_rows VALUES (1, 'first run');
+CHECKPOINT;
+SQL
+sql -c "EXPLAIN (ANALYZE, WAL) INSERT INTO packed_rows VALUES (2, 'first change after checkpoint')" |
+    tee "$scratch/full-page.log"
+awk '/WAL: / { for (i=1; i<=NF; i++) if ($i ~ /^fpi=/) full += substr($i,5) }
+     END { exit !(full >= 2) }' "$scratch/full-page.log"
+
+# After the first modification in the checkpoint cycle, appending a small
+# row must emit a compact delta rather than another full-page image.
+sql -c "EXPLAIN (ANALYZE, WAL) INSERT INTO packed_rows VALUES (3, 'small delta')" |
+    tee "$scratch/delta.log"
+awk '/WAL: / {
+        for (i=1; i<=NF; i++) {
+            if ($i ~ /^fpi=/) full += substr($i,5)
+            if ($i ~ /^bytes=/) bytes += substr($i,7)
+        }
+    }
+    END { exit !(full == 0 && bytes > 0 && bytes < 1024) }' "$scratch/delta.log"
+check 2 "SELECT pg_relation_size('packed_rows') / current_setting('block_size')::int"
+sql <<'SQL'
+SET lsm.compact_inserts = off;
+CREATE TABLE reference_rows (LIKE packed_rows INCLUDING ALL) USING lsm;
+INSERT INTO reference_rows VALUES (1, 'first run');
+INSERT INTO reference_rows VALUES (2, 'second run');
+INSERT INTO reference_rows VALUES (3, 'third run');
+SQL
+check 6 "SELECT pg_relation_size('reference_rows') / current_setting('block_size')::int"
+
+sql -c "BEGIN; INSERT INTO packed_rows VALUES (4, 'aborted'); ROLLBACK"
+restart_immediately
+PGOPTIONS='-c enable_seqscan=off' check 3 "SELECT id FROM packed_rows WHERE payload = 'small delta'"
+check 0 "SELECT count(*) FROM packed_rows WHERE id = 4"
+check '(0,3)' "SELECT ctid FROM packed_rows WHERE id = 3"
+check 2 "SELECT pg_relation_size('packed_rows') / current_setting('block_size')::int"
+
+# The committed packed data must survive restart after its inserting WAL
+# segment has actually been recycled or removed.
+segment=$(sql -Atc 'SELECT pg_walfile_name(pg_current_wal_insert_lsn())')
+sql -c "INSERT INTO wal_barrier SELECT repeat(md5(i::text),16) FROM generate_series(1,24000) i" >/dev/null
+sql -c 'CHECKPOINT' -c 'CHECKPOINT' >/dev/null
+check t "SELECT NOT EXISTS (SELECT FROM pg_ls_waldir() WHERE name = '$segment')"
+restart_immediately
+PGOPTIONS='-c enable_seqscan=off' check 3 "SELECT id FROM packed_rows WHERE payload = 'small delta'"
+check 0 "SELECT count(*) FROM packed_rows WHERE id = 4"
+
+if pg_config --configure | grep -q -- '--enable-injection-points'; then
+    sql -c 'CREATE EXTENSION injection_points' >/dev/null
+    sql -c "SELECT injection_points_attach('lsm-run-after-wal', 'wait')" >/dev/null
+    sql -c "INSERT INTO packed_rows VALUES (5, 'stopped append')" >"$scratch/writer.log" 2>&1 &
+    writer=$!
+    wait_injection lsm-run-after-wal
+    sql -c "INSERT INTO wal_barrier VALUES ('flush preceding row WAL')" >/dev/null
+    pg_ctl -w -m immediate stop >/dev/null
+    if wait "$writer"; then
+        echo 'Expected immediate shutdown to interrupt the tail writer' >&2
+        exit 1
+    fi
+    start
+    check 0 "SELECT count(*) FROM packed_rows WHERE id = 5"
+    sql -c "INSERT INTO packed_rows VALUES (5, 'retried append')" >/dev/null
+    check 2 "SELECT pg_relation_size('packed_rows') / current_setting('block_size')::int"
+
+    sql -c "SELECT injection_points_attach('checkpoint-before-old-wal-removal', 'wait')" >/dev/null
+    sql -c 'CHECKPOINT' >"$scratch/checkpoint.log" 2>&1 &
+    checkpoint=$!
+    wait_injection checkpoint-before-old-wal-removal
+    pg_ctl -w -m immediate stop >/dev/null
+    if wait "$checkpoint"; then
+        echo 'Expected interruption of the checkpoint client' >&2
+        exit 1
+    fi
+    start
+    PGOPTIONS='-c enable_seqscan=off' check 5 "SELECT id FROM packed_rows WHERE payload = 'retried append'"
+fi
+
+# A fixed pseudo-random input order and randomized savepoint rollbacks run
+# against both access methods. The narrow payloads force many tail rollovers.
+sql <<'SQL'
+CREATE TABLE heap_rows (LIKE packed_rows INCLUDING ALL) USING heap;
+TRUNCATE packed_rows;
+DO $$
+DECLARE
+    i int;
+BEGIN
+    FOR i IN SELECT n FROM generate_series(1, 1000) n ORDER BY md5('phase6-' || n) LOOP
+        BEGIN
+            INSERT INTO packed_rows VALUES (i, repeat(md5(i::text), 2));
+            INSERT INTO heap_rows VALUES (i, repeat(md5(i::text), 2));
+            IF mod(i, 7) = 0 THEN
+                RAISE SQLSTATE 'P0002';
+            END IF;
+        EXCEPTION WHEN no_data_found THEN
+            NULL;
+        END;
+    END LOOP;
+END
+$$;
+VACUUM (FREEZE, ANALYZE) packed_rows;
+CHECKPOINT;
+SQL
+restart_immediately
+check 0 'SELECT count(*) FROM ((TABLE packed_rows EXCEPT ALL TABLE heap_rows)
+    UNION ALL (TABLE heap_rows EXCEPT ALL TABLE packed_rows)) differences'
+PGOPTIONS='-c enable_seqscan=off' check 997 'SELECT id FROM packed_rows WHERE id = 997'
+sql >"$scratch/truncate.log" 2>&1 <<SQL &
+BEGIN;
+TRUNCATE packed_rows;
+\! touch '$scratch/truncate-ready'
+SELECT pg_sleep(60);
+COMMIT;
+SQL
+truncator=$!
+for attempt in {1..200}; do
+    if [ -f "$scratch/truncate-ready" ]; then break; fi
+    sleep 0.025
+done
+test -f "$scratch/truncate-ready"
+sql -c "INSERT INTO wal_barrier VALUES ('flush preceding truncate WAL')" >/dev/null
+pg_ctl -w -m immediate stop >/dev/null
+if wait "$truncator"; then
+    echo 'Expected immediate shutdown to interrupt the truncate transaction' >&2
+    exit 1
+fi
+start
+PGOPTIONS='-c enable_seqscan=off' check 997 'SELECT id FROM packed_rows WHERE id = 997'
+
+sql -c 'TRUNCATE packed_rows' >/dev/null
+restart_immediately
+check 0 'SELECT count(*) FROM packed_rows'
+sql -c "INSERT INTO packed_rows VALUES (10, 'new generation')" >/dev/null
+check '(0,1)' 'SELECT ctid FROM packed_rows WHERE id = 10'
+sql <<'SQL'
+TRUNCATE packed_rows, reference_rows;
+INSERT INTO packed_rows
+    SELECT i, md5(i::text) FROM generate_series(1,1000) i;
+SET lsm.compact_inserts = off;
+INSERT INTO reference_rows
+    SELECT i, md5(i::text) FROM generate_series(1,1000) i;
+SELECT pg_relation_size('reference_rows') AS phase5_bytes,
+       pg_relation_size('packed_rows') AS compact_bytes;
+SQL
+check t "SELECT pg_relation_size('packed_rows') < pg_relation_size('reference_rows')"
+grep -E 'redo (starts|done) at' "$scratch/server.log" || true
+echo 'Compact append WAL, indexed restart, WAL recycling, checkpoints and differential tests passed'

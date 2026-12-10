@@ -39,5 +39,6 @@ printf 'Saving benchmark output in %s\n' "$out"
 "${compose[@]}" up -d --wait "$service"
 "${compose[@]}" exec -T -e "HYBRIDDB_INSERT_ONLY=$insert_only" \
     -e "HYBRIDDB_WARMUP=$warmup" \
+    -e "HYBRIDDB_COMPACT_INSERTS=${HYBRIDDB_COMPACT_INSERTS:-0}" \
     -e "HYBRIDDB_REPORT_WAL_STATS=${HYBRIDDB_REPORT_WAL_STATS:-0}" "$service" bash -s -- "$am" "$rows" "$duration" "$clients" "$@" \
     < "$project/benchmarks/run.sh" 2>&1 | tee "$out/benchmark.log"

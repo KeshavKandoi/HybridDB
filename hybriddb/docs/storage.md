@@ -67,7 +67,7 @@ sparse inter-block index.
 
 ## WAL-managed runs
 
-The main fork reserved for LSM storage holds consecutive immutable runs.
+The main fork reserved for LSM storage holds consecutive sorted runs.
 Each run has a manifest page and one to three data pages. The manifest's
 physical block number identifies the run within its relation file. Each
 page carries the format version, relation OID, manifest block number,
@@ -101,7 +101,7 @@ record, including the preceding LSM and index WAL. Asynchronous commit
 retains PostgreSQL's usual crash-loss window. Vacuum's separate flush
 before advancing transaction horizons is unchanged.
 
-Forward sequential scans read immutable blocks and apply PostgreSQL MVCC
+Forward sequential scans read validated block images and apply PostgreSQL MVCC
 snapshot checks. The current transaction sees its earlier commands. Other
 transactions see a record only if its XID committed and the snapshot allows
 it. Aborted records can remain physically present and are invisible to SQL.
@@ -130,8 +130,9 @@ validated block image, with no retained buffer pin. Adjacent TIDs within
 the cached fences reuse them in either scan direction. Each fetch still
 interprets the tuple using its current snapshot. Index reset invalidates
 the cache, and scan end frees it. The scan's relation lock excludes
-vacuum rewrites and replacement. Appends leave existing run images
-unchanged. Any future concurrent compaction will need generation
+vacuum rewrites and replacement. Compact inserts can extend the newest run. Existing keys and payloads
+keep their offsets. Requests beyond the cached fence resolve the run
+again before loading the extended block. Any future concurrent compaction will need generation
 pinning or invalidation before it can rewrite or recycle those pages.
 `DEBUG2` reports probe pages, manifest consultations, data-block reads
 and matching records.
@@ -180,14 +181,55 @@ remain unsupported. The maximum serialized tuple is 8,096 bytes on an
 8 KiB page. LSM insertion and vacuum require `wal_level=replica`.
 
 
+## Compact WAL-logged tail pages
+
+`SET lsm.compact_inserts = on` opts a session into compact single-record
+publication. The default uses the Phase 5 synchronous run path. If the
+last run has one data block with sufficient space, a writer extends
+its sorted directory and fence in place. Full tails, multi-block runs
+and multi-record batches use ordinary run publication. Both modes use
+the same on-disk format and can access the same relation.
+
+Generic WAL records changes to the permanent manifest and data
+buffers in one record, with the data page registered first. The
+WAL block references carry the physical relation locator. The
+directory stores TIDs and offsets, and the protected record stores
+the format version, inserting XID, command ID and serialized tuple.
+The record contains checksummed page deltas on ordinary appends.
+First-change full-page images and checksums still use PostgreSQL's
+normal rules. Index maintenance remains synchronous after publication.
+
+There is no volatile-only copy of an acknowledged row. Buffer writes
+obey the page LSN and WAL-before-data, so PostgreSQL can recycle WAL
+after the pertinent checkpoint has written the changed pages. Replay
+uses page LSNs and the existing Generic WAL redo routine. It does not
+allocate logical IDs or reinsert rows a second time. MVCC still uses
+the transaction status of the original inserter. Vacuum can reclaim
+and freeze packed tuples through the existing rewrite path, and
+truncate/drop use PostgreSQL's physical relation lifecycle.
+
 ## Buffered-write and compaction prerequisites
 
-The staging arena remains transient. Publishing a run for each batch uses
-the existing Generic WAL and does not require a new recovery resource
-manager. An active MemTable spanning transactions would need row-level
-WAL and checkpoint integration. In particular, advancing the redo horizon
-must wait until every earlier acknowledged buffered row is recoverable
-from durable relation state, with its original XID, command ID and logical
-TID intact. Existing B-tree entries would also need a lookup path covering
-active and frozen generations. Background flush, logical run generations,
-obsolete-page reclamation and compaction remain unimplemented.
+The staging arena remains transient. Compact tail pages accumulate
+records across transactions in PostgreSQL's buffer manager. They
+are already sorted by logical TID and are directly readable using
+native B-tree indexes. There is no relation-specific active shared
+skip list, frozen generation, flush queue or LSM background worker.
+
+A future generation directory needs a WAL-managed root and a logical
+allocation high-water mark independent of physical run addresses.
+A flusher could write replacement extents that readers cannot yet
+reach, then publish the new root after all constituent WAL records
+have been inserted. Readers need to pin the directory version they
+resolve through. The old root remains authoritative if a crash
+interrupts the build before publication. After publication, readers
+with the old root still need its pages, and reclamation must wait
+for those readers and the required checkpoint state.
+
+The persistent tail can serve as the recovery source for any future
+active MemTable mirroring its contents. Switching readers from that
+tail to a flushed generation requires an atomic routing change that
+preserves the original XID, command ID and logical TID. Vacuum must
+account for every reachable generation before advancing transaction
+horizons. This protocol requires a new directory and explicit reader
+lifetime tracking. Neither is part of compact tail mode.
