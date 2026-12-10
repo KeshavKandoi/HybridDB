@@ -4,7 +4,7 @@ HybridDB is an experimental PostgreSQL 17 kernel project. The current
 implementation includes a reproducible PostgreSQL baseline and C primitives
 for an LSM MemTable, immutable sorted data blocks, and WAL-managed
 relation runs. The built-in `lsm` table access method supports permanent
-insert-only tables with MVCC snapshots, synchronous B-tree indexes, VACUUM
+tables with native CRUD, MVCC snapshots, synchronous B-tree indexes, VACUUM
 and ANALYZE. PostgreSQL's upstream
 README, HISTORY, copyright and license are retained at the repository root.
 
@@ -180,6 +180,26 @@ HYBRIDDB_BENCH_SCRATCH=1 HYBRIDDB_COMPACT_INSERTS=1 \
 ```
 
 Use the `read-insert` workload for a 90% primary-key read and 10% insert
-mix with the insert-only LSM table access method.
+mix that also works with the Phase 7 LSM reference build.
 
 See the [Phase 7 report](results/phase7.md) for the measured costs.
+
+### Native UPDATE, DELETE and row locking
+
+Phase 8 supports UPDATE and DELETE with RETURNING, version-aware B-tree
+lookups and the four PostgreSQL row-lock strengths. Run
+`/repo/hybriddb/scripts/test-lsm-crud` inside the assertion-enabled image
+with the repository mounted at `/repo` and the `injection_points` module
+installed. Initialize a separate cluster for this catalog version.
+
+After building the modified image, run the 50% read and 50% update
+workload with pre-workload compaction and post-workload maintenance timing.
+
+```sh
+HYBRIDDB_BENCH_SCRATCH=1 HYBRIDDB_LSM_CRUD=1 HYBRIDDB_COMPACT_INSERTS=1 \
+  HYBRIDDB_COMPACT_BEFORE_WORKLOAD=1 HYBRIDDB_MEASURE_MAINTENANCE=1 \
+  HYBRIDDB_WARMUP=3 hybriddb/scripts/benchmark modified 1000000 60 4 mixed50
+```
+
+See the [storage design](docs/storage.md) and
+[Phase 8 measurements](results/phase8.md).

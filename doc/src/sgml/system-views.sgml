@@ -1385,8 +1385,9 @@
        <literal>spectoken</literal>,
        <literal>object</literal>,
        <literal>userlock</literal>,
-       <literal>advisory</literal>, or
-       <literal>applytransaction</literal>.
+       <literal>advisory</literal>,
+       <literal>applytransaction</literal>, or
+       <literal>lsmrow</literal>.
        (See also <xref linkend="wait-event-lock-table"/>.)
       </para></entry>
      </row>
@@ -1420,7 +1421,9 @@
       </para>
       <para>
        Page number targeted by the lock within the relation,
-       or null if the target is not a relation page or tuple
+       or null if the target is not a relation page or tuple.
+       For an <literal>lsmrow</literal> lock, this is the block component of
+       the original logical tuple identifier.
       </para></entry>
      </row>
 
@@ -1430,7 +1433,9 @@
       </para>
       <para>
        Tuple number targeted by the lock within the page,
-       or null if the target is not a tuple
+       or null if the target is not a tuple.
+       For an <literal>lsmrow</literal> lock, this is the offset component of
+       the original logical tuple identifier.
       </para></entry>
      </row>
 
