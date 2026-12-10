@@ -317,8 +317,12 @@ lsm_multi_insert(Relation rel, TupleTableSlot **slots, int nslots,
 				elog(ERROR, "could not stage an LSM tuple");
 		}
 		LsmStagePublish(stage, rel);
-		/* Run WAL must be durable before the shared arena can be reused. */
-		XLogFlush(XactLastRecEnd);
+		/*
+		 * Publication copied the run into permanent buffers and inserted
+		 * their WAL images. The staging arena is no longer referenced.
+		 * Buffer writes enforce WAL-before-data and transaction commit
+		 * supplies the configured durability for both rows and indexes.
+		 */
 		LsmStageRelease(stage);
 		CHECK_FOR_INTERRUPTS();
 	}
@@ -392,23 +396,44 @@ lsm_parallelscan_reinitialize(Relation rel,
 	pg_unreachable();
 }
 
-static bool lsm_tuple_fetch_row_version(Relation rel, ItemPointer tid,
-										 Snapshot snapshot, TupleTableSlot *slot);
+/*
+ * Each index fetch owns one manifest and one validated block image. The
+ * scan's relation lock excludes vacuum rewrites and file replacement.
+ * Appends leave these pages unchanged. There are no retained buffer pins.
+ */
+typedef struct LsmLookup
+{
+	LsmRun		run;
+	uint32		block;
+	LsmBlockView view;
+	char		bytes[LSM_RUN_BLOCK_BYTES];
+} LsmLookup;
+
+typedef struct LsmIndexFetch
+{
+	IndexFetchTableData base;
+	LsmLookup	lookup;
+} LsmIndexFetch;
+
+static bool lsm_fetch(Relation rel, ItemPointer tid, Snapshot snapshot,
+					  TupleTableSlot *slot, LsmLookup *lookup);
 
 static IndexFetchTableData *
 lsm_index_fetch_begin(Relation rel)
 {
-	IndexFetchTableData *scan = palloc0(sizeof(*scan));
+	LsmIndexFetch *scan;
 
 	lsm_check_isolation();
-	scan->rel = rel;
-	return scan;
+	scan = palloc(sizeof(*scan));
+	scan->base.rel = rel;
+	scan->lookup.run.nblocks = 0;
+	return &scan->base;
 }
 
 static void
 lsm_index_fetch_reset(IndexFetchTableData *scan)
 {
-	/* There are no retained pins, locations, or version chains. */
+	((LsmIndexFetch *) scan)->lookup.run.nblocks = 0;
 }
 
 static void
@@ -422,10 +447,12 @@ lsm_index_fetch_tuple(IndexFetchTableData *scan, ItemPointer tid,
 					  Snapshot snapshot, TupleTableSlot *slot,
 					  bool *call_again, bool *all_dead)
 {
+	LsmIndexFetch *fetch = (LsmIndexFetch *) scan;
+
 	*call_again = false;
 	if (all_dead)
 		*all_dead = false;
-	return lsm_tuple_fetch_row_version(scan->rel, tid, snapshot, slot);
+	return lsm_fetch(scan->rel, tid, snapshot, slot, &fetch->lookup);
 }
 
 static bool
@@ -445,32 +472,55 @@ lsm_decode_tid(ItemPointer tid, uint64 *key)
 }
 
 static const void *
-lsm_find_record(Relation rel, ItemPointer tid, char *bytes, uint64 *key,
+lsm_find_record(Relation rel, ItemPointer tid, LsmLookup *lookup, uint64 *key,
 				LsmTupleRecord *record)
 {
 	uint64		found;
-	LsmRun		run;
+	LsmRun	   *run = &lookup->run;
 	uint32		block;
 	uint32		len;
-	LsmBlockView view;
+	unsigned int data_reads = 0;
 	const void *data;
 	LsmRunLookupStats stats = {0};
 
 	if (!lsm_decode_tid(tid, key))
 		return NULL;
-	if (!LsmRunFind(rel, *key, &run, &stats) ||
-		(block = LsmRunFindBlock(&run, *key)) == run.nblocks)
+
+	if (run->nblocks == 0 || *key < run->fences[0].first ||
+		*key > run->fences[run->nblocks - 1].last)
+	{
+		run->nblocks = 0;
+		if (!LsmRunFind(rel, *key, run, &stats))
+		{
+			/* A failed search can leave a probed manifest in the output. */
+			run->nblocks = 0;
+			elog(DEBUG2, "LSM lookup: %u probe pages, %u manifests, 0 data blocks, 0 records",
+				 stats.probe_pages, stats.manifests);
+			return NULL;
+		}
+		lookup->block = run->nblocks;
+	}
+
+	block = LsmRunFindBlock(run, *key);
+	if (block == run->nblocks)
 	{
 		elog(DEBUG2, "LSM lookup: %u probe pages, %u manifests, 0 data blocks, 0 records",
 			 stats.probe_pages, stats.manifests);
 		return NULL;
 	}
-	LsmRunReadBlock(rel, &run, block, bytes);
-	if (!LsmBlockOpen(&view, bytes, LSM_RUN_BLOCK_BYTES))
-		elog(ERROR, "invalid LSM table data block");
-	data = LsmBlockRecord(&view, LsmBlockLowerBound(&view, *key), &found, &len);
-	elog(DEBUG2, "LSM lookup: %u probe pages, %u manifests, 1 data block, %d records",
-		 stats.probe_pages, stats.manifests, data != NULL && found == *key);
+
+	if (lookup->block != block)
+	{
+		LsmRunReadBlock(rel, run, block, lookup->bytes);
+		if (!LsmBlockOpen(&lookup->view, lookup->bytes, LSM_RUN_BLOCK_BYTES))
+			elog(ERROR, "invalid LSM table data block");
+		lookup->block = block;
+		data_reads = 1;
+	}
+	data = LsmBlockRecord(&lookup->view, LsmBlockLowerBound(&lookup->view, *key),
+						  &found, &len);
+	elog(DEBUG2, "LSM lookup: %u probe pages, %u manifests, %u data blocks, %d records",
+		 stats.probe_pages, stats.manifests, data_reads, data != NULL && found == *key);
 	if (!data || found != *key)
 		return NULL;
 	lsm_read_record(data, len, record);
@@ -478,10 +528,9 @@ lsm_find_record(Relation rel, ItemPointer tid, char *bytes, uint64 *key,
 }
 
 static bool
-lsm_tuple_fetch_row_version(Relation rel, ItemPointer tid, Snapshot snapshot,
-							TupleTableSlot *slot)
+lsm_fetch(Relation rel, ItemPointer tid, Snapshot snapshot,
+		  TupleTableSlot *slot, LsmLookup *lookup)
 {
-	char		bytes[LSM_RUN_BLOCK_BYTES];
 	uint64		key;
 	LsmTupleRecord record;
 	const void *data;
@@ -494,11 +543,21 @@ lsm_tuple_fetch_row_version(Relation rel, ItemPointer tid, Snapshot snapshot,
 		snapshot->xmax = InvalidTransactionId;
 		snapshot->speculativeToken = 0;
 	}
-	data = lsm_find_record(rel, tid, bytes, &key, &record);
+	data = lsm_find_record(rel, tid, lookup, &key, &record);
 	if (!data || !lsm_visible(record.xmin, record.cid, snapshot))
 		return false;
 	lsm_store_record(rel, key, data, &record, slot);
 	return true;
+}
+
+static bool
+lsm_tuple_fetch_row_version(Relation rel, ItemPointer tid, Snapshot snapshot,
+							TupleTableSlot *slot)
+{
+	LsmLookup	lookup;
+
+	lookup.run.nblocks = 0;
+	return lsm_fetch(rel, tid, snapshot, slot, &lookup);
 }
 
 static bool
@@ -633,12 +692,13 @@ static bool
 lsm_index_vacuum_dead(ItemPointer tid, void *state)
 {
 	Relation	rel = state;
-	char		bytes[LSM_RUN_BLOCK_BYTES];
+	LsmLookup	lookup;
 	uint64		key;
 	LsmTupleRecord record;
 
 	/* Includes orphans left if a prior vacuum stopped after its rewrites. */
-	return lsm_find_record(rel, tid, bytes, &key, &record) == NULL;
+	lookup.run.nblocks = 0;
+	return lsm_find_record(rel, tid, &lookup, &key, &record) == NULL;
 }
 
 static void
