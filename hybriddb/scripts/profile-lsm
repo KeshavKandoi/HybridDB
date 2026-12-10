@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+# Run against a scratch server inside a disposable HybridDB image.
+set -euo pipefail
+scratch=$(mktemp -d)
+export PGDATA="$scratch/data" PGHOST="$scratch"
+cleanup() {
+    pg_ctl -w -m immediate stop >/dev/null 2>&1 || true
+    rm -rf -- "$scratch"
+}
+trap cleanup EXIT
+initdb -A trust --data-checksums --no-sync >/dev/null
+pg_ctl -w -l "$scratch/server.log" \
+    -o "-k $PGHOST -c listen_addresses='' -c autovacuum=off -c track_io_timing=on" \
+    start >/dev/null
+sql() { psql -X -v ON_ERROR_STOP=1 -d postgres "$@"; }
+sql -c 'CREATE TABLE profile_rows (id int PRIMARY KEY, payload text) USING lsm'
+sql -c "COPY (SELECT i, md5(i::text) FROM generate_series(1,10000) i) TO STDOUT" |
+    sql -c 'COPY profile_rows FROM STDIN'
+sql -c 'ANALYZE profile_rows'
+
+for direction in ASC DESC; do
+    query="SELECT * FROM profile_rows WHERE id BETWEEN 4100 AND 4199 ORDER BY id $direction"
+    PGOPTIONS='-c enable_seqscan=off' sql -c "EXPLAIN (ANALYZE, BUFFERS) $query"
+    PGOPTIONS='-c enable_seqscan=off -c client_min_messages=debug2' \
+        sql -Atc "$query" >"$scratch/rows" 2>"$scratch/probes"
+    test "$(wc -l <"$scratch/rows")" -eq 100
+    awk '/LSM lookup:/ { pages += $4; manifests += $7; blocks += $9; records += $12 }
+         END { printf "Range: %d probe pages, %d manifests, %d data reads, %d matching records\n",
+                      pages, manifests, blocks, records
+               exit (records != 100) }' "$scratch/probes"
+done
+
+sql -c 'CREATE TABLE profile_unindexed (id int, payload text) USING lsm'
+sql -c 'COPY profile_rows TO STDOUT' | sql -c 'COPY profile_unindexed FROM STDIN'
+io_stats() {
+    sql -Atc "SELECT coalesce(sum(extends),0), coalesce(sum(extend_time),0)
+        FROM pg_stat_io WHERE backend_type = 'client backend' AND object = 'relation'"
+}
+for relation in profile_unindexed profile_rows; do
+    before=$(io_stats)
+    sql -c "EXPLAIN (ANALYZE, BUFFERS, WAL) INSERT INTO $relation VALUES (10001, 'profile')" \
+        -c 'SELECT pg_stat_force_next_flush()'
+    after=$(io_stats)
+    awk -v before="$before" -v after="$after" 'BEGIN {
+        split(before, b, "|")
+        split(after, a, "|")
+        printf "Extension: %.0f pages, %.3f ms\n", a[1]-b[1], a[2]-b[2]
+    }'
+done
