@@ -18,6 +18,7 @@
 #include "port/pg_crc32c.h"
 #include "storage/bufmgr.h"
 #include "storage/lmgr.h"
+#include "utils/injection_point.h"
 
 #define LSM_RUN_MAGIC 0x4C534D52U
 #define LSM_RUN_VERSION 1
@@ -170,6 +171,7 @@ LsmRunAppend(Relation rel, const char *const *blocks, uint32 nblocks)
 					   RelationGetRelid(rel), first, 0, &manifest, sizeof(manifest));
 
 	GenericXLogFinish(state);
+	INJECTION_POINT("lsm-run-after-wal");
 	/* Keep the manifest locked until every data page is available. */
 	for (uint32 i = nblocks; i > 0; i--)
 		UnlockReleaseBuffer(buffers[i]);
@@ -272,4 +274,41 @@ LsmRunFindBlock(const LsmRun *run, uint64 key)
 	if (lo == run->nblocks || key < run->fences[lo].first)
 		return run->nblocks;
 	return lo;
+}
+
+/*
+ * Return the largest allocated key in an append-ordered relation.  The
+ * caller serializes allocation and append. Zero denotes an empty file.
+ */
+uint64
+LsmRunLastKey(Relation rel)
+{
+	BlockNumber limit = RelationGetNumberOfBlocks(rel);
+
+	for (BlockNumber end = limit; end > 0;)
+	{
+		BlockNumber block = --end;
+		Buffer		buffer = ReadBuffer(rel, block);
+		const LsmRunPageHeader *header;
+		BlockNumber manifest;
+		LsmRun		run;
+
+		LockBuffer(buffer, BUFFER_LOCK_SHARE);
+		if (PageIsNew(BufferGetPage(buffer)))
+		{
+			UnlockReleaseBuffer(buffer);
+			continue;
+		}
+		header = lsm_run_header(BufferGetPage(buffer));
+		if (header->ordinal > LSM_RUN_MAX_BLOCKS || header->ordinal > block)
+			lsm_run_corrupt(rel, block);
+		manifest = block - header->ordinal;
+		lsm_run_check_page(rel, buffer, manifest, header->ordinal);
+		UnlockReleaseBuffer(buffer);
+
+		if (!LsmRunNext(rel, limit, &manifest, &run) || manifest != block + 1)
+			lsm_run_corrupt(rel, block);
+		return run.fences[run.nblocks - 1].last;
+	}
+	return 0;
 }
