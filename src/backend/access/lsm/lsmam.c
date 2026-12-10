@@ -10,6 +10,8 @@
 #include "access/genam.h"
 #include "access/htup_details.h"
 #include "access/lsm_block.h"
+#include "access/lsm_directory.h"
+#include "access/relation.h"
 #include "access/lsm_run.h"
 #include "access/lsm_stage.h"
 #include "access/multixact.h"
@@ -18,15 +20,22 @@
 #include "access/transam.h"
 #include "access/xact.h"
 #include "access/xlog.h"
+#include "access/xlogutils.h"
+#include "catalog/pg_am_d.h"
+#include "catalog/pg_class_d.h"
 #include "catalog/index.h"
 #include "catalog/storage.h"
 #include "commands/progress.h"
+#include "commands/tablecmds.h"
 #include "commands/vacuum.h"
 #include "executor/executor.h"
 #include "fmgr.h"
 #include "miscadmin.h"
 #include "pgstat.h"
+#include "utils/acl.h"
 #include "utils/backend_progress.h"
+#include "utils/injection_point.h"
+#include "utils/lsyscache.h"
 #include "utils/fmgrprotos.h"
 #include "storage/bufmgr.h"
 #include "storage/lmgr.h"
@@ -224,7 +233,7 @@ lsm_scan_getnextslot(TableScanDesc descriptor, ScanDirection direction,
 		{
 			if (scan->block == scan->run.nblocks)
 			{
-				if (!LsmRunNext(rel, scan->limit, &scan->next, &scan->run))
+				if (!LsmRunNextLive(rel, scan->limit, &scan->next, &scan->run))
 					return false;
 				scan->block = 0;
 			}
@@ -356,6 +365,7 @@ static void
 lsm_relation_nontransactional_truncate(Relation rel)
 {
 	RelationTruncate(rel, 0);
+	LsmDirectoryForget(rel);
 }
 
 static bool
@@ -760,7 +770,7 @@ lsm_relation_vacuum(Relation rel, struct VacuumParams *params,
 
 	vacuum_get_cutoffs(rel, params, &cutoffs);
 	limit = RelationGetNumberOfBlocks(rel);
-	while (LsmRunNext(rel, limit, &next, &run))
+	while (LsmRunNextLive(rel, limit, &next, &run))
 	{
 		for (uint32 block = 0; block < run.nblocks; block++)
 		{
@@ -828,11 +838,23 @@ lsm_scan_analyze_next_block(TableScanDesc descriptor, ReadStream *stream)
 {
 	LsmScan    *scan = (LsmScan *) descriptor;
 	Buffer		buffer = read_stream_next_buffer(stream, NULL);
+	const LsmDirectory *directory = LsmDirectoryGet(descriptor->rs_rd);
 
 	if (!BufferIsValid(buffer))
 		return false;
 	scan->view.count = 0;
 	scan->record = 0;
+	if (directory)
+	{
+		BlockNumber block = BufferGetBlockNumber(buffer);
+
+		if (block == 0 ||
+			(block >= directory->data_end && block < directory->suffix_start))
+		{
+			ReleaseBuffer(buffer);
+			return true;
+		}
+	}
 	if (LsmRunSampleBuffer(descriptor->rs_rd, buffer, scan->bytes) &&
 		!LsmBlockOpen(&scan->view, scan->bytes, sizeof(scan->bytes)))
 		elog(ERROR, "invalid LSM table data block");
@@ -1001,4 +1023,138 @@ Datum
 lsm_tableam_handler(PG_FUNCTION_ARGS)
 {
 	PG_RETURN_POINTER(&lsm_methods);
+}
+
+/*
+ * Stream the two live ranges of the old file into dense replacement runs.
+ * Only aborted versions are removed; survivor bytes and keys are retained.
+ */
+static void
+lsm_compact_copy(Relation oldrel, Relation newrel)
+{
+	BlockNumber limit = smgrnblocks(RelationGetSmgr(oldrel), MAIN_FORKNUM);
+	BlockNumber next = 0;
+	LsmRun		run;
+	LsmBlockBuilder builder;
+	char		output[LSM_RUN_MAX_BLOCKS][LSM_RUN_BLOCK_BYTES];
+	const char *blocks[LSM_RUN_MAX_BLOCKS];
+	uint32		buffered = 0;
+
+	for (uint32 i = 0; i < LSM_RUN_MAX_BLOCKS; i++)
+		blocks[i] = output[i];
+	LsmBlockBegin(&builder, output[0], sizeof(output[0]));
+	while (LsmRunNextLive(oldrel, limit, &next, &run))
+	{
+		for (uint32 block = 0; block < run.nblocks; block++)
+		{
+			char		bytes[LSM_RUN_BLOCK_BYTES];
+			LsmBlockView view;
+
+			CHECK_FOR_INTERRUPTS();
+			LsmRunReadBlock(oldrel, &run, block, bytes);
+			if (!LsmBlockOpen(&view, bytes, sizeof(bytes)))
+				elog(ERROR, "invalid LSM data block during compaction");
+
+			for (uint32 i = 0; i < view.count; i++)
+			{
+				LsmTupleRecord record;
+				uint64		key;
+				uint32		len;
+				const void *data = LsmBlockRecord(&view, i, &key, &len);
+				LsmBlockAppendResult result;
+
+				lsm_read_record(data, len, &record);
+				if (TransactionIdIsNormal(record.xmin) &&
+					TransactionIdDidAbort(record.xmin))
+					continue;
+
+				result = LsmBlockAppend(&builder, key, data, len);
+				if (result == LSM_BLOCK_FULL)
+				{
+					LsmBlockSeal(&builder);
+					if (++buffered == LSM_RUN_MAX_BLOCKS)
+					{
+						LsmRunAppend(newrel, blocks, buffered);
+						INJECTION_POINT("lsm-generation-after-run");
+						buffered = 0;
+					}
+					LsmBlockBegin(&builder, output[buffered], sizeof(output[0]));
+					result = LsmBlockAppend(&builder, key, data, len);
+				}
+				if (result != LSM_BLOCK_APPENDED)
+					elog(ERROR, "could not pack LSM record during compaction");
+			}
+		}
+	}
+	if (builder.count)
+	{
+		LsmBlockSeal(&builder);
+		buffered++;
+	}
+	if (buffered)
+	{
+		LsmRunAppend(newrel, blocks, buffered);
+		INJECTION_POINT("lsm-generation-after-run");
+	}
+}
+
+/*
+ * The transaction's pg_class update publishes the replacement file. The
+ * ordinary relfilenumber lifecycle retains the old file until commit and
+ * discards the new file on abort. Existing indexes contain logical TIDs.
+ */
+Datum
+lsm_compact(PG_FUNCTION_ARGS)
+{
+	Oid			relid = PG_GETARG_OID(0);
+	Relation	rel;
+	Relation	oldrel;
+	RelFileLocator oldlocator;
+	const LsmDirectory *directory;
+	LsmRun		tail;
+	uint64		previous;
+	uint64		highwater;
+
+	lsm_check_isolation();
+	if (XactReadOnly || IsInParallelMode() || IsBinaryUpgrade ||
+		wal_level != WAL_LEVEL_REPLICA)
+		lsm_unsupported("Compaction in this execution mode");
+
+	/* An unauthorized caller must not queue an exclusive relation lock. */
+	if (!object_ownercheck(RelationRelationId, relid, GetUserId()))
+		aclcheck_error(ACLCHECK_NOT_OWNER, OBJECT_TABLE, get_rel_name(relid));
+	rel = relation_open(relid, AccessExclusiveLock);
+	if (rel->rd_rel->relam != LSM_TABLE_AM_OID ||
+		rel->rd_rel->relkind != RELKIND_RELATION)
+		ereport(ERROR,
+				(errcode(ERRCODE_WRONG_OBJECT_TYPE),
+				 errmsg("\"%s\" is not an LSM table", RelationGetRelationName(rel))));
+	if (!object_ownercheck(RelationRelationId, relid, GetUserId()))
+		aclcheck_error(ACLCHECK_NOT_OWNER, OBJECT_TABLE, RelationGetRelationName(rel));
+	CheckTableNotInUse(rel, "lsm_compact");
+
+	oldlocator = rel->rd_locator;
+	directory = LsmDirectoryGet(rel);
+	previous = directory ? directory->generation : 0;
+	highwater = LsmRunLastKey(rel, &tail);
+	if (previous >= PG_INT64_MAX)
+		elog(ERROR, "LSM generation identifier exhausted");
+	RelationRewriteRelfilenumber(rel);
+
+	oldrel = CreateFakeRelcacheEntry(oldlocator);
+	oldrel->rd_id = relid;
+	PG_TRY();
+	{
+		LsmDirectoryReserve(rel);
+		lsm_compact_copy(oldrel, rel);
+		LsmDirectoryPublish(rel, previous, highwater);
+	}
+	PG_FINALLY();
+	{
+		LsmDirectoryForget(oldrel);
+		FreeFakeRelcacheEntry(oldrel);
+	}
+	PG_END_TRY();
+	relation_close(rel, NoLock);
+	PG_RETURN_INT64(previous + 1);
 }

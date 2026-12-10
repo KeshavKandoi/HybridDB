@@ -3823,6 +3823,9 @@ RelationBuildLocalRelation(const char *relname,
 }
 
 
+static void relation_set_new_relfilenumber(Relation relation, char persistence,
+										   bool preserve_horizons);
+
 /*
  * RelationSetNewRelfilenumber
  *
@@ -3839,6 +3842,23 @@ RelationBuildLocalRelation(const char *relname,
  */
 void
 RelationSetNewRelfilenumber(Relation relation, char persistence)
+{
+	relation_set_new_relfilenumber(relation, persistence, false);
+}
+
+/*
+ * Replacing a file with copies of existing versions must not advance
+ * transaction horizons as though the replacement were an empty table.
+ */
+void
+RelationRewriteRelfilenumber(Relation relation)
+{
+	relation_set_new_relfilenumber(relation, relation->rd_rel->relpersistence, true);
+}
+
+static void
+relation_set_new_relfilenumber(Relation relation, char persistence,
+							   bool preserve_horizons)
 {
 	RelFileNumber newrelfilenumber;
 	Relation	pg_class;
@@ -4006,8 +4026,11 @@ RelationSetNewRelfilenumber(Relation relation, char persistence)
 			classform->reltuples = -1;
 			classform->relallvisible = 0;
 		}
-		classform->relfrozenxid = freezeXid;
-		classform->relminmxid = minmulti;
+		if (!preserve_horizons)
+		{
+			classform->relfrozenxid = freezeXid;
+			classform->relminmxid = minmulti;
+		}
 		classform->relpersistence = persistence;
 
 		CatalogTupleUpdate(pg_class, &otid, tuple);

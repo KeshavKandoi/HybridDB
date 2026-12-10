@@ -13,6 +13,7 @@
 
 #include "access/generic_xlog.h"
 #include "access/lsm_block.h"
+#include "access/lsm_directory.h"
 #include "access/lsm_run.h"
 #include "access/xact.h"
 #include "miscadmin.h"
@@ -21,7 +22,6 @@
 #include "storage/lmgr.h"
 #include "utils/injection_point.h"
 
-#define LSM_RUN_MAGIC 0x4C534D52U
 #define LSM_RUN_VERSION 1
 
 typedef struct LsmRunPageHeader
@@ -243,6 +243,22 @@ LsmRunNext(Relation rel, BlockNumber limit, BlockNumber *next, LsmRun *run)
 	return false;
 }
 
+bool
+LsmRunNextLive(Relation rel, BlockNumber limit, BlockNumber *next, LsmRun *run)
+{
+	const LsmDirectory *directory = LsmDirectoryGet(rel);
+
+	if (directory)
+	{
+		*next = Max(*next, 1);
+		if (*next < directory->data_end &&
+			LsmRunNext(rel, Min(limit, directory->data_end), next, run))
+			return true;
+		*next = Max(*next, directory->suffix_start);
+	}
+	return LsmRunNext(rel, limit, next, run);
+}
+
 void
 LsmRunReadBlock(Relation rel, const LsmRun *run, uint32 ordinal, char *bytes)
 {
@@ -284,9 +300,11 @@ LsmRunFindBlock(const LsmRun *run, uint64 key)
 uint64
 LsmRunLastKey(Relation rel, LsmRun *run)
 {
+	const LsmDirectory *directory = LsmDirectoryGet(rel);
 	BlockNumber limit = RelationGetNumberOfBlocks(rel);
+	BlockNumber start = directory ? directory->suffix_start : 0;
 
-	for (BlockNumber end = limit; end > 0;)
+	for (BlockNumber end = limit; end > start;)
 	{
 		BlockNumber block = --end;
 		Buffer		buffer = ReadBuffer(rel, block);
@@ -311,7 +329,7 @@ LsmRunLastKey(Relation rel, LsmRun *run)
 		return run->fences[run->nblocks - 1].last;
 	}
 	run->nblocks = 0;
-	return 0;
+	return directory ? directory->highwater : 0;
 }
 
 /*
@@ -385,9 +403,13 @@ LsmRunAppendTail(Relation rel, const LsmRun *run, uint64 key,
 bool
 LsmRunFind(Relation rel, uint64 key, LsmRun *run, LsmRunLookupStats *stats)
 {
+	const LsmDirectory *directory = LsmDirectoryGet(rel);
 	BlockNumber limit = RelationGetNumberOfBlocks(rel);
-	BlockNumber lo = 0;
+	BlockNumber lo = directory ? directory->suffix_start : 0;
 	BlockNumber hi = limit;
+
+	if (directory && key <= directory->highwater)
+		return LsmDirectoryFind(rel, directory, key, run, stats);
 
 	while (lo < hi)
 	{
