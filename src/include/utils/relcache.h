@@ -126,6 +126,7 @@ extern Relation RelationBuildLocalRelation(const char *relname,
  * Routines to manage assignment of new relfilenumber to a relation
  */
 extern void RelationSetNewRelfilenumber(Relation relation, char persistence);
+extern void RelationRewriteRelfilenumber(Relation relation);
 extern void RelationAssumeNewRelfilelocator(Relation relation);
 
 /*

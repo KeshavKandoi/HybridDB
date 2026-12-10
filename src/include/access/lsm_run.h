@@ -12,6 +12,7 @@
 #include "storage/bufpage.h"
 #include "utils/relcache.h"
 
+#define LSM_RUN_MAGIC 0x4C534D52U
 #define LSM_RUN_MAX_BLOCKS 3
 #define LSM_RUN_BLOCK_BYTES (BLCKSZ - MAXALIGN(SizeOfPageHeaderData) - 24)
 
@@ -48,6 +49,8 @@ extern bool LsmRunFind(Relation rel, uint64 key, LsmRun *run,
 					  LsmRunLookupStats *stats);
 extern bool LsmRunNext(Relation rel, BlockNumber limit, BlockNumber *next,
 					  LsmRun *run);
+extern bool LsmRunNextLive(Relation rel, BlockNumber limit, BlockNumber *next,
+						  LsmRun *run);
 extern void LsmRunReadBlock(Relation rel, const LsmRun *run, uint32 ordinal,
 						   char *bytes);
 extern bool LsmRunSampleBuffer(Relation rel, Buffer buffer, char *bytes);
