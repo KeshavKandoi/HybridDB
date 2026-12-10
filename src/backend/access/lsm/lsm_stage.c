@@ -25,6 +25,8 @@
 #define LSM_STAGE_SHARDS 16
 #define LSM_STAGE_KB 256
 
+bool		lsm_compact_inserts = false;
+
 struct LsmStage
 {
 	LWLockPadded mutex;
@@ -69,7 +71,7 @@ LsmStageInsert(LsmStage *stage, uint64 key, const void *data, uint32 len)
 }
 
 void
-LsmStagePublish(LsmStage *stage, Relation rel)
+LsmStagePublish(LsmStage *stage, Relation rel, const LsmRun *tail)
 {
 	LsmMemTable *table = (LsmMemTable *) stage->arena;
 	const LsmMemTableEntry *entry;
@@ -78,6 +80,15 @@ LsmStagePublish(LsmStage *stage, Relation rel)
 
 	LsmMemTableFreeze(table);
 	entry = LsmMemTableLowerBound(table, 0);
+	if (lsm_compact_inserts && entry && !LsmMemTableNext(table, entry))
+	{
+		uint64		key;
+		uint32		len;
+		const void *data = LsmMemTableEntryData(entry, &key, &len);
+
+		if (LsmRunAppendTail(rel, tail, key, data, len))
+			return;
+	}
 	while (entry)
 	{
 		uint32		nblocks = 0;

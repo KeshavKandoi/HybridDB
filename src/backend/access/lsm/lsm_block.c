@@ -1,7 +1,7 @@
 /*-------------------------------------------------------------------------
  *
  * lsm_block.c
- *    Checksummed, immutable data blocks for sorted LSM runs.
+ *    Checksummed data blocks for sorted LSM runs.
  *
  * Directory entries grow from the header toward the end of the block.
  * Records grow from the end toward the header.  Each directory entry
@@ -89,6 +89,26 @@ LsmBlockBegin(LsmBlockBuilder *builder, void *bytes, uint32 size)
 		.size = size,
 		.data_start = size,
 	};
+	return true;
+}
+
+/* Continue a sealed block in a private image, leaving its records intact. */
+bool
+LsmBlockResume(LsmBlockBuilder *builder, void *bytes, uint32 size)
+{
+	LsmBlockView view;
+	const char *last;
+
+	if (!LsmBlockOpen(&view, bytes, size))
+		return false;
+	LsmBlockBegin(builder, bytes, size);
+	if (view.count == 0)
+		return true;
+
+	last = lsm_block_entry(view.bytes, view.count - 1);
+	builder->count = view.count;
+	builder->last_key = lsm_read_uint64(last);
+	builder->data_start = lsm_read_uint32(last + sizeof(uint64));
 	return true;
 }
 

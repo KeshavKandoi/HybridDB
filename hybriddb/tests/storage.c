@@ -132,6 +132,37 @@ test_block(void)
 	assert(key == 0 && length == 0);
 }
 
+static void
+test_block_resume(void)
+{
+	LsmBlockBuilder builder;
+	LsmBlockView view;
+	char		bytes[128];
+	const void *first;
+	uint64		key;
+	uint32		length;
+
+	assert(LsmBlockBegin(&builder, bytes, sizeof(bytes)));
+	assert(LsmBlockAppend(&builder, 42, "old", 3) == LSM_BLOCK_APPENDED);
+	LsmBlockSeal(&builder);
+	assert(LsmBlockOpen(&view, bytes, sizeof(bytes)));
+	first = LsmBlockRecord(&view, 0, &key, &length);
+	assert(first != NULL);
+
+	assert(LsmBlockResume(&builder, bytes, sizeof(bytes)));
+	assert(LsmBlockAppend(&builder, 41, NULL, 0) == LSM_BLOCK_OUT_OF_ORDER);
+	assert(LsmBlockAppend(&builder, 43, "new", 3) == LSM_BLOCK_APPENDED);
+	LsmBlockSeal(&builder);
+	assert(LsmBlockOpen(&view, bytes, sizeof(bytes)));
+	assert(view.count == 2);
+	assert(LsmBlockRecord(&view, 0, &key, &length) == first);
+	assert(key == 42 && length == 3 && memcmp(first, "old", length) == 0);
+	assert(memcmp(LsmBlockRecord(&view, 1, &key, &length), "new", 3) == 0);
+	assert(key == 43 && length == 3);
+	bytes[sizeof(bytes) - 1] ^= 1;
+	assert(!LsmBlockResume(&builder, bytes, sizeof(bytes)));
+}
+
 /*
  * Pack one frozen table into several blocks and read it back in key order.
  * The first unconsumed entry is retried in the next block when space runs
@@ -206,6 +237,7 @@ main(void)
 {
 	test_memtable();
 	test_block();
+	test_block_resume();
 	test_flush();
 	return 0;
 }

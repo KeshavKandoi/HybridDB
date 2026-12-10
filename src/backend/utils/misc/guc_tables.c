@@ -29,6 +29,7 @@
 #include "access/commit_ts.h"
 #include "access/gin.h"
 #include "access/htup_details.h"
+#include "access/lsm_stage.h"
 #include "access/slru.h"
 #include "access/toast_compression.h"
 #include "access/twophase.h"
@@ -788,6 +789,17 @@ StaticAssertDecl(lengthof(config_type_names) == (PGC_ENUM + 1),
 
 struct config_bool ConfigureNamesBool[] =
 {
+	{
+		{"lsm.compact_inserts", PGC_USERSET, DEVELOPER_OPTIONS,
+			gettext_noop("Appends single LSM inserts to WAL-protected tail pages."),
+			NULL,
+			GUC_NOT_IN_SAMPLE
+		},
+		&lsm_compact_inserts,
+		false,
+		NULL, NULL, NULL
+	},
+
 	{
 		{"enable_seqscan", PGC_USERSET, QUERY_TUNING_METHOD,
 			gettext_noop("Enables the planner's use of sequential-scan plans."),
