@@ -92,10 +92,14 @@ inserting XID, command ID and serialized PostgreSQL tuple. The PostgreSQL
 tuple layout supplies datum representation and executor slot materialization.
 Row bytes are written to sorted run pages in the LSM relation's main fork.
 The insert callback publishes the data into WAL-managed buffers before
-returning and flushes the run WAL before releasing the arena. LSM writes
-require `wal_level=replica`. The transaction commit record follows
-PostgreSQL's `synchronous_commit` setting. With asynchronous commit,
-PostgreSQL's usual crash-loss window still applies to that commit record.
+returning. Generic WAL copies the data and manifest into permanent
+buffers and sets their page LSNs. The arena can then be reused because
+the buffers and WAL record own the bytes. LSM writes require
+`wal_level=replica`. PostgreSQL's buffer manager flushes WAL before
+writing data pages, and synchronous commit flushes through the commit
+record, including the preceding LSM and index WAL. Asynchronous commit
+retains PostgreSQL's usual crash-loss window. Vacuum's separate flush
+before advancing transaction horizons is unchanged.
 
 Forward sequential scans read immutable blocks and apply PostgreSQL MVCC
 snapshot checks. The current transaction sees its earlier commands. Other
@@ -121,9 +125,16 @@ page points to its manifest, so lookup can bisect physical block numbers,
 compare manifest fences, and narrow to one candidate data block. The
 block's directory then binary-searches the key. This takes logarithmic
 manifest probes on ordinary append histories, plus probes to skip any
-zero-filled extension gaps. There is constant lookup state, no auxiliary
-row copy, and no per-backend manifest cache to invalidate. `DEBUG2` reports
-probe pages, manifest consultations, data-block reads and matching records.
+zero-filled extension gaps. An index fetch retains one manifest and one
+validated block image, with no retained buffer pin. Adjacent TIDs within
+the cached fences reuse them in either scan direction. Each fetch still
+interprets the tuple using its current snapshot. Index reset invalidates
+the cache, and scan end frees it. The scan's relation lock excludes
+vacuum rewrites and replacement. Appends leave existing run images
+unchanged. Any future concurrent compaction will need generation
+pinning or invalidation before it can rewrite or recycle those pages.
+`DEBUG2` reports probe pages, manifest consultations, data-block reads
+and matching records.
 `EXPLAIN (ANALYZE, BUFFERS)` reports the actual buffer accesses.
 
 Native B-tree entries store the logical IDs as PostgreSQL TIDs. Inserts
@@ -167,3 +178,16 @@ horizons. Parallel and backward sequential scans, Serializable isolation,
 logical decoding, external TOAST, and temporary and unlogged LSM tables
 remain unsupported. The maximum serialized tuple is 8,096 bytes on an
 8 KiB page. LSM insertion and vacuum require `wal_level=replica`.
+
+
+## Buffered-write and compaction prerequisites
+
+The staging arena remains transient. Publishing a run for each batch uses
+the existing Generic WAL and does not require a new recovery resource
+manager. An active MemTable spanning transactions would need row-level
+WAL and checkpoint integration. In particular, advancing the redo horizon
+must wait until every earlier acknowledged buffered row is recoverable
+from durable relation state, with its original XID, command ID and logical
+TID intact. Existing B-tree entries would also need a lookup path covering
+active and frozen generations. Background flush, logical run generations,
+obsolete-page reclamation and compaction remain unimplemented.
