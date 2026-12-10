@@ -150,3 +150,36 @@ checkpoints and truncation.
 Set `HYBRIDDB_COMPACT_INSERTS=1` with the modified benchmark
 service to measure the opt-in path. See the
 [Phase 6 results](results/phase6.md) for the matched comparison.
+
+
+### Manual generation compaction
+
+On a fresh cluster initialized with Phase 7:
+
+```sql
+SELECT lsm_compact('hybrid_users');
+ANALYZE hybrid_users;
+```
+
+Compaction requires the table owner and an exclusive relation lock.
+It installs a new file with a durable run directory, preserves logical
+tuple IDs and existing indexes, and reclaims the old file on commit.
+The catalog version is different from Phase 6. Initialize a separate
+cluster when comparing binaries.
+
+In the assertion-enabled image, install the `injection_points`
+module and run `/repo/hybriddb/scripts/test-lsm-generation`. For
+optimized comparisons, set `HYBRIDDB_BENCH_SCRATCH=1` to use a
+fresh cluster for each run. Add `HYBRIDDB_COMPACT_BEFORE_WORKLOAD=1`
+on the modified service to measure compaction before the benchmark:
+
+```sh
+HYBRIDDB_BENCH_SCRATCH=1 HYBRIDDB_COMPACT_INSERTS=1 \
+  HYBRIDDB_COMPACT_BEFORE_WORKLOAD=1 HYBRIDDB_WARMUP=3 \
+  hybriddb/scripts/benchmark modified 1000000 60 4 range
+```
+
+Use the `read-insert` workload for a 90% primary-key read and 10% insert
+mix with the insert-only LSM table access method.
+
+See the [Phase 7 report](results/phase7.md) for the measured costs.

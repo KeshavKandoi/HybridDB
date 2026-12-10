@@ -1,0 +1,281 @@
+#!/usr/bin/env bash
+set -euo pipefail
+scratch=$(mktemp -d)
+export PGDATA="$scratch/data" PGHOST="$scratch"
+cleanup() {
+    local status=$?
+    pg_ctl -w -m immediate stop >/dev/null 2>&1 || true
+    if [ "$status" -ne 0 ]; then
+        for log in "$scratch"/*.log; do
+            [ ! -f "$log" ] || tail -90 "$log" >&2
+        done
+    fi
+    rm -rf -- "$scratch"
+}
+trap cleanup EXIT
+initdb --no-sync --wal-segsize=1 --data-checksums --locale=C --auth=trust >/dev/null
+start() {
+    pg_ctl -w -l "$scratch/server.log" \
+        -o "-k $PGHOST -c listen_addresses='' -c autovacuum=off -c min_wal_size=2MB -c max_wal_size=4MB" start >/dev/null
+}
+sql() {
+    psql -X -v ON_ERROR_STOP=1 -d postgres "$@"
+}
+check() {
+    local expected=$1 query=$2 actual
+    actual=$(sql -Atc "$query")
+    if [ "$expected" != "$actual" ]; then
+        printf 'Expected %s, got %s for %s\n' "$expected" "$actual" "$query" >&2
+        return 1
+    fi
+}
+wait_until() {
+    for attempt in {1..200}; do
+        if [ "$(sql -Atc "$1")" = t ]; then return 0; fi
+        sleep 0.025
+    done
+    printf 'Timed out: %s\n' "$1" >&2
+    return 1
+}
+check_rows() {
+    check 0 'SELECT count(*) FROM ((TABLE generation_rows EXCEPT ALL TABLE heap_rows)
+        UNION ALL (TABLE heap_rows EXCEPT ALL TABLE generation_rows)) d'
+}
+file_number() {
+    sql -Atc "SELECT pg_relation_filenode('generation_rows')"
+}
+
+start
+sql <<'SQL'
+CREATE TABLE generation_rows (id int PRIMARY KEY, payload text NOT NULL) USING lsm;
+CREATE UNIQUE INDEX generation_payload ON generation_rows (payload);
+CREATE TABLE heap_rows (LIKE generation_rows INCLUDING ALL) USING heap;
+CREATE TABLE wal_barrier (payload text) USING heap;
+INSERT INTO heap_rows
+SELECT i, repeat(md5(i::text), 8) FROM generate_series(1,24000) i;
+SQL
+sql -c 'COPY heap_rows TO STDOUT' | sql -c 'COPY generation_rows FROM STDIN'
+# Individual legacy inserts create small runs and force a visible size change.
+for mode in generation_rows heap_rows; do
+    sql -c "INSERT INTO $mode SELECT i, md5(i::text) FROM generate_series(24001,24500) i"
+done
+sql -c "BEGIN; INSERT INTO generation_rows VALUES (-1, 'aborted'); ROLLBACK" >/dev/null
+sql -Atc 'SELECT id, ctid, xmin FROM generation_rows ORDER BY id' >"$scratch/identities"
+sql -c "ANALYZE generation_rows" >/dev/null
+old=$(file_number)
+old_path=$(sql -Atc "SELECT pg_relation_filepath('generation_rows')")
+old_size=$(sql -Atc "SELECT pg_relation_size('generation_rows')")
+old_horizon=$(sql -Atc "SELECT relfrozenxid::text FROM pg_class WHERE oid = 'generation_rows'::regclass")
+
+# A reader that has opened the relation holds the old physical file in use.
+sql >"$scratch/reader.log" 2>&1 <<SQL &
+BEGIN ISOLATION LEVEL REPEATABLE READ;
+SELECT count(*) FROM generation_rows;
+\! touch '$scratch/reader-ready'
+\! while [ ! -f '$scratch/reader-release' ]; do sleep 0.025; done
+DO \$\$ BEGIN
+    IF (SELECT count(*) FROM generation_rows) <> 24500 THEN
+        RAISE EXCEPTION 'reader lost rows during compaction';
+    END IF;
+END \$\$;
+COMMIT;
+SQL
+reader=$!
+for attempt in {1..200}; do
+    if [ -f "$scratch/reader-ready" ]; then break; fi
+    sleep 0.025
+done
+test -f "$scratch/reader-ready"
+sql -c 'CREATE ROLE compaction_visitor; GRANT SELECT ON generation_rows TO compaction_visitor' >/dev/null
+if sql -c "SET ROLE compaction_visitor; SET lock_timeout = '100ms'; SELECT lsm_compact('generation_rows')" \
+    >"$scratch/permissions.log" 2>&1; then
+    echo 'Expected a non-owner compaction failure' >&2
+    exit 1
+fi
+grep -q 'must be owner' "$scratch/permissions.log"
+PGAPPNAME=lsm_test_compactor sql -Atc "SELECT lsm_compact('generation_rows')" >"$scratch/compact.log" 2>&1 &
+compactor=$!
+wait_until "SELECT EXISTS (SELECT FROM pg_stat_activity
+    WHERE application_name = 'lsm_test_compactor' AND wait_event_type = 'Lock')"
+check "$old" "SELECT pg_relation_filenode('generation_rows')"
+touch "$scratch/reader-release"
+wait "$reader"
+wait "$compactor"
+test "$(cat "$scratch/compact.log")" = 1
+test "$old" != "$(file_number)"
+check "$old_horizon" "SELECT relfrozenxid::text FROM pg_class WHERE oid = 'generation_rows'::regclass"
+check_rows
+sql -Atc 'SELECT id, ctid, xmin FROM generation_rows ORDER BY id' | diff - "$scratch/identities"
+PGOPTIONS='-c enable_seqscan=off' check 12345 "SELECT id FROM generation_rows WHERE payload = repeat(md5('12345'), 8)"
+PGOPTIONS='-c enable_seqscan=off -c client_min_messages=debug2' \
+    sql -Atc 'SELECT id FROM generation_rows WHERE id = 12345' >"$scratch/directory.log" 2>&1
+grep -Eq 'LSM lookup: [1-9][0-9]* probe pages, 0 manifests, 1 data blocks, 1 records' "$scratch/directory.log"
+PGOPTIONS='-c enable_seqscan=off' sql -c "EXPLAIN (ANALYZE, BUFFERS)
+    SELECT id FROM generation_rows WHERE id BETWEEN 12000 AND 12100 ORDER BY id DESC"
+compact_size=$(sql -Atc "SELECT pg_relation_size('generation_rows')")
+test "$compact_size" -lt "$old_size"
+sql -c 'CHECKPOINT' >/dev/null
+check t "SELECT (pg_stat_file('$old_path', true)).size IS NULL OR
+                (pg_stat_file('$old_path', true)).size = 0"
+printf 'Main fork: %s bytes before, %s after\n' "$old_size" "$compact_size"
+
+# Append a new suffix after the directory and ensure the original allocator
+# retains the high-water mark of the discarded aborted tuple.
+sql -c "SET lsm.compact_inserts=on" -c "INSERT INTO generation_rows VALUES (24501,'suffix')"
+sql -c "INSERT INTO heap_rows VALUES (24501,'suffix')"
+check '(11,1974)' "SELECT ctid FROM generation_rows WHERE id=24501"
+check_rows
+stable=$(file_number)
+sql -c "BEGIN; SELECT lsm_compact('generation_rows'); ROLLBACK"
+test "$stable" = "$(file_number)"
+check_rows
+
+if pg_config --configure | grep -q -- '--enable-injection-points'; then
+    sql -c 'CREATE EXTENSION injection_points'
+    sql -c "SELECT injection_points_attach('lsm-generation-before-root', 'wait')" >/dev/null
+    PGAPPNAME=lsm_cancel_compactor sql -c "SELECT lsm_compact('generation_rows')" >"$scratch/cancel.log" 2>&1 &
+    worker=$!
+    wait_until "SELECT EXISTS (SELECT FROM pg_stat_activity
+        WHERE application_name = 'lsm_cancel_compactor' AND wait_event = 'lsm-generation-before-root')"
+    check t "SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE application_name = 'lsm_cancel_compactor'"
+    if wait "$worker"; then
+        echo 'Expected compaction cancellation before publishing the root' >&2
+        exit 1
+    fi
+    grep -q 'canceling statement' "$scratch/cancel.log"
+    sql -c "SELECT injection_points_detach('lsm-generation-before-root')" >/dev/null
+    test "$stable" = "$(file_number)"
+    check_rows
+
+    for point in lsm-generation-after-reserve lsm-generation-after-run lsm-generation-before-root lsm-generation-after-root; do
+        vacuum_pid=
+        sql -Atc "SELECT file FROM pg_ls_dir('${old_path%/*}') file
+                  WHERE file ~ '^[0-9]+$' ORDER BY file COLLATE \"C\"" >"$scratch/files-before"
+        sql -c "SELECT injection_points_attach('$point', 'wait')" >/dev/null
+        sql -c "SELECT lsm_compact('generation_rows')" >"$scratch/fault.log" 2>&1 &
+        worker=$!
+        wait_until "SELECT EXISTS (SELECT FROM pg_stat_activity WHERE wait_event = '$point')"
+        if [ "$point" = lsm-generation-before-root ]; then
+            PGAPPNAME=lsm_vacuum_waiter sql -c 'VACUUM generation_rows' >"$scratch/vacuum.log" 2>&1 &
+            vacuum_pid=$!
+            wait_until "SELECT EXISTS (SELECT FROM pg_stat_activity
+                WHERE application_name = 'lsm_vacuum_waiter' AND wait_event_type = 'Lock')"
+        fi
+        sql -Atc "SELECT file FROM pg_ls_dir('${old_path%/*}') file
+                  WHERE file ~ '^[0-9]+$' ORDER BY file COLLATE \"C\"" >"$scratch/files-during"
+        comm -13 "$scratch/files-before" "$scratch/files-during" >"$scratch/new-files"
+        sql -c "INSERT INTO wal_barrier VALUES ('$point')" >/dev/null
+        pg_ctl -w -m immediate stop >/dev/null
+        if wait "$worker"; then
+            echo "Expected recovery to interrupt $point" >&2
+            exit 1
+        fi
+        if [ -n "$vacuum_pid" ] && wait "$vacuum_pid"; then
+            echo 'Expected the waiting vacuum to be interrupted' >&2
+            exit 1
+        fi
+        start
+        test "$stable" = "$(file_number)"
+        while read -r orphan; do
+            check 0 "SELECT count(*) FROM pg_class WHERE relfilenode = $orphan"
+            leftover=$(sql -Atc "SELECT coalesce((pg_stat_file('${old_path%/*}/$orphan', true)).size, 0)")
+            printf 'Unreferenced replacement after %s: %s bytes\n' "$point" "$leftover"
+        done <"$scratch/new-files"
+        check_rows
+        PGOPTIONS='-c enable_seqscan=off' check 24501 "SELECT id FROM generation_rows WHERE payload = 'suffix'"
+    done
+fi
+
+check 2 "SELECT lsm_compact('generation_rows')"
+stable=$(file_number)
+if pg_config --configure | grep -q -- '--enable-injection-points'; then
+    point=checkpoint-before-old-wal-removal
+    sql -c "SELECT injection_points_attach('$point', 'wait')" >/dev/null
+    sql -c 'CHECKPOINT' >"$scratch/checkpoint.log" 2>&1 &
+    checkpointer_client=$!
+    wait_until "SELECT EXISTS (SELECT FROM pg_stat_activity
+        WHERE backend_type = 'checkpointer' AND wait_event = '$point')"
+    pg_ctl -w -m immediate stop >/dev/null
+    if wait "$checkpointer_client"; then
+        echo 'Expected the checkpoint to be interrupted' >&2
+        exit 1
+    fi
+    start
+    test "$stable" = "$(file_number)"
+    check_rows
+fi
+segment=$(sql -Atc 'SELECT pg_walfile_name(pg_current_wal_insert_lsn())')
+sql -c "INSERT INTO wal_barrier SELECT repeat(md5(i::text),16) FROM generate_series(1,24000) i" >/dev/null
+sql -c 'CHECKPOINT' -c 'CHECKPOINT' >/dev/null
+check t "SELECT NOT EXISTS (SELECT FROM pg_ls_waldir() WHERE name = '$segment')"
+pg_ctl -w -m immediate stop >/dev/null
+start
+check_rows
+sql -Atc 'SELECT id, ctid, xmin FROM generation_rows WHERE id <= 24500 ORDER BY id' | diff - "$scratch/identities"
+if sql -c "INSERT INTO generation_rows VALUES (24502, 'suffix')" >"$scratch/duplicate.log" 2>&1; then
+    echo 'Expected a unique-index conflict after compaction' >&2
+    exit 1
+fi
+grep -q 'duplicate key' "$scratch/duplicate.log"
+sql -c 'VACUUM (FREEZE, ANALYZE) generation_rows'
+check_rows
+
+# A snapshot that has not opened this relation can proceed after the file
+# changes and must still filter tuples committed after its snapshot.
+sql >"$scratch/old-snapshot.log" 2>&1 <<SQL &
+BEGIN ISOLATION LEVEL REPEATABLE READ;
+SELECT count(*) FROM heap_rows;
+\! touch '$scratch/old-snapshot-ready'
+\! while [ ! -f '$scratch/old-snapshot-release' ]; do sleep 0.025; done
+DO \$\$ BEGIN
+    IF (SELECT count(*) FROM generation_rows) <> 24501 THEN
+        RAISE EXCEPTION 'old snapshot saw a new tuple after file replacement';
+    END IF;
+END \$\$;
+COMMIT;
+SQL
+reader=$!
+for attempt in {1..200}; do
+    if [ -f "$scratch/old-snapshot-ready" ]; then break; fi
+    sleep 0.025
+done
+test -f "$scratch/old-snapshot-ready"
+sql -c "INSERT INTO generation_rows VALUES (24502,'after reader snapshot')"
+sql -c "INSERT INTO heap_rows VALUES (24502,'after reader snapshot')"
+check 3 "SELECT lsm_compact('generation_rows')"
+touch "$scratch/old-snapshot-release"
+wait "$reader"
+check_rows
+
+stable=$(file_number)
+sql >"$scratch/truncate.log" 2>&1 <<SQL &
+BEGIN;
+TRUNCATE generation_rows;
+\! touch '$scratch/truncate-ready'
+SELECT pg_sleep(60);
+COMMIT;
+SQL
+truncator=$!
+for attempt in {1..200}; do
+    if [ -f "$scratch/truncate-ready" ]; then break; fi
+    sleep 0.025
+done
+test -f "$scratch/truncate-ready"
+sql -c "INSERT INTO wal_barrier VALUES ('flush preceding truncate WAL')" >/dev/null
+pg_ctl -w -m immediate stop >/dev/null
+if wait "$truncator"; then
+    echo 'Expected crash to interrupt the truncate transaction' >&2
+    exit 1
+fi
+start
+test "$stable" = "$(file_number)"
+check_rows
+
+# A committed rewrite of an all-aborted relation must preserve its watermark.
+sql -c 'TRUNCATE generation_rows'
+sql -c "BEGIN; INSERT INTO generation_rows VALUES (1,'aborted'); ROLLBACK"
+check 1 "SELECT lsm_compact('generation_rows')"
+sql -c "INSERT INTO generation_rows VALUES (2,'new')"
+check '(0,2)' "SELECT ctid FROM generation_rows WHERE id = 2"
+sql -c 'DROP TABLE generation_rows'
+echo 'LSM generation directory, indexed compaction, reader locking and crash recovery passed'

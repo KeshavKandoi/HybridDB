@@ -918,6 +918,10 @@
   prorettype => 'table_am_handler', proargtypes => 'internal',
   prosrc => 'lsm_tableam_handler' },
 
+{ oid => '8792', descr => 'transactionally compact an LSM relation',
+  proname => 'lsm_compact', provolatile => 'v', proparallel => 'u',
+  prorettype => 'int8', proargtypes => 'regclass', prosrc => 'lsm_compact' },
+
 # Index access method handlers
 { oid => '330', descr => 'btree index access method handler',
   proname => 'bthandler', provolatile => 'v', prorettype => 'index_am_handler',

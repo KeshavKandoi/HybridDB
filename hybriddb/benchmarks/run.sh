@@ -43,6 +43,17 @@ fi
 wal_before=$("${sql[@]}" -Atc 'SELECT pg_current_wal_insert_lsn()')
 time "${sql[@]}" -c "\\copy users FROM '/project/data/users-$rows.csv' WITH (FORMAT csv, HEADER)"
 "${sql[@]}" -c "SELECT pg_wal_lsn_diff(pg_current_wal_insert_lsn(), '$wal_before') AS copy_wal_bytes"
+if [ "${HYBRIDDB_COMPACT_BEFORE_WORKLOAD:-0}" = 1 ]; then
+    before_compact=$("${sql[@]}" -Atc "SELECT pg_relation_size('users')")
+    before_compact_wal=$("${sql[@]}" -Atc 'SELECT pg_current_wal_insert_lsn()')
+    printf 'Compaction main bytes before %s\n' "$before_compact"
+    printf 'Compaction time\n'
+    time "${sql[@]}" -c "SELECT lsm_compact('users')"
+    printf 'Compaction checkpoint time\n'
+    time "${sql[@]}" -c 'CHECKPOINT'
+    "${sql[@]}" -c "SELECT pg_relation_size('users') AS compact_main_bytes,
+        pg_wal_lsn_diff(pg_current_wal_insert_lsn(), '$before_compact_wal') AS compact_wal_bytes"
+fi
 if [ "$insert_only" = 1 ]; then
     "${sql[@]}" -c 'VACUUM (ANALYZE, INDEX_CLEANUP OFF) users'
 else
@@ -75,6 +86,10 @@ for workload in "${workloads[@]}"; do
         mixed90) scripts=(-f "$base/read.sql@9" -f "$base/update.sql@1") ;;
         mixed50) scripts=(-f "$base/read.sql@1" -f "$base/update.sql@1") ;;
         mixed10) scripts=(-f "$base/read.sql@1" -f "$base/update.sql@9") ;;
+        read-insert)
+            "${sql[@]}" -c "ALTER SEQUENCE insert_ids RESTART WITH $((rows + 1))"
+            scripts=(-f "$base/read.sql@9" -f "$base/insert.sql@1")
+            ;;
         insert)
             "${sql[@]}" -c "ALTER SEQUENCE insert_ids RESTART WITH $((rows + 1))"
             scripts=(-f "$base/insert.sql")

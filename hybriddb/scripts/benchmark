@@ -22,12 +22,12 @@ if [ "$am" = lsm ]; then
 fi
 for workload in "$@"; do
     case $workload in
-        read|miss|range|secondary|mixed90|mixed50|mixed10|update|delete|delete-rollback|insert|insert-random) ;;
+        read|miss|range|secondary|mixed90|mixed50|mixed10|update|delete|delete-rollback|insert|insert-random|read-insert) ;;
         *) echo "Unknown workload: $workload" >&2; exit 2 ;;
     esac
     if [ "$insert_only" = 1 ]; then
         case $workload in
-            read|miss|range|secondary|insert|insert-random) ;;
+            read|miss|range|secondary|insert|insert-random|read-insert) ;;
             *) echo "Unsupported in insert-only mode: $workload" >&2; exit 2 ;;
         esac
     fi
@@ -36,9 +36,33 @@ compose=("$project/scripts/compose")
 run_id=$(date -u +%Y%m%dT%H%M%SZ)
 out=$(mktemp -d "$project/results/$service-$rows-$run_id.XXXXXX")
 printf 'Saving benchmark output in %s\n' "$out"
-"${compose[@]}" up -d --wait "$service"
-"${compose[@]}" exec -T -e "HYBRIDDB_INSERT_ONLY=$insert_only" \
-    -e "HYBRIDDB_WARMUP=$warmup" \
-    -e "HYBRIDDB_COMPACT_INSERTS=${HYBRIDDB_COMPACT_INSERTS:-0}" \
-    -e "HYBRIDDB_REPORT_WAL_STATS=${HYBRIDDB_REPORT_WAL_STATS:-0}" "$service" bash -s -- "$am" "$rows" "$duration" "$clients" "$@" \
-    < "$project/benchmarks/run.sh" 2>&1 | tee "$out/benchmark.log"
+environment=(
+    -e "HYBRIDDB_INSERT_ONLY=$insert_only"
+    -e "HYBRIDDB_WARMUP=$warmup"
+    -e "HYBRIDDB_COMPACT_BEFORE_WORKLOAD=${HYBRIDDB_COMPACT_BEFORE_WORKLOAD:-0}"
+    -e "HYBRIDDB_COMPACT_INSERTS=${HYBRIDDB_COMPACT_INSERTS:-0}"
+    -e "HYBRIDDB_REPORT_WAL_STATS=${HYBRIDDB_REPORT_WAL_STATS:-0}"
+)
+if [ "${HYBRIDDB_BENCH_SCRATCH:-0}" = 1 ]; then
+    image=hybriddb-baseline:7b538b9f2c
+    if [ "$am" = lsm ]; then
+        image=${HYBRIDDB_MODIFIED_IMAGE:-hybriddb-modified:local}
+    fi
+    docker run --pull=never --rm --network none --platform linux/arm64 \
+        --cpus 4 --memory 4g --shm-size 512m \
+        --mount "type=bind,src=$project,dst=/project,readonly" \
+        "${environment[@]}" "$image" bash -ec '
+            export PGDATA=/tmp/hybriddb-data PGHOST=/tmp/hybriddb-socket
+            mkdir -p "$PGHOST"
+            initdb --locale=C --encoding=UTF8 --auth-local=trust --auth-host=reject >/dev/null
+            pg_ctl -w -l /tmp/bench-postgres.log \
+                -o "-k $PGHOST -c listen_addresses= -c shared_buffers=256MB -c fsync=on -c synchronous_commit=on -c full_page_writes=on" start >/dev/null
+            trap "pg_ctl -w -m fast stop >/dev/null" EXIT
+            bash /project/benchmarks/run.sh "$@"
+        ' bash "$am" "$rows" "$duration" "$clients" "$@" 2>&1 | tee "$out/benchmark.log"
+else
+    "${compose[@]}" up -d --wait "$service"
+    "${compose[@]}" exec -T "${environment[@]}" "$service" \
+        bash -s -- "$am" "$rows" "$duration" "$clients" "$@" \
+        < "$project/benchmarks/run.sh" 2>&1 | tee "$out/benchmark.log"
+fi
