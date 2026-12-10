@@ -39,6 +39,7 @@ typedef enum LsmBlockAppendResult
 } LsmBlockAppendResult;
 
 extern bool LsmBlockBegin(LsmBlockBuilder *builder, void *bytes, uint32 size);
+extern bool LsmBlockResume(LsmBlockBuilder *builder, void *bytes, uint32 size);
 extern LsmBlockAppendResult LsmBlockAppend(LsmBlockBuilder *builder,
 										  uint64 key, const void *data,
 										  uint32 length);

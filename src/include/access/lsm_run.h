@@ -35,7 +35,9 @@ typedef struct LsmRun
  */
 extern BlockNumber LsmRunAppend(Relation rel, const char *const *blocks,
 							   uint32 nblocks);
-extern uint64 LsmRunLastKey(Relation rel);
+extern uint64 LsmRunLastKey(Relation rel, LsmRun *run);
+extern bool LsmRunAppendTail(Relation rel, const LsmRun *run, uint64 key,
+							const void *data, uint32 len);
 typedef struct LsmRunLookupStats
 {
 	uint32		probe_pages;
