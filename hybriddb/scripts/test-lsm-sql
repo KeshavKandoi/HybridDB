@@ -1,0 +1,208 @@
+#!/usr/bin/env bash
+# Run inside a disposable modified-build container as postgres.
+set -euo pipefail
+scratch=$(mktemp -d)
+export PGDATA="$scratch/data" PGHOST="$scratch"
+cleanup() {
+    local status=$?
+    pg_ctl -D "$PGDATA" -m immediate stop >/dev/null 2>&1 || true
+    if [ "$status" -ne 0 ]; then
+        for log in "$scratch"/*.log; do
+            if [ -f "$log" ]; then cat "$log" >&2; fi
+        done
+    fi
+    rm -rf -- "$scratch"
+}
+trap cleanup EXIT
+initdb --no-sync --data-checksums --locale=C --auth=trust >/dev/null
+start() {
+    pg_ctl -w -l "$scratch/server.log" \
+        -o "-k $PGHOST -c listen_addresses='' -c autovacuum=off $*" start >/dev/null
+}
+sql() {
+    psql -X -v ON_ERROR_STOP=1 -d postgres "$@"
+}
+check() {
+    local expected=$1 query=$2 actual
+    actual=$(sql -Atc "$query")
+    if [ "$actual" != "$expected" ]; then
+        printf 'Expected %s, got %s for %s\n' "$expected" "$actual" "$query" >&2
+        return 1
+    fi
+}
+expect_error() {
+    if sql -c "$1" >"$scratch/error.log" 2>&1; then
+        printf 'Expected an error for %s\n' "$1" >&2
+        return 1
+    fi
+    grep -Fq "$2" "$scratch/error.log"
+}
+wait_file() {
+    for attempt in {1..200}; do
+        if [ -f "$1" ]; then return 0; fi
+        sleep 0.025
+    done
+    printf 'Timed out waiting for %s\n' "$1" >&2
+    return 1
+}
+start
+sql <<'SQL'
+CREATE TABLE hybrid_users (id bigint NOT NULL, name text NOT NULL, email text NOT NULL) USING lsm;
+INSERT INTO hybrid_users VALUES (1, 'Alice', 'alice@example.test');
+BEGIN;
+INSERT INTO hybrid_users VALUES (2, 'Rolled back', 'rollback@example.test');
+DO $$
+BEGIN
+    IF (SELECT count(*) FROM hybrid_users) <> 2 THEN
+        RAISE EXCEPTION 'inserted row not visible to its own transaction';
+    END IF;
+END
+$$;
+ROLLBACK;
+BEGIN;
+SAVEPOINT discarded;
+INSERT INTO hybrid_users VALUES (3, 'Savepoint rollback', 'savepoint@example.test');
+ROLLBACK TO discarded;
+SAVEPOINT kept;
+INSERT INTO hybrid_users VALUES (4, 'Savepoint commit', 'kept@example.test');
+RELEASE kept;
+COMMIT;
+SQL
+check '1,4' "SELECT string_agg(id::text, ',' ORDER BY id) FROM hybrid_users"
+check lsm "SELECT amname FROM pg_am JOIN pg_class ON pg_class.relam = pg_am.oid
+           WHERE pg_class.oid = 'hybrid_users'::regclass"
+sql -c 'CHECKPOINT' >/dev/null
+# The first four payload bytes of the main fork are the native-endian LSMR magic.
+check t "SELECT encode(pg_read_binary_file(pg_relation_filepath('hybrid_users'), 24, 4), 'hex')
+         IN ('524d534c', '4c534d52')"
+
+# A concurrent reader must not see a writer's already-published run until commit.
+sql >"$scratch/writer.log" 2>&1 <<SQL &
+BEGIN;
+INSERT INTO hybrid_users VALUES (5, 'Concurrent', 'concurrent@example.test');
+\! touch '$scratch/writer-ready'
+\! while [ ! -f '$scratch/writer-release' ]; do sleep 0.025; done
+COMMIT;
+SQL
+writer=$!
+wait_file "$scratch/writer-ready"
+check 0 'SELECT count(*) FROM hybrid_users WHERE id = 5'
+touch "$scratch/writer-release"
+wait "$writer"
+check 1 'SELECT count(*) FROM hybrid_users WHERE id = 5'
+
+sql >"$scratch/repeatable.log" 2>&1 <<SQL &
+BEGIN ISOLATION LEVEL REPEATABLE READ;
+SELECT count(*) FROM hybrid_users;
+\! touch '$scratch/rr-ready'
+\! while [ ! -f '$scratch/rr-release' ]; do sleep 0.025; done
+DO \$\$
+BEGIN
+    IF (SELECT count(*) FROM hybrid_users) <> 3 THEN
+        RAISE EXCEPTION 'repeatable read snapshot changed';
+    END IF;
+END
+\$\$;
+COMMIT;
+SQL
+reader=$!
+wait_file "$scratch/rr-ready"
+sql -c "INSERT INTO hybrid_users VALUES (6, 'New', 'new@example.test')" >/dev/null
+touch "$scratch/rr-release"
+wait "$reader"
+check 4 'SELECT count(*) FROM hybrid_users'
+check 4 'SELECT count(DISTINCT ctid) FROM hybrid_users'
+sql -c 'CREATE TABLE concurrent_ids (id int) USING lsm' >/dev/null
+sql -c 'INSERT INTO concurrent_ids SELECT generate_series(1,100)' >/dev/null &
+writer_one=$!
+sql -c 'INSERT INTO concurrent_ids SELECT generate_series(101,200)' >/dev/null &
+writer_two=$!
+wait "$writer_one"
+wait "$writer_two"
+check '200|200' 'SELECT count(*), count(DISTINCT ctid) FROM concurrent_ids'
+
+expect_error "INSERT INTO hybrid_users VALUES (7, repeat('x', 20000), 'oversized')" 'tuple is too large'
+expect_error 'CREATE INDEX ON hybrid_users (id)' 'indexes are not supported'
+expect_error 'UPDATE hybrid_users SET name = name WHERE id = 1' 'UPDATE is not supported'
+expect_error 'DELETE FROM hybrid_users WHERE id = 1' 'DELETE is not supported'
+expect_error 'VACUUM hybrid_users' 'VACUUM is not supported'
+
+sql <<'SQL'
+CREATE TABLE bulk_lsm (id int, payload text) USING lsm;
+CREATE TABLE bulk_heap (LIKE bulk_lsm) USING heap;
+INSERT INTO bulk_heap SELECT i, repeat(md5(i::text), 8) FROM generate_series(1,10000) i;
+CHECKPOINT;
+SQL
+# COPY supplies multi-insert batches. A small work_mem exercises arena backpressure.
+sql -c 'COPY bulk_heap TO STDOUT' |
+    PGOPTIONS='-c work_mem=64kB' sql -c 'COPY bulk_lsm FROM STDIN'
+check 0 'SELECT count(*) FROM ((TABLE bulk_lsm EXCEPT ALL TABLE bulk_heap)
+    UNION ALL (TABLE bulk_heap EXCEPT ALL TABLE bulk_lsm)) differences'
+if pg_config --configure | grep -q -- '--enable-injection-points'; then
+    sql -c 'CREATE EXTENSION injection_points; CREATE TABLE wal_barrier (id int)' >/dev/null
+    wait_for_wal_writer() {
+        for attempt in {1..200}; do
+            pid=$(sql -Atc "SELECT pid FROM pg_stat_activity
+                            WHERE application_name = 'lsm_after_wal'
+                              AND wait_event = 'lsm-run-after-wal'")
+            if [ -n "$pid" ]; then return 0; fi
+            sleep 0.025
+        done
+        return 1
+    }
+
+    sql -c "SELECT injection_points_attach('lsm-run-after-wal', 'wait')" >/dev/null
+    PGAPPNAME=lsm_after_wal sql -c "INSERT INTO hybrid_users VALUES (80, 'Cancel', 'cancel@example.test')" >"$scratch/cancel.log" 2>&1 &
+    writer=$!
+    wait_for_wal_writer
+    check 1 'SELECT id FROM hybrid_users LIMIT 1'
+    check t "SELECT pg_cancel_backend($pid)"
+    sql -c "SELECT injection_points_wakeup('lsm-run-after-wal')" >/dev/null
+    if wait "$writer"; then
+        echo 'Expected the after-WAL writer to be canceled' >&2
+        exit 1
+    fi
+    grep -q 'canceling statement' "$scratch/cancel.log"
+    sql -c "SELECT injection_points_detach('lsm-run-after-wal')" >/dev/null
+    check 0 'SELECT count(*) FROM hybrid_users WHERE id = 80'
+
+    sql -c "SELECT injection_points_attach('lsm-run-after-wal', 'wait')" >/dev/null
+    PGAPPNAME=lsm_after_wal sql -c "INSERT INTO hybrid_users VALUES (81, 'Crash', 'crash@example.test')" >"$scratch/crash-writer.log" 2>&1 &
+    writer=$!
+    wait_for_wal_writer
+    sql -c 'INSERT INTO wal_barrier VALUES (1)' >/dev/null
+    pg_ctl -w -m immediate stop >/dev/null
+    if wait "$writer"; then
+        echo 'Expected immediate shutdown to interrupt the after-WAL writer' >&2
+        exit 1
+    fi
+    start
+    check 1 'SELECT count(*) FROM wal_barrier'
+    check 0 'SELECT count(*) FROM hybrid_users WHERE id IN (80, 81)'
+    check 4 'SELECT count(*) FROM hybrid_users'
+    echo 'After-WAL cancellation and crash passed'
+else
+    echo 'After-WAL injection tests skipped (injection points disabled)'
+fi
+sql -Atc 'SELECT id, ctid FROM hybrid_users ORDER BY id' >"$scratch/tids"
+sql -c "BEGIN; INSERT INTO hybrid_users VALUES (8, 'Abort', 'abort@example.test'); ROLLBACK;" >/dev/null
+pg_ctl -w -m immediate stop >/dev/null
+start
+grep -q 'redo starts at' "$scratch/server.log"
+check '1,4,5,6' "SELECT string_agg(id::text, ',' ORDER BY id) FROM hybrid_users"
+check 10000 'SELECT count(*) FROM bulk_lsm'
+check '200|200' 'SELECT count(*), count(DISTINCT ctid) FROM concurrent_ids'
+sql -Atc 'SELECT id, ctid FROM hybrid_users ORDER BY id' | diff - "$scratch/tids"
+sql -c "INSERT INTO hybrid_users VALUES (9, 'After restart', 'restart@example.test')" >/dev/null
+check 5 'SELECT count(DISTINCT ctid) FROM hybrid_users'
+sql -c 'BEGIN; TRUNCATE hybrid_users; ROLLBACK' >/dev/null
+check 5 'SELECT count(*) FROM hybrid_users'
+sql -c 'TRUNCATE hybrid_users' >/dev/null
+check 0 'SELECT count(*) FROM hybrid_users'
+sql -c 'DROP TABLE hybrid_users; CREATE TABLE hybrid_users (id bigint) USING lsm; INSERT INTO hybrid_users VALUES (10)' >/dev/null
+check 10 'SELECT id FROM hybrid_users'
+pg_ctl -w -m fast stop >/dev/null
+start '-c wal_level=logical'
+expect_error 'INSERT INTO hybrid_users VALUES (11)' 'LSM insertion requires wal_level = replica'
+check 10 'SELECT id FROM hybrid_users'
+echo 'LSM SQL, concurrent snapshots, crash recovery, TIDs and 10,000-row differential tests passed'

@@ -7,7 +7,7 @@ trap 'rm -rf -- "$scratch"' EXIT
 pg_config=${PG_CONFIG:-pg_config}
 server_include=$("$pg_config" --includedir-server)
 libdir=$("$pg_config" --libdir)
-"${CC:-cc}" -Wall -Wextra -Werror -Wno-unused-parameter \
+"${CC:-cc}" -DFRONTEND -Wall -Wextra -Werror -Wno-unused-parameter \
   -I"$root/src/include" -I"$server_include" \
   "$project/tests/storage.c" "$root/src/backend/access/lsm/lsm_memtable.c" \
   "$root/src/backend/access/lsm/lsm_block.c" \
