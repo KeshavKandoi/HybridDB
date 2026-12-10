@@ -4,10 +4,16 @@ set -euo pipefail
 am=$1 rows=$2 duration=$3 clients=$4
 shift 4
 workloads=("$@")
+insert_only=${HYBRIDDB_INSERT_ONLY:-0}
+warmup=${HYBRIDDB_WARMUP:-0}
 if [ "${#workloads[@]}" -eq 0 ]; then
-    workloads=(read miss range secondary mixed90 mixed50 mixed10 update delete-rollback insert insert-random)
-    if [ "$rows" -eq 1000000 ]; then
-        workloads+=(delete)
+    if [ "$insert_only" = 1 ]; then
+        workloads=(read miss range secondary insert insert-random)
+    else
+        workloads=(read miss range secondary mixed90 mixed50 mixed10 update delete-rollback insert insert-random)
+        if [ "$rows" -eq 1000000 ]; then
+            workloads+=(delete)
+        fi
     fi
 fi
 db="hybriddb_benchmark_$(date +%s)_$$"
@@ -26,10 +32,17 @@ uname -m
 wal_before=$("${sql[@]}" -Atc 'SELECT pg_current_wal_insert_lsn()')
 time "${sql[@]}" -c "\\copy users FROM '/project/data/users-$rows.csv' WITH (FORMAT csv, HEADER)"
 "${sql[@]}" -c "SELECT pg_wal_lsn_diff(pg_current_wal_insert_lsn(), '$wal_before') AS copy_wal_bytes"
-"${sql[@]}" -c 'VACUUM (ANALYZE) users'
+if [ "$insert_only" = 1 ]; then
+    "${sql[@]}" -c 'VACUUM (ANALYZE, INDEX_CLEANUP OFF) users'
+else
+    "${sql[@]}" -c 'VACUUM (ANALYZE) users'
+fi
 "${sql[@]}" -c "SELECT count(*), pg_table_size('users') AS table_bytes, pg_indexes_size('users') AS index_bytes FROM users"
 "${sql[@]}" -c 'EXPLAIN (ANALYZE, BUFFERS) SELECT * FROM users WHERE id = 42' \
     -c "EXPLAIN (ANALYZE, BUFFERS) SELECT * FROM users WHERE email = 'nobody@example.test'"
+if [ "$am" = lsm ]; then
+    "${sql[@]}" -c 'SET client_min_messages = debug2' -c 'SELECT id FROM users WHERE id = 42'
+fi
 cd "$scratch"
 # These cgroup v2 files describe the whole container, including pgbench.
 cpu_usage() {
@@ -48,13 +61,23 @@ for workload in "${workloads[@]}"; do
             scripts=(-f "$base/insert.sql")
             ;;
         insert-random)
-            "${sql[@]}" -c "DELETE FROM users WHERE id > $rows" \
-                -c 'VACUUM (ANALYZE) users' -c 'ALTER SEQUENCE insert_ids RESTART WITH 1'
-            scripts=(-f "$base/insert-random.sql")
+            if [ "$insert_only" = 1 ]; then
+                "${sql[@]}" -c 'ALTER SEQUENCE insert_ids RESTART WITH 1'
+                scripts=(-f "$base/insert-random-disjoint.sql")
+            else
+                "${sql[@]}" -c "DELETE FROM users WHERE id > $rows" \
+                    -c 'VACUUM (ANALYZE) users' -c 'ALTER SEQUENCE insert_ids RESTART WITH 1'
+                scripts=(-f "$base/insert-random.sql")
+            fi
             ;;
         *) scripts=(-f "$base/$workload.sql") ;;
     esac
     printf '\n--- %s ---\n' "$workload"
+    if [ "$warmup" -gt 0 ]; then
+        pgbench -n -c "$clients" -j "$clients" -T "$warmup" -M prepared \
+            --random-seed=1729 -D rows="$rows" "${scripts[@]}" "$db" > warmup.log 2>&1 ||
+            { cat warmup.log >&2; exit 1; }
+    fi
     wal_before=$("${sql[@]}" -Atc 'SELECT pg_current_wal_insert_lsn()')
     cpu_before=$(cpu_usage)
     pgbench -n -c "$clients" -j "$clients" -T "$duration" -M prepared \
