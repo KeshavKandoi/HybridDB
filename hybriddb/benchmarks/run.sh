@@ -6,6 +6,7 @@ shift 4
 workloads=("$@")
 insert_only=${HYBRIDDB_INSERT_ONLY:-0}
 warmup=${HYBRIDDB_WARMUP:-0}
+report_wal=${HYBRIDDB_REPORT_WAL_STATS:-0}
 if [ "${#workloads[@]}" -eq 0 ]; then
     if [ "$insert_only" = 1 ]; then
         workloads=(read miss range secondary insert insert-random)
@@ -51,6 +52,14 @@ cpu_usage() {
     fi
 }
 
+wal_stats() {
+    "${sql[@]}" -Atc 'SELECT wal_records, wal_write, wal_sync, wal_sync_time FROM pg_stat_wal'
+}
+
+if [ "$report_wal" = 1 ]; then
+    export PGOPTIONS="${PGOPTIONS:+$PGOPTIONS }-c track_wal_io_timing=on"
+fi
+
 for workload in "${workloads[@]}"; do
     case $workload in
         mixed90) scripts=(-f "$base/read.sql@9" -f "$base/update.sql@1") ;;
@@ -79,10 +88,22 @@ for workload in "${workloads[@]}"; do
             { cat warmup.log >&2; exit 1; }
     fi
     wal_before=$("${sql[@]}" -Atc 'SELECT pg_current_wal_insert_lsn()')
+    if [ "$report_wal" = 1 ]; then
+        wal_stats_before=$(wal_stats)
+    fi
     cpu_before=$(cpu_usage)
     pgbench -n -c "$clients" -j "$clients" -T "$duration" -M prepared \
         --random-seed=1729 -D rows="$rows" -l "${scripts[@]}" "$db"
     cpu_after=$(cpu_usage)
+    if [ "$report_wal" = 1 ]; then
+        wal_stats_after=$(wal_stats)
+        awk -v before="$wal_stats_before" -v after="$wal_stats_after" 'BEGIN {
+            split(before, b, "|")
+            split(after, a, "|")
+            printf "WAL statistics: %.0f records, %.0f writes, %.0f syncs, %.3f ms sync time\n",
+                a[1]-b[1], a[2]-b[2], a[3]-b[3], a[4]-b[4]
+        }'
+    fi
     if [ -n "$cpu_before" ] && [ -n "$cpu_after" ]; then
         printf 'Container CPU seconds '
         awk -v start="$cpu_before" -v end="$cpu_after" 'BEGIN { printf "%.3f\n", (end - start) / 1000000 }'

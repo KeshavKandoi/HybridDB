@@ -25,7 +25,7 @@ services:
   modified:
     <<: *postgres
     profiles: ["modified"]
-    image: hybriddb-modified:local
+    image: ${HYBRIDDB_MODIFIED_IMAGE:-hybriddb-modified:local}
     ports:
       - "127.0.0.1:55472:5432"
     volumes:
