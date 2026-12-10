@@ -86,16 +86,16 @@ for workload in "${workloads[@]}"; do
         mixed90) scripts=(-f "$base/read.sql@9" -f "$base/update.sql@1") ;;
         mixed50) scripts=(-f "$base/read.sql@1" -f "$base/update.sql@1") ;;
         mixed10) scripts=(-f "$base/read.sql@1" -f "$base/update.sql@9") ;;
-        read-insert)
-            "${sql[@]}" -c "ALTER SEQUENCE insert_ids RESTART WITH $((rows + 1))"
-            scripts=(-f "$base/read.sql@9" -f "$base/insert.sql@1")
+        read-insert|insert)
+            "${sql[@]}" -c "SELECT setval('insert_ids', GREATEST($rows, (SELECT max(id) FROM users)) + 1, false)"
+            if [ "$workload" = read-insert ]; then
+                scripts=(-f "$base/read.sql@9" -f "$base/insert.sql@1")
+            else
+                scripts=(-f "$base/insert.sql")
+            fi
             ;;
-        insert)
-            "${sql[@]}" -c "ALTER SEQUENCE insert_ids RESTART WITH $((rows + 1))"
-            scripts=(-f "$base/insert.sql")
-            ;;
-        insert-random)
-            if [ "$insert_only" = 1 ]; then
+        insert-random|insert-random-disjoint)
+            if [ "$insert_only" = 1 ] || [ "$workload" = insert-random-disjoint ]; then
                 "${sql[@]}" -c 'ALTER SEQUENCE insert_ids RESTART WITH 1'
                 scripts=(-f "$base/insert-random-disjoint.sql")
             else
@@ -146,3 +146,24 @@ for workload in "${workloads[@]}"; do
     ' latencies
     rm pgbench_log.*
 done
+
+if [ "${HYBRIDDB_MEASURE_MAINTENANCE:-0}" = 1 ]; then
+    sample_maintenance() {
+        "${sql[@]}" -Atc "SELECT pg_table_size('users'), pg_indexes_size('users'),
+            n_live_tup, n_dead_tup FROM pg_stat_user_tables WHERE relid='users'::regclass"
+    }
+    printf 'Before maintenance table_bytes|index_bytes|estimated_live|estimated_dead\n'
+    sample_maintenance
+    printf 'VACUUM time\n'
+    time "${sql[@]}" -c 'VACUUM (ANALYZE) users'
+    printf 'After VACUUM table_bytes|index_bytes|estimated_live|estimated_dead\n'
+    sample_maintenance
+    if [ "$am" = lsm ]; then
+        printf 'Post-workload compaction time\n'
+        time "${sql[@]}" -c "SELECT lsm_compact('users')"
+        printf 'Post-workload checkpoint time\n'
+        time "${sql[@]}" -c 'CHECKPOINT'
+        printf 'After compaction table_bytes|index_bytes|estimated_live|estimated_dead\n'
+        sample_maintenance
+    fi
+fi
