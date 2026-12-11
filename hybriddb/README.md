@@ -203,3 +203,13 @@ HYBRIDDB_BENCH_SCRATCH=1 HYBRIDDB_LSM_CRUD=1 HYBRIDDB_COMPACT_INSERTS=1 \
 
 See the [storage design](docs/storage.md) and
 [Phase 8 measurements](results/phase8.md).
+
+### Compact mutation WAL and VACUUM
+
+Phase 9 uses Generic WAL deltas for existing data pages and still takes
+checkpoint-required full-page images. VACUUM builds a bounded survivor
+map for B-tree cleanup and reports phase timings with VACUUM VERBOSE.
+Use separate clusters for Phase 8 and Phase 9 binaries.
+
+See the [Phase 9 design](docs/phase9-design.md),
+[progress and commands](PROGRESS.md), and [measurements](results/phase9.md).
