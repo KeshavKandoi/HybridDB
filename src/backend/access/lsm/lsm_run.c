@@ -505,13 +505,18 @@ LsmRunRewriteBlock(Relation rel, const LsmRun *run, uint32 ordinal,
 {
 	GenericXLogState *state = GenericXLogStart(rel);
 	Buffer		buffer = ReadBuffer(rel, run->manifest + ordinal + 1);
-	Page		image;
+	LsmRunPageHeader *image;
 
 	LockBuffer(buffer, BUFFER_LOCK_EXCLUSIVE);
 	lsm_run_check_page(rel, buffer, run->manifest, ordinal + 1);
-	image = GenericXLogRegisterBuffer(state, buffer, GENERIC_XLOG_FULL_IMAGE);
-	lsm_run_write_page(image, RelationGetRelid(rel), run->manifest, ordinal + 1,
-					   bytes, LSM_RUN_BLOCK_BYTES);
+	/*
+	 * Preserve the page header and let Generic WAL log changed bytes.
+	 * WAL still takes a full-page image when required after a checkpoint.
+	 */
+	image = lsm_run_header(GenericXLogRegisterBuffer(state, buffer, 0));
+	memcpy(image + 1, bytes, LSM_RUN_BLOCK_BYTES);
+	image->crc = lsm_run_crc(image);
+	INJECTION_POINT("lsm-before-block-rewrite-wal");
 	GenericXLogFinish(state);
 	UnlockReleaseBuffer(buffer);
 }

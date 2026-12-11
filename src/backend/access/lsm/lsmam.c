@@ -1,13 +1,14 @@
 /*-------------------------------------------------------------------------
  *
  * lsmam.c
- *    Insert-only LSM table access method.
+ *    Native LSM table access method.
  *
  *-------------------------------------------------------------------------
  */
 #include "postgres.h"
 
 #include "access/genam.h"
+#include "postmaster/autovacuum.h"
 #include "access/htup_details.h"
 #include "access/lsm_block.h"
 #include "access/lsm_directory.h"
@@ -17,6 +18,7 @@
 #include "access/multixact.h"
 #include "access/skey.h"
 #include "access/tableam.h"
+#include "access/tidstore.h"
 #include "access/transam.h"
 #include "access/xact.h"
 #include "access/xlog.h"
@@ -41,6 +43,7 @@
 #include "storage/bufmgr.h"
 #include "storage/lmgr.h"
 #include "storage/procarray.h"
+#include "portability/instr_time.h"
 #include "utils/rel.h"
 #include "utils/snapmgr.h"
 
@@ -796,9 +799,9 @@ lsm_keyshare_preserves_version(Relation rel, ItemPointer tid,
 static TM_Result
 lsm_lock_version(Relation rel, ItemPointer tid, Snapshot snapshot, CommandId cid,
 				 LockTupleMode mode, LockWaitPolicy policy, uint8 flags,
-				 TupleTableSlot *slot, TM_FailureData *tmfd, uint64 *root_out)
+				 TupleTableSlot *slot, TM_FailureData *tmfd, uint64 *root_out,
+				 LsmLookup *lookup)
 {
-	LsmLookup lookup = {0};
 	LsmTupleRecord record;
 	TransactionId expected = InvalidTransactionId;
 	LOCKMODE lockmode = lsm_tuple_lock_modes[mode];
@@ -815,7 +818,7 @@ lsm_lock_version(Relation rel, ItemPointer tid, Snapshot snapshot, CommandId cid
 	tmfd->ctid = current;
 	tmfd->xmax = InvalidTransactionId;
 	tmfd->cmax = InvalidCommandId;
-	data = lsm_find_record(rel, tid, &lookup, &key, &record);
+	data = lsm_find_record(rel, tid, lookup, &key, &record);
 	if (!data)
 		return TM_Deleted;
 	root = lsm_record_root(data, &record, key);
@@ -841,8 +844,8 @@ lsm_lock_version(Relation rel, ItemPointer tid, Snapshot snapshot, CommandId cid
 		TransactionId xmax;
 
 		CHECK_FOR_INTERRUPTS();
-		lookup.block = lookup.run.nblocks;
-		data = lsm_find_record(rel, &current, &lookup, &key, &record);
+		lookup->block = lookup->run.nblocks;
+		data = lsm_find_record(rel, &current, lookup, &key, &record);
 		if (!data || (TransactionIdIsValid(expected) &&
 					  !TransactionIdEquals(record.xmin, expected)))
 		{
@@ -914,18 +917,19 @@ check_visibility:
  */
 static void
 lsm_mark_version(Relation rel, ItemPointer tid, ItemPointer successor,
-				 CommandId cid, bool changed_key)
+				 CommandId cid, bool changed_key, LsmLookup *lookup)
 {
 	TransactionId xid = GetCurrentTransactionId();
 	LsmStage *stage = LsmStageAcquire(rel);
-	LsmLookup lookup = {0};
-	LsmBlockBuilder builder;
 	LsmTupleRecord record;
 	HeapTupleHeaderData header;
 	uint64 key;
-	const void *data = lsm_find_record(rel, tid, &lookup, &key, &record);
+	const void *data;
 
-	if (!data || !LsmBlockResume(&builder, lookup.bytes, sizeof(lookup.bytes)))
+	/* Fences still cover this TID. Re-read the current contents under the staging lock. */
+	lookup->block = lookup->run.nblocks;
+	data = lsm_find_record(rel, tid, lookup, &key, &record);
+	if (!data)
 		elog(ERROR, "could not reopen locked LSM tuple block");
 	lsm_record_header(data, &header);
 	header.t_infomask &= ~(HEAP_XMAX_BITS | HEAP_COMBOCID);
@@ -939,8 +943,8 @@ lsm_mark_version(Relation rel, ItemPointer tid, ItemPointer successor,
 		record.version = LSM_MUTATED_TUPLE_VERSION;
 	memcpy((char *) data, &record, sizeof(record));
 	memcpy((char *) data + sizeof(record), &header, SizeofHeapTupleHeader);
-	LsmBlockSeal(&builder);
-	LsmRunRewriteBlock(rel, &lookup.run, lookup.block, lookup.bytes);
+	LsmBlockRefreshChecksum(lookup->bytes, sizeof(lookup->bytes));
+	LsmRunRewriteBlock(rel, &lookup->run, lookup->block, lookup->bytes);
 	LsmStageRelease(stage);
 	INJECTION_POINT("lsm-after-version-mark");
 }
@@ -951,18 +955,18 @@ lsm_tuple_delete(Relation rel, ItemPointer tid, CommandId cid, Snapshot snapshot
 				 bool changingPart)
 {
 	TM_Result result;
+	LsmLookup lookup = {0};
 
 	if (wal_level != WAL_LEVEL_REPLICA)
 		lsm_unsupported("DELETE with wal_level other than replica");
 	if (changingPart)
 		lsm_unsupported("Moving rows between partitions");
 	result = lsm_lock_version(rel, tid, NULL, cid, LockTupleExclusive,
-							  wait ? LockWaitBlock : LockWaitSkip, 0, NULL, tmfd, NULL);
+							  wait ? LockWaitBlock : LockWaitSkip, 0, NULL, tmfd, NULL, &lookup);
 	if (result != TM_Ok)
 		return result == TM_WouldBlock ? TM_BeingModified : result;
 	if (crosscheck)
 	{
-		LsmLookup lookup = {0};
 		LsmTupleRecord record;
 		uint64 key;
 		const void *data = lsm_find_record(rel, tid, &lookup, &key, &record);
@@ -970,16 +974,16 @@ lsm_tuple_delete(Relation rel, ItemPointer tid, CommandId cid, Snapshot snapshot
 		if (!lsm_version_visible(data, &record, crosscheck))
 			return TM_Updated;
 	}
-	lsm_mark_version(rel, tid, tid, cid, true);
+	lsm_mark_version(rel, tid, tid, cid, true, &lookup);
 	pgstat_count_heap_delete(rel);
 	return TM_Ok;
 }
 
 static LockTupleMode
-lsm_update_lockmode(Relation rel, ItemPointer tid, TupleTableSlot *slot)
+lsm_update_lockmode(Relation rel, ItemPointer tid, TupleTableSlot *slot,
+					LsmLookup *lookup)
 {
 	Bitmapset *keys = RelationGetIndexAttrBitmap(rel, INDEX_ATTR_BITMAP_KEY);
-	LsmLookup lookup = {0};
 	LsmTupleRecord record;
 	uint64 key;
 	const void *data;
@@ -993,7 +997,7 @@ lsm_update_lockmode(Relation rel, ItemPointer tid, TupleTableSlot *slot)
 		bms_free(keys);
 		return mode;
 	}
-	data = lsm_find_record(rel, tid, &lookup, &key, &record);
+	data = lsm_find_record(rel, tid, lookup, &key, &record);
 	if (!data)
 	{
 		bms_free(keys);
@@ -1040,16 +1044,16 @@ lsm_tuple_update(Relation rel, ItemPointer otid, TupleTableSlot *slot,
 {
 	TM_Result result;
 	uint64 root;
+	LsmLookup lookup = {0};
 
-	*lockmode = lsm_update_lockmode(rel, otid, slot);
+	*lockmode = lsm_update_lockmode(rel, otid, slot, &lookup);
 	*update_indexes = TU_All;
 	result = lsm_lock_version(rel, otid, NULL, cid, *lockmode,
-							  wait ? LockWaitBlock : LockWaitSkip, 0, NULL, tmfd, &root);
+							  wait ? LockWaitBlock : LockWaitSkip, 0, NULL, tmfd, &root, &lookup);
 	if (result != TM_Ok)
 		return result == TM_WouldBlock ? TM_BeingModified : result;
 	if (crosscheck)
 	{
-		LsmLookup lookup = {0};
 		LsmTupleRecord record;
 		uint64 key;
 		const void *data = lsm_find_record(rel, otid, &lookup, &key, &record);
@@ -1059,7 +1063,7 @@ lsm_tuple_update(Relation rel, ItemPointer otid, TupleTableSlot *slot,
 	}
 	lsm_insert_versions(rel, &slot, 1, cid, 0, root);
 	INJECTION_POINT("lsm-after-successor-insert");
-	lsm_mark_version(rel, otid, &slot->tts_tid, cid, *lockmode == LockTupleExclusive);
+	lsm_mark_version(rel, otid, &slot->tts_tid, cid, *lockmode == LockTupleExclusive, &lookup);
 	pgstat_count_heap_update(rel, false, true);
 	return TM_Ok;
 }
@@ -1070,11 +1074,12 @@ lsm_tuple_lock(Relation rel, ItemPointer tid, Snapshot snapshot, TupleTableSlot 
 			   uint8 flags, TM_FailureData *tmfd)
 {
 	ItemPointerData requested = *tid;
+	LsmLookup lookup = {0};
 	TM_Result result;
 
 	ExecClearTuple(slot);
 	result = lsm_lock_version(rel, &requested, snapshot, cid, mode, wait_policy,
-							  flags, slot, tmfd, NULL);
+							  flags, slot, tmfd, NULL, &lookup);
 	if (result == TM_Ok)
 		*tid = requested;
 	return result;
@@ -1104,21 +1109,72 @@ lsm_relation_copy_for_cluster(Relation OldTable,
 	pg_unreachable();
 }
 
+/*
+ * VACUUM has exclusive access and scans the complete relation in TID
+ * order. Index entries absent from the survivor map are dead, including
+ * entries left by compaction, interrupted cleanup or INDEX_CLEANUP OFF.
+ * Fall back to physical lookup if the map reaches the memory budget.
+ */
+typedef struct LsmVacuumTids
+{
+	Relation	rel;
+	TidStore   *survivors;
+	Size		budget;
+	BlockNumber block;
+	int			count;
+	OffsetNumber offsets[LSM_TID_OFFSETS];
+} LsmVacuumTids;
+
+static void
+lsm_vacuum_save_tids(LsmVacuumTids *tids)
+{
+	if (!tids->count)
+		return;
+	TidStoreSetBlockOffsets(tids->survivors, tids->block, tids->offsets,
+							tids->count);
+	tids->count = 0;
+	if (TidStoreMemoryUsage(tids->survivors) >= tids->budget)
+	{
+		TidStoreDestroy(tids->survivors);
+		tids->survivors = NULL;
+	}
+}
+
+static void
+lsm_vacuum_save_tid(LsmVacuumTids *tids, uint64 key)
+{
+	ItemPointerData tid;
+	BlockNumber block;
+
+	if (!tids->survivors)
+		return;
+	lsm_set_tid(&tid, key);
+	block = ItemPointerGetBlockNumber(&tid);
+	if (tids->count && block != tids->block)
+		lsm_vacuum_save_tids(tids);
+	if (tids->survivors)
+	{
+		tids->block = block;
+		tids->offsets[tids->count++] = ItemPointerGetOffsetNumber(&tid);
+	}
+}
+
 static bool
 lsm_index_vacuum_dead(ItemPointer tid, void *state)
 {
-	Relation	rel = state;
+	LsmVacuumTids *tids = state;
 	LsmLookup	lookup;
 	uint64		key;
 	LsmTupleRecord record;
 
-	/* Includes orphans left if a prior vacuum stopped after its rewrites. */
+	if (tids->survivors)
+		return !TidStoreIsMember(tids->survivors, tid);
 	lookup.run.nblocks = 0;
-	return lsm_find_record(rel, tid, &lookup, &key, &record) == NULL;
+	return lsm_find_record(tids->rel, tid, &lookup, &key, &record) == NULL;
 }
 
 static void
-lsm_vacuum_indexes(Relation rel, List *indexes, double live,
+lsm_vacuum_indexes(LsmVacuumTids *tids, List *indexes, double live,
 				   BufferAccessStrategy strategy, bool verbose)
 {
 	ListCell   *cell;
@@ -1130,11 +1186,11 @@ lsm_vacuum_indexes(Relation rel, List *indexes, double live,
 		IndexBulkDeleteResult *stats;
 
 		info.index = index;
-		info.heaprel = rel;
+		info.heaprel = tids->rel;
 		info.num_heap_tuples = live;
 		info.message_level = verbose ? INFO : DEBUG2;
 		info.strategy = strategy;
-		stats = index_bulk_delete(&info, NULL, lsm_index_vacuum_dead, rel);
+		stats = index_bulk_delete(&info, NULL, lsm_index_vacuum_dead, tids);
 		stats = index_vacuum_cleanup(&info, stats);
 		if (stats)
 		{
@@ -1160,6 +1216,12 @@ lsm_relation_vacuum(Relation rel, struct VacuumParams *params,
 	int64		dead = 0;
 	bool		rewrote = false;
 	List	   *indexes;
+	LsmVacuumTids tids = {.rel = rel};
+	instr_time	started;
+	instr_time	index_started;
+	instr_time	finished;
+	int64		reclaimed = 0;
+	bool		verbose = (params->options & VACOPT_VERBOSE) != 0;
 
 	if (wal_level != WAL_LEVEL_REPLICA)
 		lsm_unsupported("VACUUM with wal_level other than replica");
@@ -1172,7 +1234,17 @@ lsm_relation_vacuum(Relation rel, struct VacuumParams *params,
 		return;
 	}
 
+	INSTR_TIME_SET_CURRENT(started);
 	vacuum_get_cutoffs(rel, params, &cutoffs);
+	indexes = RelationGetIndexList(rel);
+	if (indexes != NIL && params->index_cleanup != VACOPTVALUE_DISABLED)
+	{
+		int memory = AmAutoVacuumWorkerProcess() && autovacuum_work_mem != -1 ?
+			autovacuum_work_mem : maintenance_work_mem;
+
+		tids.budget = (Size) memory * 1024;
+		tids.survivors = TidStoreCreateLocal(tids.budget, true);
+	}
 	limit = RelationGetNumberOfBlocks(rel);
 	while (LsmRunNextLive(rel, limit, &next, &run))
 	{
@@ -1207,7 +1279,10 @@ lsm_relation_vacuum(Relation rel, struct VacuumParams *params,
 				{
 					changed = true;
 					if (TransactionIdDidCommit(xmax))
+					{
+						reclaimed++;
 						continue;
+					}
 					header.t_infomask &= ~HEAP_XMAX_BITS;
 					header.t_infomask |= HEAP_XMAX_INVALID;
 					header.t_infomask2 &= ~HEAP_KEYS_UPDATED;
@@ -1220,7 +1295,10 @@ lsm_relation_vacuum(Relation rel, struct VacuumParams *params,
 				{
 					changed = true;
 					if (!TransactionIdDidCommit(record.xmin))
+					{
+						reclaimed++;
 						continue;
+					}
 					record.xmin = FrozenTransactionId;
 					memcpy((char *) data, &record, sizeof(record));
 				}
@@ -1231,6 +1309,7 @@ lsm_relation_vacuum(Relation rel, struct VacuumParams *params,
 				else
 					dead++;
 
+				lsm_vacuum_save_tid(&tids, key);
 				if (LsmBlockAppend(&builder, key, data, len) != LSM_BLOCK_APPENDED)
 					elog(ERROR, "could not rebuild LSM data block");
 			}
@@ -1246,9 +1325,26 @@ lsm_relation_vacuum(Relation rel, struct VacuumParams *params,
 	/* Catalog horizons can only follow durable rewrites of all survivors. */
 	if (rewrote)
 		XLogFlush(XactLastRecEnd);
-	indexes = RelationGetIndexList(rel);
+	lsm_vacuum_save_tids(&tids);
+	INSTR_TIME_SET_CURRENT(index_started);
 	if (params->index_cleanup != VACOPTVALUE_DISABLED)
-		lsm_vacuum_indexes(rel, indexes, live, bstrategy, params->options & VACOPT_VERBOSE);
+		lsm_vacuum_indexes(&tids, indexes, live, bstrategy, verbose);
+	if (verbose)
+	{
+		INSTR_TIME_SET_CURRENT(finished);
+		INSTR_TIME_SUBTRACT(finished, index_started);
+		INSTR_TIME_SUBTRACT(index_started, started);
+		ereport(INFO,
+				(errmsg("LSM vacuum of \"%s\": %lld versions reclaimed",
+						RelationGetRelationName(rel), (long long) reclaimed),
+				 errdetail("Table scan and rewrite: %.3f s; index cleanup: %.3f s (%s).",
+						   INSTR_TIME_GET_DOUBLE(index_started),
+						   INSTR_TIME_GET_DOUBLE(finished),
+						   params->index_cleanup == VACOPTVALUE_DISABLED ? "disabled" :
+						   tids.survivors ? "survivor map" : "physical lookup")));
+	}
+	if (tids.survivors)
+		TidStoreDestroy(tids.survivors);
 	vac_update_relstats(rel, limit, live, 0, indexes != NIL,
 						cutoffs.OldestXmin, cutoffs.OldestMxact, NULL, NULL, false);
 	list_free(indexes);
