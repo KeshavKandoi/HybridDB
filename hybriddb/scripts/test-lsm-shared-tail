@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+set -euo pipefail
+scratch=$(mktemp -d)
+export PGDATA="$scratch/data" PGHOST="$scratch"
+cleanup() {
+    local status=$?
+    pg_ctl -w -m immediate stop >/dev/null 2>&1 || true
+    if [ "$status" -ne 0 ]; then tail -60 "$scratch/server.log" >&2 || true; fi
+    rm -rf -- "$scratch"
+}
+trap cleanup EXIT
+initdb --no-sync --data-checksums --locale=C -A trust >/dev/null
+start() {
+    pg_ctl -w -l "$scratch/server.log" -o "-k $PGHOST -c listen_addresses='' -c lsm.shared_tail_cache=on" start >/dev/null
+}
+sql() { psql -X -v ON_ERROR_STOP=1 -d postgres "$@"; }
+start
+sql -c 'CREATE TABLE cached_rows (id int PRIMARY KEY, value text) USING lsm'
+printf '1\tfirst\n2\tsecond\n' | sql -c 'COPY cached_rows FROM STDIN'
+PGOPTIONS='-c enable_seqscan=off -c client_min_messages=debug2' sql -Atc \
+    'SELECT value FROM cached_rows WHERE id=1' >"$scratch/value" 2>"$scratch/debug"
+grep -qx first "$scratch/value"
+grep -q 'LSM shared tail cache hit' "$scratch/debug"
+sql -c "UPDATE cached_rows SET value='updated' WHERE id=1" \
+    -c 'DELETE FROM cached_rows WHERE id=2' \
+    -c "BEGIN; INSERT INTO cached_rows VALUES (3,'aborted'); ROLLBACK"
+test "$(sql -Atc 'SELECT string_agg(value, '"'"','"'"') FROM cached_rows')" = updated
+sql -c 'VACUUM (FREEZE) cached_rows'
+pg_ctl -w -m immediate stop >/dev/null
+start
+test "$(sql -Atc 'SELECT value FROM cached_rows WHERE id=1')" = updated
+sql -c 'TRUNCATE cached_rows' -c "INSERT INTO cached_rows VALUES(1,'reused logical key')"
+test "$(sql -Atc 'SELECT value FROM cached_rows WHERE id=1')" = 'reused logical key'
+echo 'Cross-backend published batch lookup, mutation invalidation, rollback, restart and truncate passed'

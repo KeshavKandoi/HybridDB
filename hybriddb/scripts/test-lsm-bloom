@@ -1,0 +1,94 @@
+#!/usr/bin/env bash
+set -euo pipefail
+scratch=$(mktemp -d)
+export PGDATA="$scratch/data" PGHOST="$scratch"
+cleanup() {
+    local status=$?
+    pg_ctl -w -m immediate stop >/dev/null 2>&1 || true
+    if [ "$status" -ne 0 ]; then tail -60 "$scratch/server.log" >&2 || true; fi
+    rm -rf -- "$scratch"
+}
+trap cleanup EXIT
+initdb --no-sync --data-checksums --locale=C -A trust >/dev/null
+pg_ctl -w -l "$scratch/server.log" -o "-k $PGHOST -c listen_addresses=''" start >/dev/null
+sql() { psql -X -v ON_ERROR_STOP=1 -d postgres "$@"; }
+sql <<'SQL'
+CREATE TABLE indexed_rows (id bigint PRIMARY KEY, grp integer) USING lsm;
+CREATE INDEX group_index ON indexed_rows (grp);
+INSERT INTO indexed_rows SELECT n, n % 1000 FROM generate_series(1, 20000) n;
+DELETE FROM indexed_rows WHERE id BETWEEN 3 AND 12;
+SELECT lsm_compact('indexed_rows');
+ANALYZE indexed_rows;
+SQL
+for mode in 0 1 2; do
+    sql -At >"$scratch/mode-$mode" <<SQL
+BEGIN READ ONLY;
+SET LOCAL enable_seqscan = off;
+SELECT lsm_bloom_prepare('group_index', 1000, $mode);
+SELECT 'hits=' || count(*) FROM indexed_rows WHERE grp = 12;
+SELECT 'misses=' || count(*) FROM indexed_rows WHERE grp = -200000;
+SELECT 'ranges=' || count(*) FROM indexed_rows WHERE grp BETWEEN 12 AND 15;
+SELECT lsm_bloom_stats();
+COMMIT;
+SELECT lsm_bloom_stats() IS NULL;
+SQL
+    grep -qx 'hits=19' "$scratch/mode-$mode"
+    grep -qx 'misses=0' "$scratch/mode-$mode"
+    grep -qx 'ranges=79' "$scratch/mode-$mode"
+    grep -qx t "$scratch/mode-$mode"
+    if [ "$mode" -ne 0 ]; then
+        grep -Eq "^mode=$mode tested=[2-9][0-9]* rejected_first=1 rejected_second=0$" "$scratch/mode-$mode"
+    fi
+done
+# Preparation retains the table lock until the transaction ends.
+sql >"$scratch/locker.log" 2>&1 <<SQL &
+BEGIN READ ONLY;
+SELECT lsm_bloom_prepare('indexed_rows_pkey', 20000, 2);
+\! touch '$scratch/ready'
+\! for i in \$(seq 1 400); do [ ! -f '$scratch/release' ] || break; sleep .025; done
+SET LOCAL enable_seqscan=off;
+SELECT count(*) FROM indexed_rows WHERE id=99999;
+SELECT lsm_bloom_stats();
+COMMIT;
+SQL
+holder=$!
+for attempt in {1..200}; do
+    if [ -f "$scratch/ready" ]; then break; fi
+    sleep .025
+done
+test -f "$scratch/ready"
+if sql -c "SET lock_timeout='100ms'; INSERT INTO indexed_rows VALUES(99999, 5555)" >"$scratch/writer.log" 2>&1; then
+    echo 'Expected writer to wait for Bloom coverage lock' >&2
+    exit 1
+fi
+grep -q 'lock timeout' "$scratch/writer.log"
+touch "$scratch/release"
+wait "$holder"
+sql -c 'INSERT INTO indexed_rows VALUES(99999, 5555)' >/dev/null
+test "$(sql -Atc 'SELECT id FROM indexed_rows WHERE id=99999')" = 99999
+
+# Build after a concurrent key change while retaining an older snapshot.
+rm "$scratch/ready" "$scratch/release"
+sql -At >"$scratch/history.log" 2>&1 <<SQL &
+BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;
+SELECT count(*) FROM indexed_rows WHERE id=1;
+\! touch '$scratch/ready'
+\! for i in \$(seq 1 400); do [ ! -f '$scratch/release' ] || break; sleep .025; done
+SET LOCAL enable_seqscan=off;
+SELECT lsm_bloom_prepare('indexed_rows_pkey', 20000, 2);
+SELECT 'old=' || count(*) FROM indexed_rows WHERE id=1;
+SELECT 'new=' || count(*) FROM indexed_rows WHERE id=88888;
+COMMIT;
+SQL
+holder=$!
+for attempt in {1..200}; do
+    if [ -f "$scratch/ready" ]; then break; fi
+    sleep .025
+done
+test -f "$scratch/ready"
+sql -c 'UPDATE indexed_rows SET id=88888 WHERE id=1' >/dev/null
+touch "$scratch/release"
+wait "$holder"
+grep -qx 'old=1' "$scratch/history.log"
+grep -qx 'new=0' "$scratch/history.log"
+echo 'Native Bloom equality scans, duplicate keys, range bypass and coverage locking passed'

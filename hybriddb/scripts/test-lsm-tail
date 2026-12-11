@@ -70,6 +70,16 @@ awk '/WAL: / {
     }
     END { exit !(full == 0 && bytes > 0 && bytes < 1024) }' "$scratch/delta.log"
 check 2 "SELECT pg_relation_size('packed_rows') / current_setting('block_size')::int"
+
+# COPY provides a multi-insert batch. All sixteen rows fit in the
+# existing run and must be covered by its fence after restart.
+sql -c 'CREATE TABLE batch_tail (id int PRIMARY KEY) USING lsm' \
+    -c 'INSERT INTO batch_tail VALUES (1)'
+seq 2 17 | sql -c 'COPY batch_tail FROM STDIN'
+check 2 "SELECT pg_relation_size('batch_tail') / current_setting('block_size')::int"
+restart_immediately
+PGOPTIONS='-c enable_seqscan=off' check 17 'SELECT id FROM batch_tail WHERE id=17'
+check 17 'SELECT count(*) FROM batch_tail'
 sql <<'SQL'
 SET lsm.compact_inserts = off;
 CREATE TABLE reference_rows (LIKE packed_rows INCLUDING ALL) USING lsm;

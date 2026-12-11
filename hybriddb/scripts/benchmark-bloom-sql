@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+set -euo pipefail
+scratch=$(mktemp -d)
+export PGDATA="$scratch/data" PGHOST="$scratch"
+cleanup() {
+    pg_ctl -w -m immediate stop >/dev/null 2>&1 || true
+    rm -rf -- "$scratch"
+}
+trap cleanup EXIT
+initdb --no-sync --locale=C -A trust >/dev/null
+pg_ctl -w -l "$scratch/server.log" -o "-k $PGHOST -c listen_addresses=''" start >/dev/null
+sql() { psql -X -v ON_ERROR_STOP=1 -d postgres "$@"; }
+sql <<'SQL'
+CREATE TABLE indexed_rows (id bigint PRIMARY KEY) USING lsm;
+INSERT INTO indexed_rows SELECT n FROM generate_series(1,100000) n;
+SELECT lsm_compact('indexed_rows');
+VACUUM ANALYZE indexed_rows;
+SQL
+for repetition in 1 2 3; do
+    for mode in 0 1 2; do
+        echo "Repetition $repetition mode $mode"
+        sql <<SQL
+BEGIN READ ONLY;
+SET LOCAL enable_seqscan = off;
+\timing on
+SELECT lsm_bloom_prepare('indexed_rows_pkey', 100000, $mode);
+DO \$\$
+DECLARE
+    hits int := 0;
+BEGIN
+    FOR i IN 1..100000 LOOP
+        PERFORM id FROM indexed_rows WHERE id = CASE WHEN i % 10 = 0 THEN i::bigint ELSE -i::bigint END;
+        IF FOUND THEN hits := hits + 1; END IF;
+    END LOOP;
+    IF hits <> 10000 THEN RAISE EXCEPTION 'unexpected hit count: %', hits; END IF;
+END
+\$\$;
+SELECT lsm_bloom_stats();
+COMMIT;
+SQL
+    done
+done
