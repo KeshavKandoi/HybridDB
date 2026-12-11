@@ -8,6 +8,7 @@
 #ifndef LSM_RUN_H
 #define LSM_RUN_H
 
+#include "access/lsm_memtable.h"
 #include "storage/buf.h"
 #include "storage/bufpage.h"
 #include "utils/relcache.h"
@@ -37,8 +38,9 @@ typedef struct LsmRun
 extern BlockNumber LsmRunAppend(Relation rel, const char *const *blocks,
 							   uint32 nblocks);
 extern uint64 LsmRunLastKey(Relation rel, LsmRun *run);
-extern bool LsmRunAppendTail(Relation rel, const LsmRun *run, uint64 key,
-							const void *data, uint32 len);
+extern const LsmMemTableEntry *LsmRunAppendTail(Relation rel, const LsmRun *run,
+											   const LsmMemTable *table,
+											   const LsmMemTableEntry *entry);
 typedef struct LsmRunLookupStats
 {
 	uint32		probe_pages;

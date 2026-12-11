@@ -10,6 +10,7 @@
 
 #include "access/lsm_memtable.h"
 #include "access/lsm_run.h"
+#include "storage/relfilelocator.h"
 
 typedef struct LsmStage LsmStage;
 
@@ -17,6 +18,11 @@ extern LsmStage *LsmStageAcquire(Relation rel);
 extern LsmMemTableInsertResult LsmStageInsert(LsmStage *stage, uint64 key,
 											 const void *data, uint32 len);
 extern PGDLLIMPORT bool lsm_compact_inserts;
+extern PGDLLIMPORT bool lsm_shared_tail_cache;
+extern void LsmStageInvalidate(RelFileLocator locator);
+extern void LsmStageInvalidateDatabase(Oid dbid);
+extern bool LsmStageRead(Relation rel, uint64 key, void *buffer, uint32 capacity,
+						 uint32 *len);
 extern void LsmStagePublish(LsmStage *stage, Relation rel, const LsmRun *tail);
 extern void LsmStageRelease(LsmStage *stage);
 

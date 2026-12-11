@@ -922,6 +922,13 @@
   proname => 'lsm_compact', provolatile => 'v', proparallel => 'u',
   prorettype => 'int8', proargtypes => 'regclass', prosrc => 'lsm_compact' },
 
+{ oid => '8793', descr => 'prepare transaction-local LSM index Bloom filters',
+  proname => 'lsm_bloom_prepare', provolatile => 'v', proparallel => 'u',
+  prorettype => 'int8', proargtypes => 'regclass int8 int4', prosrc => 'lsm_bloom_prepare' },
+{ oid => '8794', descr => 'report transaction-local LSM index Bloom statistics',
+  proname => 'lsm_bloom_stats', provolatile => 'v', proparallel => 'u',
+  prorettype => 'text', proargtypes => '', prosrc => 'lsm_bloom_stats' },
+
 # Index access method handlers
 { oid => '330', descr => 'btree index access method handler',
   proname => 'bthandler', provolatile => 'v', prorettype => 'index_am_handler',
