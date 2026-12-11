@@ -10,7 +10,7 @@ libdir=$("$pg_config" --libdir)
 "${CC:-cc}" -DFRONTEND -Wall -Wextra -Werror -Wno-unused-parameter \
   -I"$root/src/include" -I"$server_include" \
   "$project/tests/storage.c" "$root/src/backend/access/lsm/lsm_memtable.c" \
-  "$root/src/backend/access/lsm/lsm_block.c" \
+  "$root/src/backend/access/lsm/lsm_block.c" "$root/src/backend/access/lsm/lsm_bloom.c" \
   -L"$libdir" -lpgcommon -lpgport -lm -o "$scratch/storage"
 "$scratch/storage"
-echo 'MemTable and sorted data block tests passed'
+echo 'MemTable, sorted data block and Bloom filter tests passed'

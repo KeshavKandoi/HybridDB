@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+set -euo pipefail
+scratch=$(mktemp -d)
+export PGDATA="$scratch/primary" PGHOST="$scratch"
+cleanup() {
+    local status=$?
+    for dir in "$scratch/restore" "$PGDATA"; do
+        pg_ctl -D "$dir" -w -m immediate stop >/dev/null 2>&1 || true
+    done
+    if [ "$status" -ne 0 ]; then
+        for log in "$scratch"/*.log; do
+            [ ! -f "$log" ] || tail -70 "$log" >&2
+        done
+    fi
+    rm -rf -- "$scratch"
+}
+trap cleanup EXIT
+sql() { psql -X -v ON_ERROR_STOP=1 -d postgres "$@"; }
+initdb --no-sync --data-checksums --locale=C -A trust >/dev/null
+pg_ctl -w -l "$scratch/primary.log" -o "-k $PGHOST -c listen_addresses=''" start >/dev/null
+sql -c 'CREATE TABLE rows (id int PRIMARY KEY, payload text) USING lsm' \
+    -c 'CREATE TABLE backup_padding AS SELECT i, repeat(md5(i::text),32) FROM generate_series(1,30000) i'
+sql -c "COPY (SELECT i, md5(i::text) FROM generate_series(1,10000) i) TO STDOUT" |
+    sql -c 'COPY rows FROM STDIN'
+
+pg_basebackup -D "$scratch/restore" -X stream --checkpoint=fast --max-rate=4M >"$scratch/backup.log" 2>&1 &
+backup=$!
+for attempt in {1..200}; do
+    if [ "$(sql -Atc "SELECT EXISTS
+        (SELECT FROM pg_stat_progress_basebackup WHERE phase='streaming database files')")" = t ]; then
+        break
+    fi
+    sleep 0.05
+done
+test "$attempt" -lt 200
+test "$(sql -Atc "SELECT lsm_compact('rows')")" = 1
+ownership=$(sql -Atc "SELECT name FROM pg_ls_dir('pg_lsm') name")
+[[ "$ownership" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+expected=$(sql -Atc "SELECT md5(pg_read_binary_file('pg_lsm/$ownership'))")
+wait "$backup"
+# Force the restored directory to represent a copy taken before the new entry.
+if [ -f "$scratch/restore/pg_lsm/$ownership" ]; then
+    mv "$scratch/restore/pg_lsm/$ownership" "$scratch/copied-sidecar"
+fi
+pg_ctl -D "$scratch/restore" -w -l "$scratch/restore.log" \
+    -o "-k $PGHOST -p 55473 -c listen_addresses=''" start >/dev/null
+export PGPORT=55473
+test "$(sql -Atc "SELECT md5(pg_read_binary_file('pg_lsm/$ownership'))")" = "$expected"
+test "$(sql -Atc 'SELECT count(*) FROM rows')" = 10000
+test "$(sql -Atc 'SELECT payload FROM rows WHERE id=42')" = "$(sql -Atc 'SELECT md5(42::text)')"
+echo 'Physical backup replay reconstructed the rewrite reservation and preserved indexed rows'

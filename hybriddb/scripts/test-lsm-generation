@@ -205,6 +205,10 @@ if pg_config --configure | grep -q -- '--enable-injection-points'; then
             echo 'Expected the waiting vacuum to be interrupted' >&2
             exit 1
         fi
+        if [ "$point" = lsm-rewrite-after-ownership ]; then
+            # Simulate a backup that copied the directory before this reservation.
+            mv "$PGDATA/pg_lsm/$owner" "$scratch/reservation-before-replay"
+        fi
         start
         if [ -n "$owner" ]; then
             check "$owner_digest" "SELECT md5(pg_read_binary_file('pg_lsm/$owner'))"
