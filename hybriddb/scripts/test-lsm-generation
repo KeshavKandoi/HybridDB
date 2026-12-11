@@ -159,8 +159,10 @@ if pg_config --configure | grep -q -- '--enable-injection-points'; then
     test "$stable" = "$(file_number)"
     check_rows
 
-    for point in lsm-generation-after-reserve lsm-generation-after-run lsm-generation-before-root lsm-generation-after-root; do
+    for point in lsm-rewrite-before-ownership lsm-rewrite-after-ownership lsm-rewrite-after-create \
+        lsm-generation-after-reserve lsm-generation-after-run lsm-generation-before-root lsm-generation-after-root; do
         vacuum_pid=
+        sql -Atc 'SELECT name FROM pg_ls_dir('"'"'pg_lsm'"'"') name ORDER BY name COLLATE "C"' >"$scratch/owners-before"
         sql -Atc "SELECT file FROM pg_ls_dir('${old_path%/*}') file
                   WHERE file ~ '^[0-9]+$' ORDER BY file COLLATE \"C\"" >"$scratch/files-before"
         sql -c "SELECT injection_points_attach('$point', 'wait')" >/dev/null
@@ -176,6 +178,23 @@ if pg_config --configure | grep -q -- '--enable-injection-points'; then
         sql -Atc "SELECT file FROM pg_ls_dir('${old_path%/*}') file
                   WHERE file ~ '^[0-9]+$' ORDER BY file COLLATE \"C\"" >"$scratch/files-during"
         comm -13 "$scratch/files-before" "$scratch/files-during" >"$scratch/new-files"
+        sql -Atc 'SELECT name FROM pg_ls_dir('"'"'pg_lsm'"'"') name ORDER BY name COLLATE "C"' >"$scratch/owners-during"
+        comm -13 "$scratch/owners-before" "$scratch/owners-during" >"$scratch/new-owners"
+        owner=$(cat "$scratch/new-owners")
+        if [ "$point" = lsm-rewrite-before-ownership ]; then
+            test -z "$owner"
+            test ! -s "$scratch/new-files"
+        else
+            [[ "$owner" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+            owner_digest=$(sql -Atc "SELECT md5(pg_read_binary_file('pg_lsm/$owner'))")
+            if [ "$point" = lsm-rewrite-after-ownership ]; then
+                test ! -s "$scratch/new-files"
+                reservation=$owner
+                reservation_digest=$owner_digest
+            else
+                test "$(cat "$scratch/new-files")" = "${owner##*.}"
+            fi
+        fi
         sql -c "INSERT INTO wal_barrier VALUES ('$point')" >/dev/null
         pg_ctl -w -m immediate stop >/dev/null
         if wait "$worker"; then
@@ -187,6 +206,9 @@ if pg_config --configure | grep -q -- '--enable-injection-points'; then
             exit 1
         fi
         start
+        if [ -n "$owner" ]; then
+            check "$owner_digest" "SELECT md5(pg_read_binary_file('pg_lsm/$owner'))"
+        fi
         test "$stable" = "$(file_number)"
         while read -r orphan; do
             check 0 "SELECT count(*) FROM pg_class WHERE relfilenode = $orphan"
@@ -220,6 +242,10 @@ segment=$(sql -Atc 'SELECT pg_walfile_name(pg_current_wal_insert_lsn())')
 sql -c "INSERT INTO wal_barrier SELECT repeat(md5(i::text),16) FROM generate_series(1,24000) i" >/dev/null
 sql -c 'CHECKPOINT' -c 'CHECKPOINT' >/dev/null
 check t "SELECT NOT EXISTS (SELECT FROM pg_ls_waldir() WHERE name = '$segment')"
+if [ -n "${reservation:-}" ]; then
+    check "$reservation_digest" "SELECT md5(pg_read_binary_file('pg_lsm/$reservation'))"
+    check t "SELECT (pg_stat_file('${old_path%/*}/${reservation##*.}', true)).size IS NULL"
+fi
 pg_ctl -w -m immediate stop >/dev/null
 start
 check_rows

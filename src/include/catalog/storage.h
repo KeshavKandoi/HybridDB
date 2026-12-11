@@ -25,6 +25,9 @@ extern PGDLLIMPORT int wal_skip_threshold;
 extern SMgrRelation RelationCreateStorage(RelFileLocator rlocator,
 										  char relpersistence,
 										  bool register_delete);
+extern bool RelationRewriteLocatorReserved(RelFileLocator locator);
+extern void RelationReserveRewrite(Relation relation, RelFileLocator replacement,
+								   uint64 previous_generation);
 extern void RelationDropStorage(Relation rel);
 extern void RelationPreserveStorage(RelFileLocator rlocator, bool atCommit);
 extern void RelationPreTruncate(Relation rel);
