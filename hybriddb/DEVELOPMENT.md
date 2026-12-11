@@ -20,7 +20,7 @@ HYBRIDDB_ASSERTIONS=1 hybriddb/scripts/build modified
 docker run --rm --network none --platform linux/arm64 --cpus 4 --memory 4g \
   --shm-size 512m -v "$PWD:/repo:ro" hybriddb-modified:assert bash -ec '
     make -s -C src/test/modules/injection_points install
-    for test in test-storage test-run-recovery test-lsm-sql test-lsm-btree test-lsm-tail test-lsm-generation test-lsm-crud; do
+    for test in test-storage test-rewrite-backup test-run-recovery test-lsm-sql test-lsm-btree test-lsm-tail test-lsm-generation test-lsm-crud; do
         /repo/hybriddb/scripts/"$test"
     done
     make -s -j4 check-world
@@ -91,8 +91,60 @@ All seven HybridDB suites, `check-world`, and upstream recovery TAP
 013 and 021 passed. The durable reservation survived WAL recycling.
 See [storage recovery results](results/storage-recovery.md).
 
-The next unfinished task is a reconciler with durable transaction
-outcomes and WAL or backup-safe reservation reconstruction. Until it
+The next unfinished task is a reconciler with durable per-rewrite
+transaction outcomes. Until it
 can authorize unlink and retire ownership safely, reservations and
 unreachable files remain in place. Shared MemTables and background
 flushing are still gated on that validation.
+
+## Single-node implementation checklist
+
+- [x] Native LSM rows, stable logical TIDs, native B-tree CRUD, snapshot
+  visibility, row locks, VACUUM, and exclusive transactional compaction.
+- [x] Durable rewrite reservation before replacement creation and locator
+  exclusion in the regular allocator.
+- [x] Reservation WAL encoding, replay and WAL diagnostics. The recovery
+  test removes a reservation from a stopped test cluster and verifies
+  byte-for-byte reconstruction.
+- [ ] Durable per-rewrite transaction outcome, including savepoints and
+  prepared transactions. Reclaim only after outcome and unlink are
+  durable and replay cannot recreate the replacement.
+- [ ] Shared active and frozen MemTables, generation pins, durable
+  asynchronous buffering, native background flushing and backpressure.
+  These depend on validated storage ownership and reclamation.
+- [ ] Online and leveled compaction, reader-aware reclamation and extent
+  reuse.
+- [ ] Durable pending secondary B-tree entries, sorted batch application
+  and merged persisted/pending scans.
+- [x] Memory-bounded Bloom sizing and membership primitives, two seeded
+  filters tested against a common key set, and an isolated cost estimator
+  using measured joint false-positive probability.
+- [ ] Filter coverage, rebuild, invalidation and native lookup gating.
+  Adaptive mode switching and integrated performance validation follow
+  once filters can safely reject misses.
+- [ ] Broader SQL compatibility, scalable row locking, logical decoding
+  and integrated comparative benchmarking.
+
+WAL reconstruction changes `catalog/storage.c`, `catalog/storage_xlog.h`,
+and `access/rmgrdesc/smgrdesc.c`. The generation test exercises missing
+file replay. The Bloom primitive lives in `lsm_bloom.c` and `lsm_bloom.h`,
+with unit tests in `hybriddb/tests/storage.c`. Run the existing assertion
+validation command with `test-rewrite-backup` included. The backup fixture
+replays a reservation made during a streaming physical backup.
+
+The resource checks found ARM64, 16 GiB host RAM, 8 Docker CPUs, about
+7.75 GiB VM RAM, and 51 GiB free storage at the start. The streaming base
+backup restored all 10,000 rows and recreated the omitted reservation.
+The first Bloom test build failed on a signedness warning under
+`-Werror`. Using `size_t` for the array index fixed it. The successful
+test measured single-stage and joint false positives with no false
+negatives in the inserted sample. See [Bloom results](docs/bloom-filters.md).
+
+WAL retirement, orphan unlink, replay across cleanup, SQL filtering,
+and comparative throughput runs were skipped. These mechanisms need
+validated lifecycle or coverage contracts before those measurements.
+
+The final assertion build passed all seven existing HybridDB suites,
+the added backup fixture and `check-world`, including 229 core SQL
+and 131 isolation tests. Recovery TAP 013 and 021 passed 28 assertions
+on the same image.

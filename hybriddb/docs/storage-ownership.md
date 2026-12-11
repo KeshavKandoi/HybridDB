@@ -35,8 +35,22 @@ the publication outcome before transaction status can age out. It must
 validate the reservation checksum, distinguish subtransaction rollback
 from top-level commit, interlock with database and tablespace lifecycle,
 and retain a reservation until unlink is durable and replay can no
-longer recreate the file. Recovery from a physical base backup also
-needs a WAL representation or equivalent backup-safe synchronization
-for reservations created after the backup began. The local fsync
-protocol does not establish that contract. Binary-upgrade assignment
-and asynchronous publication are outside this validated path.
+longer recreate the file. Reservation replay is covered below. Binary-upgrade assignment and
+asynchronous publication are outside this path.
+
+## Reservation WAL
+
+After syncing the local sidecar, the backend logs a
+`SMGR/REWRITE_RESERVE` record before it creates storage. The payload is
+the versioned ownership record, including its CRC. A checkpoint may
+pass the WAL record because the sidecar is already durable locally.
+During restore, records at or after the backup redo boundary reconstruct
+sidecars that the file copy missed. Redo accepts an absent file, an exact
+match, or a matching partial prefix. It stops on conflicting ownership
+and never unlinks relation storage. This is a new WAL record type that
+requires the updated binary for replay.
+
+The record establishes ownership only. It does not make transaction
+outcomes durable or authorize reclamation. Interrupted replay and PITR
+across ownership retirement remain to be validated when a reconciler
+exists.

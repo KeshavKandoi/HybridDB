@@ -21,6 +21,14 @@ without creating a relation file. No interrupted replacement became
 authoritative. The existing committed rewrite, rollback, cancellation,
 checkpoint, TRUNCATE, and DROP checks passed.
 
+The WAL-enabled fixture also removed a reservation before restart and
+verified byte-for-byte reconstruction. A separate streaming
+`pg_basebackup` test committed a compaction during backup, omitted the
+new sidecar from the restore directory, and verified recovery rebuilt
+the same digest while preserving all 10,000 rows and primary-key
+lookups. This validates reservation reconstruction and leaves outcome
+reconciliation and unlink untested.
+
 All seven HybridDB suites and assertion-enabled `check-world` passed,
 including 229 core SQL and 131 isolation tests. Upstream recovery TAP
 013 and 021 passed all 28 assertions. The ownership fixture passed
