@@ -74,3 +74,25 @@ The next storage task is durable rewrite ownership and conservative
 recovery of abandoned replacements. Shared MemTables, background
 workers, flush publication, pinning and backpressure are gated on
 that validation. Bulk-ingestion optimization remains open.
+
+## Durable compaction reservations
+
+Compaction now persists ownership before replacement creation and the
+regular relfilenumber allocator excludes reserved names. The reservation
+record and its directory are synced before the initial storage WAL.
+See [storage ownership](docs/storage-ownership.md).
+
+The kernel change is in `catalog/storage.c`, `catalog/catalog.c`,
+`utils/cache/relcache.c`, `access/lsm/lsmam.c` and the corresponding
+storage and relcache headers. The compaction lifecycle test covers the
+reservation ordering in addition to its existing publication checks.
+Use the assertion-enabled validation command above to reproduce it.
+All seven HybridDB suites, `check-world`, and upstream recovery TAP
+013 and 021 passed. The durable reservation survived WAL recycling.
+See [storage recovery results](results/storage-recovery.md).
+
+The next unfinished task is a reconciler with durable transaction
+outcomes and WAL or backup-safe reservation reconstruction. Until it
+can authorize unlink and retire ownership safely, reservations and
+unreachable files remain in place. Shared MemTables and background
+flushing are still gated on that validation.

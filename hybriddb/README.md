@@ -19,7 +19,9 @@ The engine supports INSERT, COPY, SELECT, UPDATE and DELETE, native
 primary and secondary B-trees, PostgreSQL row-lock strengths,
 Read Committed and Repeatable Read, VACUUM, ANALYZE, and manual
 compaction. See the [storage design](docs/storage.md) and
-[mutation WAL and reclamation notes](docs/mutation-wal.md).
+[mutation WAL notes](docs/mutation-wal.md). Manual compaction records a
+[durable rewrite reservation](docs/storage-ownership.md) before creating
+replacement storage.
 
 ## Build and run
 

@@ -60,9 +60,9 @@ Cleanup needs a protocol that fences locator reuse, coordinates with
 tablespace removal, and durably completes unlink before dropping
 ownership. The current implementation retains stranded files.
 
-A registry for a future implementation would reserve ownership before
-file creation and keep the reservation through checkpointing. Recovery
-would reconcile the reservation with the creating transaction's durable
+A [local registry](storage-ownership.md) now reserves ownership before
+file creation and keeps the reservation through checkpointing. A future
+reconciler must match the reservation to the creating transaction's durable
 outcome before any file could be unlinked. Committed publications would
 retire only the prior generation. For interrupted or ambiguous states,
 the registry must keep the replacement locator reserved until cleanup

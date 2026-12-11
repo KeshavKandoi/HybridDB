@@ -1674,7 +1674,8 @@ lsm_compact(PG_FUNCTION_ARGS)
 	highwater = LsmRunLastKey(rel, &tail);
 	if (previous >= PG_INT64_MAX)
 		elog(ERROR, "LSM generation identifier exhausted");
-	RelationRewriteRelfilenumber(rel);
+	RelationRewriteRelfilenumber(rel, previous);
+	INJECTION_POINT("lsm-rewrite-after-create");
 
 	oldrel = CreateFakeRelcacheEntry(oldlocator);
 	oldrel->rd_id = relid;

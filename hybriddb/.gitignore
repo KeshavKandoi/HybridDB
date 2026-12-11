@@ -8,4 +8,5 @@
 !/results/mvcc-crud.md
 !/results/mutation-performance.md
 !/results/indexed-duplicate-reads.md
+!/results/storage-recovery.md
 __pycache__/
