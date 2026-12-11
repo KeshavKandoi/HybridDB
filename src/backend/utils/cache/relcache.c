@@ -3824,7 +3824,7 @@ RelationBuildLocalRelation(const char *relname,
 
 
 static void relation_set_new_relfilenumber(Relation relation, char persistence,
-										   bool preserve_horizons);
+										   bool preserve_horizons, uint64 source_generation);
 
 /*
  * RelationSetNewRelfilenumber
@@ -3843,7 +3843,7 @@ static void relation_set_new_relfilenumber(Relation relation, char persistence,
 void
 RelationSetNewRelfilenumber(Relation relation, char persistence)
 {
-	relation_set_new_relfilenumber(relation, persistence, false);
+	relation_set_new_relfilenumber(relation, persistence, false, 0);
 }
 
 /*
@@ -3851,14 +3851,15 @@ RelationSetNewRelfilenumber(Relation relation, char persistence)
  * transaction horizons as though the replacement were an empty table.
  */
 void
-RelationRewriteRelfilenumber(Relation relation)
+RelationRewriteRelfilenumber(Relation relation, uint64 source_generation)
 {
-	relation_set_new_relfilenumber(relation, relation->rd_rel->relpersistence, true);
+	relation_set_new_relfilenumber(relation, relation->rd_rel->relpersistence,
+								  true, source_generation);
 }
 
 static void
 relation_set_new_relfilenumber(Relation relation, char persistence,
-							   bool preserve_horizons)
+							   bool preserve_horizons, uint64 source_generation)
 {
 	RelFileNumber newrelfilenumber;
 	Relation	pg_class;
@@ -3956,6 +3957,8 @@ relation_set_new_relfilenumber(Relation relation, char persistence,
 	 */
 	newrlocator = relation->rd_locator;
 	newrlocator.relNumber = newrelfilenumber;
+	if (preserve_horizons)
+		RelationReserveRewrite(relation, newrlocator, source_generation);
 
 	if (RELKIND_HAS_TABLE_AM(relation->rd_rel->relkind))
 	{

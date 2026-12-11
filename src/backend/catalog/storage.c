@@ -19,6 +19,10 @@
 
 #include "postgres.h"
 
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
 #include "access/visibilitymap.h"
 #include "access/xact.h"
 #include "access/xlog.h"
@@ -29,11 +33,121 @@
 #include "miscadmin.h"
 #include "storage/bulk_write.h"
 #include "storage/freespace.h"
+#include "storage/fd.h"
+#include "port/pg_crc32c.h"
+#include "utils/injection_point.h"
 #include "storage/proc.h"
 #include "storage/smgr.h"
 #include "utils/hsearch.h"
 #include "utils/memutils.h"
 #include "utils/rel.h"
+
+#define REWRITE_OWNERSHIP_DIR "pg_lsm"
+#define REWRITE_OWNERSHIP_VERSION 1
+
+typedef struct RewriteOwnership
+{
+	uint32		version;
+	Oid			relation;
+	RelFileLocator source;
+	RelFileLocator replacement;
+	uint64		source_generation;
+	uint64		replacement_generation;
+	FullTransactionId creator;
+	FullTransactionId top_creator;
+	pg_crc32c	crc;
+} RewriteOwnership;
+
+static char *
+rewrite_ownership_path(RelFileLocator locator)
+{
+	return psprintf(REWRITE_OWNERSHIP_DIR "/%u.%u.%u",
+					locator.spcOid, locator.dbOid, locator.relNumber);
+}
+
+/*
+ * Even an incomplete record reserves the name. Contents are needed only
+ * to authorize future reconciliation, never to permit locator reuse.
+ */
+bool
+RelationRewriteLocatorReserved(RelFileLocator locator)
+{
+	char	   *path = rewrite_ownership_path(locator);
+	struct stat st;
+
+	if (lstat(path, &st) == 0)
+	{
+		pfree(path);
+		return true;
+	}
+	if (errno != ENOENT)
+		ereport(ERROR,
+				(errcode_for_file_access(),
+				 errmsg("could not inspect rewrite ownership file \"%s\": %m", path)));
+	pfree(path);
+	return false;
+}
+
+/*
+ * The sidecar is independent of relation storage and the pending-delete
+ * list. Persist both the record and its directory entry before smgr
+ * can create the replacement or emit its CREATE record.
+ */
+void
+RelationReserveRewrite(Relation relation, RelFileLocator replacement,
+					   uint64 previous_generation)
+{
+	RewriteOwnership record;
+	char	   *path;
+	int			fd;
+
+	INJECTION_POINT("lsm-rewrite-before-ownership");
+	if (MakePGDirectory(REWRITE_OWNERSHIP_DIR) < 0 && errno != EEXIST)
+		ereport(ERROR,
+				(errcode_for_file_access(),
+				 errmsg("could not create directory \"%s\": %m", REWRITE_OWNERSHIP_DIR)));
+	fsync_fname(".", true);
+
+	MemSet(&record, 0, sizeof(record));
+	record.version = REWRITE_OWNERSHIP_VERSION;
+	record.relation = RelationGetRelid(relation);
+	record.source = relation->rd_locator;
+	record.replacement = replacement;
+	record.source_generation = previous_generation;
+	record.replacement_generation = previous_generation + 1;
+	record.creator = GetCurrentFullTransactionId();
+	record.top_creator = GetTopFullTransactionId();
+	INIT_CRC32C(record.crc);
+	COMP_CRC32C(record.crc, &record, offsetof(RewriteOwnership, crc));
+	FIN_CRC32C(record.crc);
+
+	path = rewrite_ownership_path(replacement);
+	fd = OpenTransientFile(path, O_WRONLY | O_CREAT | O_EXCL | PG_BINARY);
+	if (fd < 0)
+		ereport(ERROR,
+				(errcode_for_file_access(),
+				 errmsg("could not create rewrite ownership file \"%s\": %m", path)));
+	errno = 0;
+	if (write(fd, &record, sizeof(record)) != sizeof(record))
+	{
+		if (errno == 0)
+			errno = ENOSPC;
+		ereport(ERROR,
+				(errcode_for_file_access(),
+				 errmsg("could not write rewrite ownership file \"%s\": %m", path)));
+	}
+	if (pg_fsync(fd) != 0)
+		ereport(ERROR,
+				(errcode_for_file_access(),
+				 errmsg("could not sync rewrite ownership file \"%s\": %m", path)));
+	if (CloseTransientFile(fd) != 0)
+		ereport(ERROR,
+				(errcode_for_file_access(),
+				 errmsg("could not close rewrite ownership file \"%s\": %m", path)));
+	fsync_fname(REWRITE_OWNERSHIP_DIR, true);
+	pfree(path);
+	INJECTION_POINT("lsm-rewrite-after-ownership");
+}
 
 /* GUC variables */
 int			wal_skip_threshold = 2048;	/* in kilobytes */

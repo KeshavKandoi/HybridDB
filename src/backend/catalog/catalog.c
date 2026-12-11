@@ -41,6 +41,7 @@
 #include "catalog/pg_subscription.h"
 #include "catalog/pg_tablespace.h"
 #include "catalog/pg_type.h"
+#include "catalog/storage.h"
 #include "miscadmin.h"
 #include "utils/fmgroids.h"
 #include "utils/fmgrprotos.h"
@@ -651,6 +652,8 @@ GetNewRelFileNumber(Oid reltablespace, Relation pg_class, char relpersistence)
 		}
 
 		pfree(rpath);
+		if (!collides && procNumber == INVALID_PROC_NUMBER)
+			collides = RelationRewriteLocatorReserved(rlocator.locator);
 	} while (collides);
 
 	return rlocator.locator.relNumber;
