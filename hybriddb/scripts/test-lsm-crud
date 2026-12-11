@@ -301,9 +301,32 @@ sql -Atc 'SELECT id, ctid FROM lsm_rows ORDER BY id' | diff - "$scratch/tids"
 PGOPTIONS='-c enable_seqscan=off' check 201 "SELECT value FROM lsm_rows WHERE email='initial-2'"
 check_rows
 
+# Force a first full-page image, then a delta on the same compacted block.
+sql -c 'CREATE TABLE wal_probe (id int PRIMARY KEY, payload text) USING lsm' \
+    -c "INSERT INTO wal_probe SELECT i, repeat('p', 100) FROM generate_series(1, 8) i" \
+    -c "SELECT lsm_compact('wal_probe')" -c 'CHECKPOINT' >/dev/null
+first=$(sql -Atc 'EXPLAIN (ANALYZE, WAL) DELETE FROM wal_probe WHERE id=1')
+second=$(sql -Atc 'EXPLAIN (ANALYZE, WAL) DELETE FROM wal_probe WHERE id=2')
+printf '%s\n%s\n' "$first" "$second" | awk '
+    /WAL: records=/ {
+        for (i = 1; i <= NF; i++) {
+            if ($i ~ /^fpi=/) { split($i,f,"="); fpi = f[2] }
+            if ($i ~ /^bytes=/) {
+                split($i,b,"=")
+                if (++samples == 1 && fpi < 1) exit 1
+                if (samples == 2 && b[2] > 1024) exit 1
+            }
+        }
+    }
+    END { if (samples != 2) exit 1 }
+'
+pg_ctl -w -m immediate stop >/dev/null
+start
+check '3,4,5,6,7,8' "SELECT string_agg(id::text, ',' ORDER BY id) FROM wal_probe"
+
 if pg_config --configure | grep -q -- '--enable-injection-points'; then
     sql -c 'CREATE EXTENSION injection_points' >/dev/null
-    for point in lsm-after-successor-insert lsm-after-version-mark after-update-index-maintenance; do
+    for point in lsm-after-successor-insert lsm-before-block-rewrite-wal lsm-after-version-mark after-update-index-maintenance; do
         sql -c "SELECT injection_points_attach('$point','wait')" >/dev/null
         PGAPPNAME=p8_fault sql -c "UPDATE lsm_rows SET value=-1, email='crash' WHERE id=2" >"$scratch/fault.log" 2>&1 &
         worker=$!

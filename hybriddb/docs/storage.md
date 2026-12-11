@@ -162,8 +162,9 @@ record stores the original row's logical ID after its payload. The lock
 identity stays stable after compaction and reclamation of the original
 version. All row payloads remain in LSM storage.
 
-Each metadata change seals and WAL-logs the updated block image under
-the same staging lock that guards append. PostgreSQL's transaction
+Each metadata change refreshes the checksum and uses Generic WAL under
+the same staging lock that guards append. PostgreSQL can log a compact
+delta or a checkpoint-required full-page image. PostgreSQL's transaction
 status determines whether a retirement took effect. Aborting the
 transaction makes its successor invisible and leaves the old version
 visible. The same rules apply to savepoints and crash recovery.
@@ -189,7 +190,10 @@ VACUUM conditionally acquires an exclusive relation lock and skips busy
 relations. It freezes committed XIDs older than PostgreSQL's oldest
 nonremovable XID. It discards sufficiently old aborted inserts and
 committed supersessions or deletes, and clears sufficiently old aborted
-mutation markers. It rebuilds individual data blocks in place with Generic WAL. The manifest
+mutation markers. It rebuilds changed data blocks in place with Generic
+WAL. B-tree cleanup uses a bounded survivor map built during the same
+scan, with a physical lookup
+fallback when the maintenance memory budget is reached. The manifest
 retains the original allocation fences, even on an empty block, so removing
 aborted rows cannot reuse IDs. Vacuum flushes those rewrites before advancing
 the catalog horizons and removes orphaned TIDs through native B-tree vacuum.

@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+set -euo pipefail
+scratch=$(mktemp -d)
+export PGDATA="$scratch/data" PGHOST="$scratch"
+cleanup() {
+    pg_ctl -w -m fast stop >/dev/null 2>&1 || true
+    rm -rf -- "$scratch"
+}
+trap cleanup EXIT
+initdb -A trust --data-checksums --no-sync >/dev/null
+pg_ctl -w -l "$scratch/profile.log" \
+    -o "-k $PGHOST -c listen_addresses='' -c autovacuum=off -c max_wal_size=2GB" \
+    start >/dev/null
+sql() { psql -X -v ON_ERROR_STOP=1 -d postgres "$@"; }
+sql -c 'CREATE TABLE v (id int PRIMARY KEY, name text UNIQUE, value int) USING lsm'
+sql -c "COPY (SELECT i, md5(i::text), i FROM generate_series(1,1000000) i) TO STDOUT" | sql -c 'COPY v FROM STDIN'
+sql -c "SELECT lsm_compact('v')" -c 'ANALYZE v' -c 'CHECKPOINT'
+for i in 1 2; do
+    PGOPTIONS='-c enable_seqscan=off -c client_min_messages=debug2' sql -c "EXPLAIN (ANALYZE, BUFFERS, WAL) DELETE FROM v WHERE id=$i"
+done
+time sql -c 'VACUUM (VERBOSE, ANALYZE) v'
+large_transactions() {
+    local limit
+    limit=$(sql -Atc 'SHOW max_locks_per_transaction')
+    for n in "$@"; do
+        echo "Large transaction $n with max_locks_per_transaction=$limit"
+        if time sql -c "BEGIN; SET LOCAL lsm.compact_inserts=on; UPDATE v SET value=-value WHERE id<=$n+2; ROLLBACK"; then
+            echo "Large transaction $n passed"
+        else
+            echo "Large transaction $n failed"
+        fi
+        sql -Atc 'SELECT count(*) FROM v WHERE value < 0' | grep -qx 0
+    done
+}
+if [ "${MEASURE_LARGE:-0}" = 1 ]; then
+    large_transactions 10000 100000 1000000
+    sql -c 'INSERT INTO v VALUES (1000001, md5(1000001::text), 1000001), (1000002, md5(1000002::text), 1000002)'
+    pg_ctl -w -m fast restart -o "-k $PGHOST -c listen_addresses='' -c autovacuum=off -c max_wal_size=2GB -c max_locks_per_transaction=10240" >/dev/null
+    large_transactions 100000 1000000
+fi

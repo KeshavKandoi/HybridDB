@@ -22,12 +22,12 @@ if [ "$am" = lsm ] && [ "${HYBRIDDB_LSM_CRUD:-0}" != 1 ]; then
 fi
 for workload in "$@"; do
     case $workload in
-        read|miss|range|secondary|mixed90|mixed50|mixed10|update|delete|delete-rollback|insert|insert-random|insert-random-disjoint|read-insert|update-indexed|delete-reinsert) ;;
+        read|miss|range|secondary|name|mixed90|mixed50|mixed10|update|delete|delete-rollback|insert|insert-random|insert-random-disjoint|insert-bulk|read-insert|update-indexed|delete-reinsert) ;;
         *) echo "Unknown workload: $workload" >&2; exit 2 ;;
     esac
     if [ "$insert_only" = 1 ]; then
         case $workload in
-            read|miss|range|secondary|insert|insert-random|insert-random-disjoint|read-insert) ;;
+            read|miss|range|secondary|name|insert|insert-random|insert-random-disjoint|insert-bulk|read-insert) ;;
             *) echo "Unsupported in insert-only mode: $workload" >&2; exit 2 ;;
         esac
     fi
