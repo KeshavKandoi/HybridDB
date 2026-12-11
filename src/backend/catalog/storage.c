@@ -43,20 +43,6 @@
 #include "utils/rel.h"
 
 #define REWRITE_OWNERSHIP_DIR "pg_lsm"
-#define REWRITE_OWNERSHIP_VERSION 1
-
-typedef struct RewriteOwnership
-{
-	uint32		version;
-	Oid			relation;
-	RelFileLocator source;
-	RelFileLocator replacement;
-	uint64		source_generation;
-	uint64		replacement_generation;
-	FullTransactionId creator;
-	FullTransactionId top_creator;
-	pg_crc32c	crc;
-} RewriteOwnership;
 
 static char *
 rewrite_ownership_path(RelFileLocator locator)
@@ -89,46 +75,43 @@ RelationRewriteLocatorReserved(RelFileLocator locator)
 }
 
 /*
- * The sidecar is independent of relation storage and the pending-delete
- * list. Persist both the record and its directory entry before smgr
- * can create the replacement or emit its CREATE record.
+ * Recovery may encounter a reservation already copied by a physical backup,
+ * including a prefix of a file copied while it was being written.
  */
-void
-RelationReserveRewrite(Relation relation, RelFileLocator replacement,
-					   uint64 previous_generation)
+static void
+write_rewrite_ownership(const RewriteOwnership *record, bool redo)
 {
-	RewriteOwnership record;
-	char	   *path;
+	char	   *path = rewrite_ownership_path(record->replacement);
 	int			fd;
 
-	INJECTION_POINT("lsm-rewrite-before-ownership");
 	if (MakePGDirectory(REWRITE_OWNERSHIP_DIR) < 0 && errno != EEXIST)
 		ereport(ERROR,
 				(errcode_for_file_access(),
 				 errmsg("could not create directory \"%s\": %m", REWRITE_OWNERSHIP_DIR)));
 	fsync_fname(".", true);
 
-	MemSet(&record, 0, sizeof(record));
-	record.version = REWRITE_OWNERSHIP_VERSION;
-	record.relation = RelationGetRelid(relation);
-	record.source = relation->rd_locator;
-	record.replacement = replacement;
-	record.source_generation = previous_generation;
-	record.replacement_generation = previous_generation + 1;
-	record.creator = GetCurrentFullTransactionId();
-	record.top_creator = GetTopFullTransactionId();
-	INIT_CRC32C(record.crc);
-	COMP_CRC32C(record.crc, &record, offsetof(RewriteOwnership, crc));
-	FIN_CRC32C(record.crc);
-
-	path = rewrite_ownership_path(replacement);
-	fd = OpenTransientFile(path, O_WRONLY | O_CREAT | O_EXCL | PG_BINARY);
+	fd = OpenTransientFile(path, O_RDWR | O_CREAT | PG_BINARY |
+						  (redo ? 0 : O_EXCL));
 	if (fd < 0)
 		ereport(ERROR,
 				(errcode_for_file_access(),
-				 errmsg("could not create rewrite ownership file \"%s\": %m", path)));
+				 errmsg("could not open rewrite ownership file \"%s\": %m", path)));
+	if (redo)
+	{
+		char		existing[sizeof(*record) + 1];
+		ssize_t		nread = pg_pread(fd, existing, sizeof(existing), 0);
+
+		if (nread < 0)
+			ereport(ERROR,
+					(errcode_for_file_access(),
+					 errmsg("could not read rewrite ownership file \"%s\": %m", path)));
+		if ((Size) nread > sizeof(*record) || memcmp(existing, record, nread) != 0)
+			ereport(ERROR,
+					(errcode(ERRCODE_DATA_CORRUPTED),
+					 errmsg("conflicting rewrite ownership file \"%s\"", path)));
+	}
 	errno = 0;
-	if (write(fd, &record, sizeof(record)) != sizeof(record))
+	if (pg_pwrite(fd, record, sizeof(*record), 0) != sizeof(*record))
 	{
 		if (errno == 0)
 			errno = ENOSPC;
@@ -146,6 +129,33 @@ RelationReserveRewrite(Relation relation, RelFileLocator replacement,
 				 errmsg("could not close rewrite ownership file \"%s\": %m", path)));
 	fsync_fname(REWRITE_OWNERSHIP_DIR, true);
 	pfree(path);
+}
+
+void
+RelationReserveRewrite(Relation relation, RelFileLocator replacement,
+					   uint64 previous_generation)
+{
+	RewriteOwnership record;
+
+	INJECTION_POINT("lsm-rewrite-before-ownership");
+	MemSet(&record, 0, sizeof(record));
+	record.version = REWRITE_OWNERSHIP_VERSION;
+	record.relation = RelationGetRelid(relation);
+	record.source = relation->rd_locator;
+	record.replacement = replacement;
+	record.source_generation = previous_generation;
+	record.replacement_generation = previous_generation + 1;
+	record.creator = GetCurrentFullTransactionId();
+	record.top_creator = GetTopFullTransactionId();
+	INIT_CRC32C(record.crc);
+	COMP_CRC32C(record.crc, &record, offsetof(RewriteOwnership, crc));
+	FIN_CRC32C(record.crc);
+
+	/* Be durable locally before a checkpoint can pass the WAL record. */
+	write_rewrite_ownership(&record, false);
+	XLogBeginInsert();
+	XLogRegisterData((char *) &record, sizeof(record));
+	XLogInsert(RM_SMGR_ID, XLOG_SMGR_REWRITE_RESERVE);
 	INJECTION_POINT("lsm-rewrite-after-ownership");
 }
 
@@ -1091,6 +1101,22 @@ smgr_redo(XLogReaderState *record)
 
 		reln = smgropen(xlrec->rlocator, INVALID_PROC_NUMBER);
 		smgrcreate(reln, xlrec->forkNum, true);
+	}
+	else if (info == XLOG_SMGR_REWRITE_RESERVE)
+	{
+		RewriteOwnership ownership;
+		pg_crc32c	crc;
+
+		if (XLogRecGetDataLen(record) != sizeof(ownership))
+			elog(PANIC, "invalid rewrite ownership WAL record length");
+		memcpy(&ownership, XLogRecGetData(record), sizeof(ownership));
+		INIT_CRC32C(crc);
+		COMP_CRC32C(crc, &ownership, offsetof(RewriteOwnership, crc));
+		FIN_CRC32C(crc);
+		if (ownership.version != REWRITE_OWNERSHIP_VERSION ||
+			!EQ_CRC32C(ownership.crc, crc))
+			elog(PANIC, "invalid rewrite ownership WAL record");
+		write_rewrite_ownership(&ownership, true);
 	}
 	else if (info == XLOG_SMGR_TRUNCATE)
 	{

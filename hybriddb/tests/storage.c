@@ -7,6 +7,7 @@
 #include <assert.h>
 
 #include "access/lsm_block.h"
+#include "access/lsm_bloom.h"
 #include "access/lsm_memtable.h"
 
 #define ARENA_BYTES (128 * 1024)
@@ -232,6 +233,79 @@ test_flush(void)
 	assert(blocks > 1 && verified == inserted);
 }
 
+static void
+test_bloom(void)
+{
+	const double targets[] = {0.1, 0.01, 0.001};
+	const uint32 inserted = 10000;
+	const uint32 misses = 100000;
+	uint32		bytes;
+	uint32		hashes;
+
+	assert(!LsmBloomSize(0, 0.01, ARENA_BYTES, &bytes, &hashes));
+	assert(!LsmBloomSize(inserted, 1.0, ARENA_BYTES, &bytes, &hashes));
+	assert(!LsmBloomSize(inserted, 0.01, 1, &bytes, &hashes));
+
+	for (size_t i = 0; i < lengthof(targets); i++)
+	{
+		LsmBloom first;
+		LsmBloom second;
+		uint32		passed_first = 0;
+		uint32		passed_both = 0;
+
+		assert(LsmBloomSize(inserted, targets[i], ARENA_BYTES, &bytes, &hashes));
+		assert(LsmBloomInit(&first, arena.bytes, bytes, hashes, 42));
+		assert(LsmBloomInit(&second, relocated.bytes, bytes, hashes, 1729));
+		for (uint32 key = 0; key < inserted; key++)
+		{
+			LsmBloomAdd(&first, &key, sizeof(key));
+			LsmBloomAdd(&second, &key, sizeof(key));
+		}
+		for (uint32 key = 0; key < inserted; key++)
+		{
+			assert(LsmBloomMayContain(&first, &key, sizeof(key)));
+			assert(LsmBloomMayContain(&second, &key, sizeof(key)));
+		}
+		for (uint32 key = inserted; key < inserted + misses; key++)
+		{
+			if (!LsmBloomMayContain(&first, &key, sizeof(key)))
+				continue;
+			passed_first++;
+			if (LsmBloomMayContain(&second, &key, sizeof(key)))
+				passed_both++;
+		}
+		assert(passed_first > 0 && passed_first < 2 * targets[i] * misses);
+		assert(passed_both < passed_first);
+		printf("Bloom target %.3f: first %u/%u, both %u/%u\n",
+			   targets[i], passed_first, misses, passed_both, misses);
+	}
+}
+
+static void
+test_bloom_costs(void)
+{
+	LsmBloomCosts sample = {
+		.hit_rate = 0.5,
+		.first_false_positive = 0.5,
+		.both_false_positive = 0.125,
+		.exact_cost = 64,
+		.first_cost = 1,
+		.second_cost = 4,
+	};
+	double		costs[3];
+
+	assert(LsmBloomEstimateCosts(&sample, costs));
+	assert(costs[LSM_BLOOM_OFF] == 64);
+	assert(costs[LSM_BLOOM_SINGLE] == 49);
+	assert(costs[LSM_BLOOM_DUAL] == 40);
+	sample.hit_rate = 1;
+	assert(LsmBloomEstimateCosts(&sample, costs));
+	assert(costs[LSM_BLOOM_OFF] < costs[LSM_BLOOM_SINGLE]);
+	assert(costs[LSM_BLOOM_SINGLE] < costs[LSM_BLOOM_DUAL]);
+	sample.both_false_positive = 0.75;
+	assert(!LsmBloomEstimateCosts(&sample, costs));
+}
+
 int
 main(void)
 {
@@ -239,5 +313,7 @@ main(void)
 	test_block();
 	test_block_resume();
 	test_flush();
+	test_bloom();
+	test_bloom_costs();
 	return 0;
 }
