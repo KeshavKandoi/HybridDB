@@ -20,7 +20,7 @@ HYBRIDDB_ASSERTIONS=1 hybriddb/scripts/build modified
 docker run --rm --network none --platform linux/arm64 --cpus 4 --memory 4g \
   --shm-size 512m -v "$PWD:/repo:ro" hybriddb-modified:assert bash -ec '
     make -s -C src/test/modules/injection_points install
-    for test in test-storage test-rewrite-backup test-run-recovery test-lsm-sql test-lsm-btree test-lsm-tail test-lsm-generation test-lsm-crud; do
+    for test in test-storage test-rewrite-backup test-lsm-bloom test-lsm-shared-tail test-run-recovery test-lsm-sql test-lsm-btree test-lsm-tail test-lsm-generation test-lsm-crud; do
         /repo/hybriddb/scripts/"$test"
     done
     make -s -j4 check-world
@@ -70,10 +70,9 @@ TAP tests `013_crash_restart.pl` and `021_row_visibility.pl` passed
 See [the read benchmark](results/indexed-duplicate-reads.md) for three
 matched trials and the default and forced-execution plans.
 
-The next storage task is durable rewrite ownership and conservative
-recovery of abandoned replacements. Shared MemTables, background
-workers, flush publication, pinning and backpressure are gated on
-that validation. Bulk-ingestion optimization remains open.
+Durable rewrite reconciliation remains open. The shared cache and
+transaction-local Bloom path proceed against existing durable storage
+and synchronous native indexes.
 
 ## Durable compaction reservations
 
@@ -94,8 +93,7 @@ See [storage recovery results](results/storage-recovery.md).
 The next unfinished task is a reconciler with durable per-rewrite
 transaction outcomes. Until it
 can authorize unlink and retire ownership safely, reservations and
-unreachable files remain in place. Shared MemTables and background
-flushing are still gated on that validation.
+unreachable files remain in place.
 
 ## Single-node implementation checklist
 
@@ -109,9 +107,10 @@ flushing are still gated on that validation.
 - [ ] Durable per-rewrite transaction outcome, including savepoints and
   prepared transactions. Reclaim only after outcome and unlink are
   durable and replay cannot recreate the replacement.
-- [ ] Shared active and frozen MemTables, generation pins, durable
-  asynchronous buffering, native background flushing and backpressure.
-  These depend on validated storage ownership and reclamation.
+- [x] Optional cross-backend cache of the latest frozen, already-published
+  batch per staging shard. Compact tail append handles multi-insert batches.
+- [ ] Independent active and frozen generations, durable asynchronous
+  buffering, native background flushing and backpressure.
 - [ ] Online and leveled compaction, reader-aware reclamation and extent
   reuse.
 - [ ] Durable pending secondary B-tree entries, sorted batch application
@@ -119,9 +118,10 @@ flushing are still gated on that validation.
 - [x] Memory-bounded Bloom sizing and membership primitives, two seeded
   filters tested against a common key set, and an isolated cost estimator
   using measured joint false-positive probability.
-- [ ] Filter coverage, rebuild, invalidation and native lookup gating.
-  Adaptive mode switching and integrated performance validation follow
-  once filters can safely reject misses.
+- [x] Native integer equality filtering with transaction-local,
+  writer-excluding coverage, explicit modes and rejection counters.
+- [ ] Concurrent writable coverage, shared registry, live rebuild and
+  adaptive mode switching.
 - [ ] Broader SQL compatibility, scalable row locking, logical decoding
   and integrated comparative benchmarking.
 
@@ -148,3 +148,53 @@ The final assertion build passed all seven existing HybridDB suites,
 the added backup fixture and `check-world`, including 229 core SQL
 and 131 isolation tests. Recovery TAP 013 and 021 passed 28 assertions
 on the same image.
+
+## Independent implementation status
+
+`lsm_stage.c`, `lsm_run.c`, and `lsmam.c` implement the published
+tail cache and batched compact append. `dbcommands.c` invalidates DB
+cache slots before dropping database storage. The cache shares the
+existing staging budget and copies records under the shard lock. It
+cannot acknowledge data before synchronous publication. See
+[cache invariants](docs/shared-tail-cache.md).
+
+`lsm_bloom_scan.c` builds transaction-local coverage from the physical
+B-tree under a writer-excluding relation lock. `nbtree.c` can reject
+an eligible integer equality miss. Native function registration changes
+the catalog version and requires a compatible newly initialized cluster.
+See [SQL usage and limitations](docs/bloom-filters.md). The focused
+benchmark is `/repo/hybriddb/scripts/benchmark-bloom-sql` in the
+same Docker limits as the test command above.
+
+### Next code changes
+
+- Storage lifecycle. Carry locator-specific outcomes through commit,
+  abort, subabort and two-phase state in `access/transam/xact.c` and
+  `twophase.c`. The reservation WAL alone does not prove a prepared
+  publication committed. Reconcile those outcomes in `catalog/storage.c`
+  before enabling physical unlink or locator release.
+- Asynchronous LSM. Separate active and frozen batches from the reusable
+  arenas in `lsm_stage.c`. Add ownership and pin lifetime to the persistent
+  publication path in `lsm_run.c` and `lsm_directory.c`. The current cache
+  cannot keep an unflushed committed row recoverable through a checkpoint.
+- Writable Bloom coverage. Add indexed-key publication and invalidation
+  in the B-tree write path before widening `lsm_bloom_scan.c` beyond its
+  read-only lock. Collect sampled exact outcomes before feeding the cost
+  estimator into a runtime mode controller.
+- Buffered secondary maintenance. Add durable pending-entry WAL and a
+  sorted batch application path at `executor/execIndexing.c` and
+  `access/nbtree`. Native ordered scans currently have no pending stream
+  to merge or deduplicate against the persisted stream.
+- Compatibility and integration. Preserve existing CRUD and transaction
+  coverage. Tuple-lock memory and logical decoding remain unresolved in
+  `lsmam.c` and `access/transam`. Broader compatibility and integrated
+  benchmarking remain open.
+
+The combined build passed the ten HybridDB scripts, assertion-enabled
+`check-world` (229 SQL and 131 isolation tests), and two upstream
+recovery TAP files (28 assertions). Initial integration caught a
+missing locator header and an unaligned staging arena. Both were
+corrected. The cache fixture now uses COPY to put both rows in one
+actual batch. The focused Bloom benchmark charged index scanning and
+filter construction separately, with results in
+[the Bloom documentation](docs/bloom-filters.md).
