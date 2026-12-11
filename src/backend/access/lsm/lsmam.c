@@ -507,6 +507,7 @@ lsm_parallelscan_reinitialize(Relation rel,
  */
 typedef struct LsmLookup
 {
+	LsmDirectoryLookup *directory;
 	LsmRun		run;
 	uint32		block;
 	LsmBlockView view;
@@ -531,18 +532,23 @@ lsm_index_fetch_begin(Relation rel)
 	scan = palloc(sizeof(*scan));
 	scan->base.rel = rel;
 	scan->lookup.run.nblocks = 0;
+	scan->lookup.directory = LsmDirectoryCreateLookup();
 	return &scan->base;
 }
 
 static void
 lsm_index_fetch_reset(IndexFetchTableData *scan)
 {
-	((LsmIndexFetch *) scan)->lookup.run.nblocks = 0;
+	LsmLookup *lookup = &((LsmIndexFetch *) scan)->lookup;
+
+	lookup->run.nblocks = 0;
+	LsmDirectoryResetLookup(lookup->directory);
 }
 
 static void
 lsm_index_fetch_end(IndexFetchTableData *scan)
 {
+	pfree(((LsmIndexFetch *) scan)->lookup.directory);
 	pfree(scan);
 }
 
@@ -594,7 +600,7 @@ lsm_find_record(Relation rel, ItemPointer tid, LsmLookup *lookup, uint64 *key,
 		*key > run->fences[run->nblocks - 1].last)
 	{
 		run->nblocks = 0;
-		if (!LsmRunFind(rel, *key, run, &stats))
+		if (!LsmRunFind(rel, *key, run, &stats, lookup->directory))
 		{
 			/* A failed search can leave a probed manifest in the output. */
 			run->nblocks = 0;
@@ -662,7 +668,7 @@ static bool
 lsm_tuple_fetch_row_version(Relation rel, ItemPointer tid, Snapshot snapshot,
 							TupleTableSlot *slot)
 {
-	LsmLookup	lookup;
+	LsmLookup	lookup = {0};
 
 	lookup.run.nblocks = 0;
 	return lsm_fetch(rel, tid, snapshot, slot, &lookup);
@@ -1163,7 +1169,7 @@ static bool
 lsm_index_vacuum_dead(ItemPointer tid, void *state)
 {
 	LsmVacuumTids *tids = state;
-	LsmLookup	lookup;
+	LsmLookup	lookup = {0};
 	uint64		key;
 	LsmTupleRecord record;
 

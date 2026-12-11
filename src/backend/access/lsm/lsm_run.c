@@ -401,15 +401,18 @@ LsmRunAppendTail(Relation rel, const LsmRun *run, uint64 key,
  * Blank pages from interrupted extension are ignored.
  */
 bool
-LsmRunFind(Relation rel, uint64 key, LsmRun *run, LsmRunLookupStats *stats)
+LsmRunFind(Relation rel, uint64 key, LsmRun *run, LsmRunLookupStats *stats,
+		   LsmDirectoryLookup *cache)
 {
 	const LsmDirectory *directory = LsmDirectoryGet(rel);
-	BlockNumber limit = RelationGetNumberOfBlocks(rel);
 	BlockNumber lo = directory ? directory->suffix_start : 0;
-	BlockNumber hi = limit;
+	BlockNumber hi;
+	BlockNumber limit;
 
 	if (directory && key <= directory->highwater)
-		return LsmDirectoryFind(rel, directory, key, run, stats);
+		return LsmDirectoryFind(rel, directory, key, run, stats, cache);
+	limit = RelationGetNumberOfBlocks(rel);
+	hi = limit;
 
 	while (lo < hi)
 	{

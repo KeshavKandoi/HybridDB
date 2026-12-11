@@ -236,12 +236,74 @@ LsmDirectoryPublish(Relation rel, uint64 previous, uint64 highwater)
 	INJECTION_POINT("lsm-generation-after-root");
 }
 
+struct LsmDirectoryLookup
+{
+	RelFileLocator locator;
+	uint64		generation;
+	uint64		first;
+	uint64		last;
+	BlockNumber block;
+	uint32		count;
+	LsmRun		runs[DIRECTORY_RUNS_PER_PAGE];
+};
+
+LsmDirectoryLookup *
+LsmDirectoryCreateLookup(void)
+{
+	return palloc0(sizeof(LsmDirectoryLookup));
+}
+
+void
+LsmDirectoryResetLookup(LsmDirectoryLookup *cache)
+{
+	cache->count = 0;
+}
+
+static bool
+directory_find_run(Relation rel, const LsmDirectory *directory,
+				   BlockNumber block, const LsmRun *runs, uint32 count,
+				   uint64 key, LsmRun *run)
+{
+	uint32		left = 0;
+	uint32		right = count;
+
+	while (left < right)
+	{
+		uint32		pos = left + (right - left) / 2;
+
+		if (runs[pos].fences[0].first <= key)
+			left = pos + 1;
+		else
+			right = pos;
+	}
+	Assert(left > 0);
+	*run = runs[left - 1];
+	if (run->nblocks == 0 || run->nblocks > LSM_RUN_MAX_BLOCKS ||
+		run->manifest == 0 || run->manifest >= directory->data_end ||
+		run->nblocks >= directory->data_end - run->manifest)
+		directory_corrupt(rel, block);
+	return key <= run->fences[run->nblocks - 1].last;
+}
+
 bool
 LsmDirectoryFind(Relation rel, const LsmDirectory *directory, uint64 key,
-				 LsmRun *run, LsmRunLookupStats *stats)
+				 LsmRun *run, LsmRunLookupStats *stats, LsmDirectoryLookup *cache)
 {
 	BlockNumber lo = directory->data_end;
 	BlockNumber hi = directory->suffix_start;
+
+	/* The scan holds a relation lock that excludes file replacement. */
+	if (cache && cache->count && cache->generation == directory->generation &&
+		RelFileLocatorEquals(cache->locator, rel->rd_locator))
+	{
+		if (key < cache->first)
+			hi = cache->block;
+		else if (key > cache->last)
+			lo = cache->block + 1;
+		else
+			return directory_find_run(rel, directory, cache->block,
+									  cache->runs, cache->count, key, run);
+	}
 
 	while (lo < hi)
 	{
@@ -251,7 +313,8 @@ LsmDirectoryFind(Relation rel, const LsmDirectory *directory, uint64 key,
 		Buffer		buffer = ReadBuffer(rel, mid);
 		const LsmDirectoryPage *header;
 		const LsmRun *runs;
-		bool		found = false;
+		uint64		first;
+		uint64		last;
 
 		stats->probe_pages++;
 		LockBuffer(buffer, BUFFER_LOCK_SHARE);
@@ -259,38 +322,33 @@ LsmDirectoryFind(Relation rel, const LsmDirectory *directory, uint64 key,
 		if (header->generation != directory->generation)
 			directory_corrupt(rel, mid);
 		runs = (const LsmRun *) (header + 1);
-		/* Validate before using the run block count as an array index. */
 		if (runs[count - 1].nblocks == 0 || runs[count - 1].nblocks > LSM_RUN_MAX_BLOCKS)
 			directory_corrupt(rel, mid);
-		if (key < runs[0].fences[0].first)
+		first = runs[0].fences[0].first;
+		last = runs[count - 1].fences[runs[count - 1].nblocks - 1].last;
+		if (key < first)
 			hi = mid;
-		else if (key > runs[count - 1].fences[runs[count - 1].nblocks - 1].last)
+		else if (key > last)
 			lo = mid + 1;
 		else
 		{
-			uint32		left = 0;
-			uint32		right = count;
+			bool found = directory_find_run(rel, directory, mid, runs,
+											count, key, run);
 
-			while (left < right)
+			if (cache)
 			{
-				uint32		pos = left + (right - left) / 2;
-
-				if (runs[pos].fences[0].first <= key)
-					left = pos + 1;
-				else
-					right = pos;
+				cache->locator = rel->rd_locator;
+				cache->generation = directory->generation;
+				cache->first = first;
+				cache->last = last;
+				cache->block = mid;
+				cache->count = count;
+				memcpy(cache->runs, runs, count * sizeof(LsmRun));
 			}
-			*run = runs[left - 1];
-			if (run->nblocks == 0 || run->nblocks > LSM_RUN_MAX_BLOCKS ||
-				run->manifest == 0 || run->manifest >= directory->data_end ||
-				run->nblocks >= directory->data_end - run->manifest)
-				directory_corrupt(rel, mid);
-			found = key <= run->fences[run->nblocks - 1].last;
-			lo = hi;
+			UnlockReleaseBuffer(buffer);
+			return found;
 		}
 		UnlockReleaseBuffer(buffer);
-		if (found)
-			return true;
 	}
 	return false;
 }
