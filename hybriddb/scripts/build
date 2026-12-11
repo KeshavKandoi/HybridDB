@@ -14,16 +14,21 @@ case ${1:-baseline} in
     image=hybriddb-baseline:7b538b9f2c
     ;;
   modified)
-    # Include untracked kernel source and exclude ignored build artifacts.
-    git -C "$root" ls-files -z --cached --others --exclude-standard -- \
-      config src contrib doc configure configure.ac aclocal.m4 GNUmakefile.in \
-      Makefile meson.build meson_options.txt COPYRIGHT |
-      (cd "$root" && tar --null -T - -cf -) | tar -xf - -C "$stage"
+    if [[ -n ${HYBRIDDB_BUILD_REVISION:-} ]]; then
+      git -C "$root" archive "$HYBRIDDB_BUILD_REVISION" | tar -xf - -C "$stage"
+    else
+      # Include untracked kernel source and exclude ignored build artifacts.
+      git -C "$root" ls-files -z --cached --others --exclude-standard -- \
+        config src contrib doc configure configure.ac aclocal.m4 GNUmakefile.in \
+        Makefile meson.build meson_options.txt COPYRIGHT |
+        (cd "$root" && tar --null -T - -cf -) | tar -xf - -C "$stage"
+    fi
     image=hybriddb-modified:local
     if [[ ${HYBRIDDB_ASSERTIONS:-0} == 1 ]]; then
       build_args+=(--build-arg 'PG_CONFIGURE_OPTIONS=--enable-cassert --enable-injection-points')
       image=hybriddb-modified:assert
     fi
+    image=${HYBRIDDB_BUILD_IMAGE:-$image}
     ;;
   *) echo 'Usage: build [baseline|modified]' >&2; exit 2 ;;
 esac
