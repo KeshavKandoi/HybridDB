@@ -21,7 +21,10 @@ Read Committed and Repeatable Read, VACUUM, ANALYZE, and manual
 compaction. See the [storage design](docs/storage.md) and
 [mutation WAL notes](docs/mutation-wal.md). Manual compaction records a
 [durable rewrite reservation](docs/storage-ownership.md) before creating
-replacement storage.
+replacement storage. WAL can reconstruct the reservation during
+physical restore. The [transaction-local Bloom path](docs/bloom-filters.md) supports
+opt-in integer equality scans. The [shared tail cache](docs/shared-tail-cache.md)
+can accelerate index fetches from the most recently published staging batch.
 
 ## Build and run
 
