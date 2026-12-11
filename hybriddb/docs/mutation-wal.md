@@ -1,8 +1,8 @@
-# Phase 9 storage design
+# Compact mutation storage design
 
 ## Mutation WAL
 
-Phase 8 forced an 8 KiB image on every block rewrite. Phase 9 keeps
+Native CRUD forced an 8 KiB image on every block rewrite. Compact mutation keeps
 the page header and uses Generic WAL byte-range deltas for an existing
 run-data page. A retirement changes the tuple header, the record version
 when necessary, and the two checksums. Tuple payloads retain their
@@ -25,9 +25,9 @@ keeps the physical run and its allocated TID fences valid.
 
 ## VACUUM index cleanup
 
-Phase 8 performed a physical lookup for every index entry, including
+Native CRUD performed a physical lookup for every index entry, including
 live entries. With three indexes this repeatedly performed manifest
-or directory searches and run-data verification. Phase 9 records
+or directory searches and run-data verification. Compact mutation records
 surviving logical TIDs in PostgreSQL's radix-tree-backed TidStore
 during the physical scan. The logical TIDs arrive in block and offset
 order. Each B-tree bulk-delete callback checks membership in the same
@@ -58,8 +58,7 @@ checkpoints and replay. It must bind the database and tablespace,
 source and replacement locators and generations, and full creating XID.
 Cleanup needs a protocol that fences locator reuse, coordinates with
 tablespace removal, and durably completes unlink before dropping
-ownership. This phase retains stranded files. No filesystem sweep was
-added.
+ownership. The current implementation retains stranded files.
 
 A registry for a future implementation would reserve ownership before
 file creation and keep the reservation through checkpointing. Recovery

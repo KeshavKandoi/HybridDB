@@ -127,7 +127,10 @@ block's directory then binary-searches the key. This takes logarithmic
 manifest probes on ordinary append histories, plus probes to skip any
 zero-filled extension gaps. An index fetch retains one manifest and one
 validated block image, with no retained buffer pin. Adjacent TIDs within
-the cached fences reuse them in either scan direction. Each fetch still
+the cached fences reuse them in either scan direction. Each index scan
+also caches the last validated immutable directory page for additional
+run lookups. The cache matches physical locator and generation, uses no
+buffer pins, and is reset at rescan. Each fetch still
 interprets the tuple using its current snapshot. Index reset invalidates
 the cache, and scan end frees it. Non-MVCC probes and probes in a
 transaction with an assigned XID refresh the cached data block so they
@@ -224,7 +227,7 @@ LSM writes and vacuum require `wal_level=replica`.
 ## Compact WAL-logged tail pages
 
 `SET lsm.compact_inserts = on` opts a session into compact single-record
-publication. The default uses the Phase 5 synchronous run path. If the
+publication. The default uses the synchronous run path. If the
 last run has one data block with sufficient space, a writer extends
 its sorted directory and fence in place. Full tails, multi-block runs
 and multi-record batches use ordinary run publication. Both modes use
