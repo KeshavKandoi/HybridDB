@@ -25,7 +25,10 @@ extern const LsmDirectory *LsmDirectoryGet(Relation rel);
 extern void LsmDirectoryForget(Relation rel);
 extern void LsmDirectoryReserve(Relation rel);
 extern void LsmDirectoryPublish(Relation rel, uint64 previous, uint64 highwater);
+extern LsmDirectoryLookup *LsmDirectoryCreateLookup(void);
+extern void LsmDirectoryResetLookup(LsmDirectoryLookup *cache);
 extern bool LsmDirectoryFind(Relation rel, const LsmDirectory *directory,
-							 uint64 key, LsmRun *run, LsmRunLookupStats *stats);
+							 uint64 key, LsmRun *run, LsmRunLookupStats *stats,
+							 LsmDirectoryLookup *cache);
 
 #endif

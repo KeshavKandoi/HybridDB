@@ -45,8 +45,10 @@ typedef struct LsmRunLookupStats
 	uint32		manifests;
 } LsmRunLookupStats;
 
+typedef struct LsmDirectoryLookup LsmDirectoryLookup;
+
 extern bool LsmRunFind(Relation rel, uint64 key, LsmRun *run,
-					  LsmRunLookupStats *stats);
+					  LsmRunLookupStats *stats, LsmDirectoryLookup *cache);
 extern bool LsmRunNext(Relation rel, BlockNumber limit, BlockNumber *next,
 					  LsmRun *run);
 extern bool LsmRunNextLive(Relation rel, BlockNumber limit, BlockNumber *next,
