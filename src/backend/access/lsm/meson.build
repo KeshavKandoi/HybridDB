@@ -1,1 +1,1 @@
-backend_sources += files('lsm_block.c', 'lsm_directory.c', 'lsm_memtable.c', 'lsm_run.c', 'lsm_stage.c', 'lsmam.c')
+backend_sources += files('lsm_block.c', 'lsm_bloom.c', 'lsm_directory.c', 'lsm_memtable.c', 'lsm_run.c', 'lsm_stage.c', 'lsmam.c')
