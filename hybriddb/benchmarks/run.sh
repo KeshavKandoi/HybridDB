@@ -86,12 +86,12 @@ for workload in "${workloads[@]}"; do
         mixed90) scripts=(-f "$base/read.sql@9" -f "$base/update.sql@1") ;;
         mixed50) scripts=(-f "$base/read.sql@1" -f "$base/update.sql@1") ;;
         mixed10) scripts=(-f "$base/read.sql@1" -f "$base/update.sql@9") ;;
-        read-insert|insert)
+        read-insert|insert|insert-bulk)
             "${sql[@]}" -c "SELECT setval('insert_ids', GREATEST($rows, (SELECT max(id) FROM users)) + 1, false)"
             if [ "$workload" = read-insert ]; then
                 scripts=(-f "$base/read.sql@9" -f "$base/insert.sql@1")
             else
-                scripts=(-f "$base/insert.sql")
+                scripts=(-f "$base/$workload.sql")
             fi
             ;;
         insert-random|insert-random-disjoint)
@@ -155,7 +155,7 @@ if [ "${HYBRIDDB_MEASURE_MAINTENANCE:-0}" = 1 ]; then
     printf 'Before maintenance table_bytes|index_bytes|estimated_live|estimated_dead\n'
     sample_maintenance
     printf 'VACUUM time\n'
-    time "${sql[@]}" -c 'VACUUM (ANALYZE) users'
+    time "${sql[@]}" -c 'VACUUM (VERBOSE, ANALYZE) users'
     printf 'After VACUUM table_bytes|index_bytes|estimated_live|estimated_dead\n'
     sample_maintenance
     if [ "$am" = lsm ]; then

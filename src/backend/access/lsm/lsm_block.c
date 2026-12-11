@@ -159,6 +159,15 @@ LsmBlockSeal(LsmBlockBuilder *builder)
 	builder->sealed = true;
 }
 
+/* Refresh the checksum after a fixed-size edit to a validated block. */
+void
+LsmBlockRefreshChecksum(void *buffer, uint32 size)
+{
+	char *bytes = buffer;
+
+	lsm_write_uint32(bytes + LSM_BLOCK_CRC_OFFSET, lsm_block_crc(bytes, size));
+}
+
 bool
 LsmBlockOpen(LsmBlockView *view, const void *buffer, uint32 size)
 {

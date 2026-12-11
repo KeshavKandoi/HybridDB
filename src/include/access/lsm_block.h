@@ -44,6 +44,7 @@ extern LsmBlockAppendResult LsmBlockAppend(LsmBlockBuilder *builder,
 										  uint64 key, const void *data,
 										  uint32 length);
 extern void LsmBlockSeal(LsmBlockBuilder *builder);
+extern void LsmBlockRefreshChecksum(void *buffer, uint32 size);
 extern bool LsmBlockOpen(LsmBlockView *view, const void *bytes, uint32 size);
 /* Returns view->count when there is no key at or above the target. */
 extern uint32 LsmBlockLowerBound(const LsmBlockView *view, uint64 key);
