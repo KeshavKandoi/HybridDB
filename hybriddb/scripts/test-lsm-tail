@@ -135,7 +135,7 @@ DO $$
 DECLARE
     i int;
 BEGIN
-    FOR i IN SELECT n FROM generate_series(1, 1000) n ORDER BY md5('phase6-' || n) LOOP
+    FOR i IN SELECT n FROM generate_series(1, 1000) n ORDER BY md5('insertion-wal-' || n) LOOP
         BEGIN
             INSERT INTO packed_rows VALUES (i, repeat(md5(i::text), 2));
             INSERT INTO heap_rows VALUES (i, repeat(md5(i::text), 2));
@@ -189,7 +189,7 @@ INSERT INTO packed_rows
 SET lsm.compact_inserts = off;
 INSERT INTO reference_rows
     SELECT i, md5(i::text) FROM generate_series(1,1000) i;
-SELECT pg_relation_size('reference_rows') AS phase5_bytes,
+SELECT pg_relation_size('reference_rows') AS synchronous_run_bytes,
        pg_relation_size('packed_rows') AS compact_bytes;
 SQL
 check t "SELECT pg_relation_size('packed_rows') < pg_relation_size('reference_rows')"

@@ -49,6 +49,7 @@ start
 sql <<'SQL'
 CREATE TABLE generation_rows (id int PRIMARY KEY, payload text NOT NULL) USING lsm;
 CREATE UNIQUE INDEX generation_payload ON generation_rows (payload);
+CREATE INDEX generation_group ON generation_rows ((id % 19));
 CREATE TABLE heap_rows (LIKE generation_rows INCLUDING ALL) USING heap;
 CREATE TABLE wal_barrier (payload text) USING heap;
 INSERT INTO heap_rows
@@ -110,6 +111,17 @@ PGOPTIONS='-c enable_seqscan=off' check 12345 "SELECT id FROM generation_rows WH
 PGOPTIONS='-c enable_seqscan=off -c client_min_messages=debug2' \
     sql -Atc 'SELECT id FROM generation_rows WHERE id = 12345' >"$scratch/directory.log" 2>&1
 grep -Eq 'LSM lookup: [1-9][0-9]* probe pages, 0 manifests, 1 data blocks, 1 records' "$scratch/directory.log"
+sql -Atc 'SELECT id FROM heap_rows WHERE id % 19 = 5' | sort >"$scratch/group.expected"
+PGOPTIONS='-c enable_seqscan=off' sql -Atc \
+    'EXPLAIN SELECT id FROM generation_rows WHERE id % 19 = 5' |
+    grep 'Index Scan using generation_group'
+PGOPTIONS='-c enable_seqscan=off -c client_min_messages=debug2' \
+    sql -Atc 'SELECT id FROM generation_rows WHERE id % 19 = 5' \
+    2>"$scratch/group.log" | sort >"$scratch/group.actual"
+diff "$scratch/group.expected" "$scratch/group.actual"
+awk '/LSM lookup:/ { probes += $4; records += $12 }
+     END { printf "Duplicate-key scan: %d directory probes for %d records\n", probes, records
+           exit (records < 1000 || probes == 0 || probes > 40) }' "$scratch/group.log"
 PGOPTIONS='-c enable_seqscan=off' sql -c "EXPLAIN (ANALYZE, BUFFERS)
     SELECT id FROM generation_rows WHERE id BETWEEN 12000 AND 12100 ORDER BY id DESC"
 compact_size=$(sql -Atc "SELECT pg_relation_size('generation_rows')")
