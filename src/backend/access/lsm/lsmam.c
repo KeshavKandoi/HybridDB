@@ -449,6 +449,7 @@ lsm_relation_set_new_filelocator(Relation rel, const RelFileLocator *locator,
 		lsm_unsupported("Temporary and unlogged relations");
 	*freeze_xid = RecentXmin;
 	*minmulti = GetOldestMultiXactId();
+	LsmStageInvalidate(*locator);
 	storage = RelationCreateStorage(*locator, persistence, true);
 	smgrclose(storage);
 }
@@ -456,6 +457,7 @@ lsm_relation_set_new_filelocator(Relation rel, const RelFileLocator *locator,
 static void
 lsm_relation_nontransactional_truncate(Relation rel)
 {
+	LsmStageInvalidate(rel->rd_locator);
 	RelationTruncate(rel, 0);
 	LsmDirectoryForget(rel);
 }
@@ -644,6 +646,7 @@ lsm_fetch(Relation rel, ItemPointer tid, Snapshot snapshot,
 	uint64		key;
 	LsmTupleRecord record;
 	const void *data;
+	uint32		len;
 
 	lsm_check_isolation();
 	ExecClearTuple(slot);
@@ -657,7 +660,17 @@ lsm_fetch(Relation rel, ItemPointer tid, Snapshot snapshot,
 	if ((!IsMVCCSnapshot(snapshot) ||
 		 TransactionIdIsValid(GetTopTransactionIdIfAny())) && lookup->run.nblocks != 0)
 		lookup->block = lookup->run.nblocks;
-	data = lsm_find_record(rel, tid, lookup, &key, &record);
+	if (lsm_shared_tail_cache && lsm_decode_tid(tid, &key) &&
+		LsmStageRead(rel, key, lookup->bytes, sizeof(lookup->bytes), &len))
+	{
+		/* The cache copy replaced the scan's private run-block image. */
+		lookup->block = lookup->run.nblocks;
+		data = lookup->bytes;
+		lsm_read_record(data, len, &record);
+		elog(DEBUG2, "LSM shared tail cache hit");
+	}
+	else
+		data = lsm_find_record(rel, tid, lookup, &key, &record);
 	if (!data || !lsm_version_visible(data, &record, snapshot))
 		return false;
 	lsm_store_record(rel, key, data, &record, slot);
@@ -1240,6 +1253,7 @@ lsm_relation_vacuum(Relation rel, struct VacuumParams *params,
 		return;
 	}
 
+	LsmStageInvalidate(rel->rd_locator);
 	INSTR_TIME_SET_CURRENT(started);
 	vacuum_get_cutoffs(rel, params, &cutoffs);
 	indexes = RelationGetIndexList(rel);

@@ -23,6 +23,7 @@
 #include <unistd.h>
 #include <sys/stat.h>
 
+#include "access/lsm_stage.h"
 #include "access/genam.h"
 #include "access/heapam.h"
 #include "access/htup_details.h"
@@ -1787,6 +1788,8 @@ dropdb(const char *dbname, bool missing_ok, bool force)
 	 * Remove shared dependency references for the database.
 	 */
 	dropDatabaseDependencies(db_id);
+
+	LsmStageInvalidateDatabase(db_id);
 
 	/*
 	 * Tell the cumulative stats system to forget it immediately, too.

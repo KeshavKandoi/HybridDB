@@ -791,11 +791,22 @@ struct config_bool ConfigureNamesBool[] =
 {
 	{
 		{"lsm.compact_inserts", PGC_USERSET, DEVELOPER_OPTIONS,
-			gettext_noop("Appends single LSM inserts to WAL-protected tail pages."),
+			gettext_noop("Appends LSM inserts to WAL-protected tail pages."),
 			NULL,
 			GUC_NOT_IN_SAMPLE
 		},
 		&lsm_compact_inserts,
+		false,
+		NULL, NULL, NULL
+	},
+
+	{
+		{"lsm.shared_tail_cache", PGC_USERSET, DEVELOPER_OPTIONS,
+			gettext_noop("Caches the most recently published LSM batch in each staging shard."),
+			NULL,
+			GUC_NOT_IN_SAMPLE
+		},
+		&lsm_shared_tail_cache,
 		false,
 		NULL, NULL, NULL
 	},

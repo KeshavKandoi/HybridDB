@@ -333,65 +333,76 @@ LsmRunLastKey(Relation rel, LsmRun *run)
 }
 
 /*
- * Append to the most recent single-block run while the caller holds the
- * LSM writer lock. Existing records and their offsets do not change.
- *
- * The data and fence changes share one WAL record. Generic WAL handles
- * checkpoint FPIs, WAL-before-data and replay at the pages' LSNs.
+ * Append a sorted prefix under the LSM writer lock. The existing data
+ * offsets stay fixed, and the last data page and fence share one WAL record.
  */
-bool
-LsmRunAppendTail(Relation rel, const LsmRun *run, uint64 key,
-				 const void *data, uint32 len)
+const LsmMemTableEntry *
+LsmRunAppendTail(Relation rel, const LsmRun *run, const LsmMemTable *table,
+				 const LsmMemTableEntry *entry)
 {
+	const LsmMemTableEntry *first = entry;
 	GenericXLogState *state;
 	Buffer		manifest_buffer;
 	Buffer		data_buffer;
 	LsmRunPageHeader *header;
 	LsmRunManifest *manifest;
 	LsmBlockBuilder builder;
-	LsmBlockAppendResult result;
+	uint32		ordinal;
+	uint64		last;
 
-	if (run->nblocks != 1)
-		return false;
-
+	if (run->nblocks == 0)
+		return entry;
+	ordinal = run->nblocks;
+	last = run->fences[ordinal - 1].last;
 	manifest_buffer = ReadBuffer(rel, run->manifest);
 	LockBuffer(manifest_buffer, BUFFER_LOCK_EXCLUSIVE);
 	lsm_run_check_page(rel, manifest_buffer, run->manifest, 0);
-	data_buffer = ReadBuffer(rel, run->manifest + 1);
+	data_buffer = ReadBuffer(rel, run->manifest + ordinal);
 	LockBuffer(data_buffer, BUFFER_LOCK_EXCLUSIVE);
-	lsm_run_check_page(rel, data_buffer, run->manifest, 1);
+	lsm_run_check_page(rel, data_buffer, run->manifest, ordinal);
 
 	state = GenericXLogStart(rel);
 	header = lsm_run_header(GenericXLogRegisterBuffer(state, data_buffer, 0));
 	if (!LsmBlockResume(&builder, header + 1, LSM_RUN_BLOCK_BYTES))
-		lsm_run_corrupt(rel, run->manifest + 1);
-	result = LsmBlockAppend(&builder, key, data, len);
-	if (result == LSM_BLOCK_FULL)
+		lsm_run_corrupt(rel, run->manifest + ordinal);
+
+	while (entry)
 	{
-		GenericXLogAbort(state);
-		UnlockReleaseBuffer(data_buffer);
-		UnlockReleaseBuffer(manifest_buffer);
-		return false;
+		uint64		key;
+		uint32		len;
+		const void *data = LsmMemTableEntryData(entry, &key, &len);
+		LsmBlockAppendResult result;
+
+		if (key <= last)
+			elog(ERROR, "invalid LSM tail append order");
+		result = LsmBlockAppend(&builder, key, data, len);
+		if (result == LSM_BLOCK_FULL)
+			break;
+		if (result != LSM_BLOCK_APPENDED)
+			elog(ERROR, "could not append LSM tail record");
+		last = key;
+		entry = LsmMemTableNext(table, entry);
 	}
-	if (result != LSM_BLOCK_APPENDED)
-		elog(ERROR, "could not append LSM tail record");
-	LsmBlockSeal(&builder);
-	header->crc = lsm_run_crc(header);
 
-	header = lsm_run_header(GenericXLogRegisterBuffer(state, manifest_buffer, 0));
-	manifest = (LsmRunManifest *) (header + 1);
-	if (manifest->nblocks != 1 ||
-		manifest->fences[0].last != run->fences[0].last ||
-		key <= manifest->fences[0].last)
-		lsm_run_corrupt(rel, run->manifest);
-	manifest->fences[0].last = key;
-	header->crc = lsm_run_crc(header);
-
-	GenericXLogFinish(state);
-	INJECTION_POINT("lsm-run-after-wal");
+	if (entry == first)
+		GenericXLogAbort(state);
+	else
+	{
+		LsmBlockSeal(&builder);
+		header->crc = lsm_run_crc(header);
+		header = lsm_run_header(GenericXLogRegisterBuffer(state, manifest_buffer, 0));
+		manifest = (LsmRunManifest *) (header + 1);
+		if (manifest->nblocks != ordinal ||
+			manifest->fences[ordinal - 1].last != run->fences[ordinal - 1].last)
+			lsm_run_corrupt(rel, run->manifest);
+		manifest->fences[ordinal - 1].last = last;
+		header->crc = lsm_run_crc(header);
+		GenericXLogFinish(state);
+		INJECTION_POINT("lsm-run-after-wal");
+	}
 	UnlockReleaseBuffer(data_buffer);
 	UnlockReleaseBuffer(manifest_buffer);
-	return true;
+	return entry;
 }
 
 /*

@@ -19,6 +19,7 @@
 #include "postgres.h"
 
 #include "access/nbtree.h"
+#include "access/lsm_bloom_scan.h"
 #include "access/relscan.h"
 #include "access/xloginsert.h"
 #include "commands/progress.h"
@@ -220,7 +221,11 @@ btgettuple(IndexScanDesc scan, ScanDirection dir)
 		 * _bt_first() to get the first item in the scan.
 		 */
 		if (!BTScanPosIsValid(so->currPos))
+		{
+			if (LsmBloomRejectScan(scan))
+				return false;
 			res = _bt_first(scan, dir);
+		}
 		else
 		{
 			/*
