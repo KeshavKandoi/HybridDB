@@ -15,6 +15,8 @@
 #define STORAGE_XLOG_H
 
 #include "access/xlogreader.h"
+#include "access/transam.h"
+#include "port/pg_crc32c.h"
 #include "lib/stringinfo.h"
 #include "storage/block.h"
 #include "storage/relfilelocator.h"
@@ -29,6 +31,21 @@
 /* XLOG gives us high 4 bits */
 #define XLOG_SMGR_CREATE	0x10
 #define XLOG_SMGR_TRUNCATE	0x20
+#define XLOG_SMGR_REWRITE_RESERVE 0x30
+#define REWRITE_OWNERSHIP_VERSION 1
+
+typedef struct RewriteOwnership
+{
+	uint32		version;
+	Oid			relation;
+	RelFileLocator source;
+	RelFileLocator replacement;
+	uint64		source_generation;
+	uint64		replacement_generation;
+	FullTransactionId creator;
+	FullTransactionId top_creator;
+	pg_crc32c	crc;
+} RewriteOwnership;
 
 typedef struct xl_smgr_create
 {
