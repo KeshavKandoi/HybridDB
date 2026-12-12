@@ -98,7 +98,6 @@ check_error "INSERT INTO users VALUES (1, 'dup', 'unused')" 'duplicate key value
 check_error "INSERT INTO users VALUES (10001, 'dup', '1@example.test')" 'duplicate key value'
 check_error 'CREATE INDEX CONCURRENTLY bad_idx ON users (name)' 'require non-concurrent B-tree'
 check_error 'CREATE INDEX bad_hash ON users USING hash (name)' 'require non-concurrent B-tree'
-check_error "INSERT INTO users VALUES (10001, 'x', 'x') ON CONFLICT DO NOTHING" 'ON CONFLICT is not supported'
 check_error 'VACUUM FULL users' 'Relation rewrites is not supported'
 
 for query in     'SELECT * FROM users WHERE id = 4200'     "SELECT * FROM users WHERE email = '4200@example.test'"     "SELECT * FROM users WHERE name = 'name-1' LIMIT 1"     'SELECT id FROM users WHERE id BETWEEN 4100 AND 4200 ORDER BY id DESC'; do

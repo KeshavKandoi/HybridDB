@@ -1,0 +1,97 @@
+#!/usr/bin/env bash
+set -euo pipefail
+scratch=$(mktemp -d)
+export PGDATA="$scratch/data" PGHOST="$scratch"
+cleanup() {
+    local status=$?
+    pg_ctl -w -m immediate stop >/dev/null 2>&1 || true
+    if [ "$status" -ne 0 ]; then
+        for log in "$scratch"/*.log; do tail -50 "$log" >&2; done
+    fi
+    rm -rf -- "$scratch"
+}
+trap cleanup EXIT
+initdb --no-sync --data-checksums --locale=C -A trust >/dev/null
+start() {
+    pg_ctl -w -l "$scratch/server.log" \
+        -o "-k $PGHOST -c listen_addresses='' -c lsm.shared_tail_cache=on" start >/dev/null
+}
+sql() { psql -X -v ON_ERROR_STOP=1 -d postgres "$@"; }
+wait_event() {
+    local app=$1 event=$2
+    for attempt in {1..200}; do
+        if [ "$(sql -Atc "SELECT EXISTS (SELECT FROM pg_stat_activity WHERE application_name='$app' AND wait_event='$event')")" = t ]; then return 0; fi
+        sleep 0.025
+    done
+    echo "Timed out waiting for $app at $event" >&2
+    return 1
+}
+start
+sql -c 'CREATE TABLE lsm_rows (id int PRIMARY KEY, value text UNIQUE) USING lsm' \
+    -c 'CREATE TABLE heap_rows (LIKE lsm_rows INCLUDING ALL) USING heap' \
+    -c 'CREATE TABLE wal_barrier (i int)'
+for target in heap_rows lsm_rows; do
+    sql -At >"$scratch/$target" <<SQL
+INSERT INTO $target VALUES (1,'original') ON CONFLICT DO NOTHING RETURNING *;
+INSERT INTO $target VALUES (1,'ignored') ON CONFLICT DO NOTHING RETURNING *;
+INSERT INTO $target VALUES (1,'replacement') ON CONFLICT (id) DO UPDATE SET value=excluded.value RETURNING *;
+INSERT INTO $target VALUES (2,'replacement') ON CONFLICT (value) DO UPDATE SET id=excluded.id RETURNING *;
+BEGIN;
+SAVEPOINT undo;
+INSERT INTO $target VALUES (2,'rolled back') ON CONFLICT (id) DO UPDATE SET value=excluded.value;
+ROLLBACK TO undo;
+COMMIT;
+SELECT * FROM $target ORDER BY id;
+SQL
+done
+diff "$scratch/heap_rows" "$scratch/lsm_rows"
+
+if pg_config --configure | grep -q -- '--enable-injection-points'; then
+    sql -c 'CREATE EXTENSION injection_points'
+    sql -c "SELECT injection_points_attach('lsm-after-speculative-insert','wait')"
+    PGAPPNAME=loser sql -c "INSERT INTO lsm_rows VALUES (3,'loser') ON CONFLICT DO NOTHING" >"$scratch/loser.log" 2>&1 &
+    loser=$!
+    wait_event loser lsm-after-speculative-insert
+    sql -c "INSERT INTO lsm_rows VALUES (3,'winner')"
+    sql -c "SELECT injection_points_wakeup('lsm-after-speculative-insert')"
+    wait "$loser"
+    grep -qx 'INSERT 0 0' "$scratch/loser.log"
+    sql -c "SELECT injection_points_detach('lsm-after-speculative-insert')"
+
+    sql -c "SELECT injection_points_attach('lsm-before-speculative-completion','wait')"
+    PGAPPNAME=speculator sql -c "INSERT INTO lsm_rows VALUES (4,'interrupted') ON CONFLICT DO NOTHING" >"$scratch/speculator.log" 2>&1 &
+    speculator=$!
+    wait_event speculator lsm-before-speculative-completion
+    PGAPPNAME=waiter sql -c "INSERT INTO lsm_rows VALUES (4,'waiting')" >"$scratch/waiter.log" 2>&1 &
+    waiter=$!
+    wait_event waiter spectoken
+    sql -c 'INSERT INTO wal_barrier VALUES (1)'
+    pg_ctl -w -m immediate stop >/dev/null
+    if wait "$speculator" || wait "$waiter"; then exit 1; fi
+    start
+    test "$(sql -Atc 'SELECT count(*) FROM lsm_rows WHERE id=4')" = 0
+    sql -c "INSERT INTO lsm_rows VALUES (4,'recovered') ON CONFLICT DO NOTHING"
+
+    sql -c "SELECT injection_points_attach('lsm-before-speculative-completion','wait')" \
+        -c "SELECT injection_points_attach('lsm-after-speculative-read','wait')"
+    PGAPPNAME=publisher sql -c "INSERT INTO lsm_rows VALUES (5,'published') ON CONFLICT DO NOTHING" >"$scratch/publisher.log" 2>&1 &
+    publisher=$!
+    wait_event publisher lsm-before-speculative-completion
+    PGAPPNAME=competitor sql -c "INSERT INTO lsm_rows VALUES (5,'duplicate')" >"$scratch/competitor.log" 2>&1 &
+    competitor=$!
+    wait_event competitor lsm-after-speculative-read
+    sql -c "SELECT injection_points_wakeup('lsm-before-speculative-completion')"
+    wait "$publisher"
+    sql -c "SELECT injection_points_wakeup('lsm-after-speculative-read')"
+    if wait "$competitor"; then
+        echo 'Expected unique violation after speculative copy became stale' >&2
+        exit 1
+    fi
+    grep -q 'duplicate key' "$scratch/competitor.log"
+    sql -c "SELECT injection_points_detach('lsm-after-speculative-read')" \
+        -c "SELECT injection_points_detach('lsm-before-speculative-completion')"
+fi
+sql -c 'VACUUM (FREEZE, ANALYZE) lsm_rows' -c "SELECT lsm_compact('lsm_rows')"
+test "$(sql -Atc "SELECT value FROM lsm_rows WHERE id=2")" = replacement
+test "$(sql -Atc "SELECT count(*) FROM lsm_rows WHERE value IN ('loser','interrupted')")" = 0
+echo 'ON CONFLICT, speculative cancellation, token waiting and recovery passed'

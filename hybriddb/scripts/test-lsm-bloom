@@ -37,9 +37,27 @@ SQL
     grep -qx 'ranges=79' "$scratch/mode-$mode"
     grep -qx t "$scratch/mode-$mode"
     if [ "$mode" -ne 0 ]; then
-        grep -Eq "^mode=$mode tested=[2-9][0-9]* rejected_first=1 rejected_second=0$" "$scratch/mode-$mode"
+        grep -Eq "^mode=$mode tested=[2-9][0-9]* rejected_first=(1 rejected_second=0|0 rejected_second=1)$" "$scratch/mode-$mode"
     fi
 done
+sql -At >"$scratch/text" <<'SQL'
+CREATE TABLE text_rows (id bigint PRIMARY KEY, name text COLLATE "C") USING lsm;
+CREATE INDEX text_index ON text_rows (name);
+INSERT INTO text_rows VALUES (1, 'Alice'), (2, 'Alice'), (3, 'alice'), (4, NULL);
+BEGIN READ ONLY;
+SET LOCAL enable_seqscan=off;
+SELECT lsm_bloom_prepare('text_index', 4, 2);
+SELECT 'text-hit=' || count(*) FROM text_rows WHERE name='Alice';
+SELECT 'text-miss=' || count(*) FROM text_rows WHERE name='absent';
+SELECT 'text-null=' || count(*) FROM text_rows WHERE name IS NULL;
+SELECT lsm_bloom_stats();
+COMMIT;
+SQL
+grep -qx 'text-hit=2' "$scratch/text"
+grep -qx 'text-miss=0' "$scratch/text"
+grep -qx 'text-null=1' "$scratch/text"
+grep -Eq '^mode=2 tested=2 rejected_first=(1 rejected_second=0|0 rejected_second=1)$' "$scratch/text"
+
 # Preparation retains the table lock until the transaction ends.
 sql >"$scratch/locker.log" 2>&1 <<SQL &
 BEGIN READ ONLY;

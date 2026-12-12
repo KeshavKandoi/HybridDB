@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+set -euo pipefail
+scratch=$(mktemp -d)
+export PGDATA="$scratch/data" PGHOST="$scratch"
+cleanup() {
+    local status=$?
+    pg_ctl -w -m immediate stop >/dev/null 2>&1 || true
+    if [ "$status" -ne 0 ]; then tail -70 "$scratch/server.log" >&2 || true; fi
+    rm -rf -- "$scratch"
+}
+trap cleanup EXIT
+initdb --no-sync --data-checksums --locale=C -A trust >/dev/null
+start() { pg_ctl -w -l "$scratch/server.log" -o "-k $PGHOST -c listen_addresses=''" start >/dev/null; }
+sql() { psql -X -v ON_ERROR_STOP=1 -d postgres "$@"; }
+start
+sql <<'SQL'
+CREATE TABLE source_rows (id int, value text);
+INSERT INTO source_rows VALUES (1,'new'),(2,'remove'),(4,'inserted');
+CREATE TABLE lsm_rows (id int PRIMARY KEY, value text UNIQUE) USING lsm;
+CREATE TABLE heap_rows (LIKE lsm_rows INCLUDING ALL);
+INSERT INTO lsm_rows VALUES (1,'old'),(2,'old two'),(3,'unmatched');
+INSERT INTO heap_rows SELECT * FROM lsm_rows;
+SQL
+for target in heap_rows lsm_rows; do
+    sql -At >"$scratch/$target" <<SQL
+MERGE INTO $target t USING source_rows s ON t.id=s.id
+WHEN MATCHED AND s.value='remove' THEN DELETE
+WHEN MATCHED THEN UPDATE SET value=s.value
+WHEN NOT MATCHED BY TARGET THEN INSERT VALUES(s.id,s.value)
+WHEN NOT MATCHED BY SOURCE THEN DO NOTHING;
+SELECT * FROM $target ORDER BY id;
+BEGIN;
+MERGE INTO $target t USING source_rows s ON t.id=s.id
+WHEN MATCHED THEN DELETE
+WHEN NOT MATCHED BY SOURCE THEN UPDATE SET value='rolled back';
+ROLLBACK;
+SELECT * FROM $target ORDER BY id;
+SQL
+done
+diff "$scratch/heap_rows" "$scratch/lsm_rows"
+pg_ctl -w -m immediate stop >/dev/null
+start
+sql -Atc 'SELECT * FROM lsm_rows ORDER BY id' >"$scratch/recovered"
+sql -Atc 'SELECT * FROM heap_rows ORDER BY id' | diff - "$scratch/recovered"
+test "$(PGOPTIONS='-c enable_seqscan=off' sql -Atc "SELECT id FROM lsm_rows WHERE value='new'")" = 1
+echo 'MERGE insert, update, delete, rollback and indexed recovery matched heap'

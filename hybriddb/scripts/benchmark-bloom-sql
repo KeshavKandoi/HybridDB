@@ -10,12 +10,34 @@ trap cleanup EXIT
 initdb --no-sync --locale=C -A trust >/dev/null
 pg_ctl -w -l "$scratch/server.log" -o "-k $PGHOST -c listen_addresses=''" start >/dev/null
 sql() { psql -X -v ON_ERROR_STOP=1 -d postgres "$@"; }
-sql <<'SQL'
-CREATE TABLE indexed_rows (id bigint PRIMARY KEY) USING lsm;
-INSERT INTO indexed_rows SELECT n FROM generate_series(1,100000) n;
-SELECT lsm_compact('indexed_rows');
-VACUUM ANALYZE indexed_rows;
-SQL
+rows=${BLOOM_BENCH_ROWS:-1000000}
+[[ "$rows" =~ ^[1-9][0-9]*$ ]]
+workload=${BLOOM_BENCH_KEY:-id}
+case "$workload" in
+    id)
+        index=indexed_rows_pkey
+        distinct=$rows
+        lookup="id = CASE WHEN i % 10 = 0 THEN i::bigint ELSE -i::bigint END"
+        ;;
+    name)
+        index=indexed_rows_name
+        distinct=1000
+        lookup="name = CASE WHEN i % 10 = 0 THEN 'name-' || (i % 1000) ELSE 'missing-' || i END"
+        ;;
+    email)
+        index=indexed_rows_email_key
+        distinct=$rows
+        lookup="email = CASE WHEN i % 10 = 0 THEN 'user-' || i || '@example.test' ELSE 'missing-' || i END"
+        ;;
+    *) exit 2 ;;
+esac
+sql -c 'CREATE TABLE indexed_rows (
+    id bigint PRIMARY KEY, name text COLLATE "C", email text COLLATE "C" UNIQUE
+) USING lsm' -c 'CREATE INDEX indexed_rows_name ON indexed_rows(name)'
+sql -c "COPY (SELECT n, 'name-' || (n % 1000), 'user-' || n || '@example.test'
+             FROM generate_series(1,$rows) n) TO STDOUT" |
+    sql -c 'COPY indexed_rows FROM STDIN'
+sql -c "SELECT lsm_compact('indexed_rows')" -c 'VACUUM ANALYZE indexed_rows'
 for repetition in 1 2 3; do
     for mode in 0 1 2; do
         echo "Repetition $repetition mode $mode"
@@ -23,16 +45,16 @@ for repetition in 1 2 3; do
 BEGIN READ ONLY;
 SET LOCAL enable_seqscan = off;
 \timing on
-SELECT lsm_bloom_prepare('indexed_rows_pkey', 100000, $mode);
+SELECT lsm_bloom_prepare('$index', $distinct, $mode);
 DO \$\$
 DECLARE
     hits int := 0;
 BEGIN
-    FOR i IN 1..100000 LOOP
-        PERFORM id FROM indexed_rows WHERE id = CASE WHEN i % 10 = 0 THEN i::bigint ELSE -i::bigint END;
+    FOR i IN 1..LEAST(100000, $rows) LOOP
+        PERFORM 1 FROM indexed_rows WHERE $lookup LIMIT 1;
         IF FOUND THEN hits := hits + 1; END IF;
     END LOOP;
-    IF hits <> 10000 THEN RAISE EXCEPTION 'unexpected hit count: %', hits; END IF;
+    IF hits <> LEAST(100000, $rows) / 10 THEN RAISE EXCEPTION 'unexpected hit count: %', hits; END IF;
 END
 \$\$;
 SELECT lsm_bloom_stats();
