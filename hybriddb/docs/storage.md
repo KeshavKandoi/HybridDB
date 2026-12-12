@@ -187,6 +187,21 @@ Locks are heavyweight and visible as `lsmrow` in `pg_locks`. Bulk
 updates and deletes can exhaust shared lock memory because each locked
 row uses a lock-table entry through transaction end.
 
+## MERGE and speculative insertion
+
+MERGE uses the ordinary LSM insert, update and delete callbacks and
+native B-tree maintenance. ON CONFLICT uses PostgreSQL's speculative
+insertion lock and an LSM tuple whose serialized header initially
+carries the token. Ordinary snapshots skip unresolved speculative
+tuples. SnapshotDirty exposes the token to the B-tree uniqueness
+check while the inserting transaction is active.
+
+Completion WAL-logs a block edit before the executor wakes waiters.
+Success restores the ordinary self-link. Cancellation changes the
+record version to a tombstone that no SQL snapshot can see, even
+if the inserting transaction later commits. VACUUM and compaction
+discard those canceled attempts without reusing logical TIDs.
+
 ## Vacuum and ANALYZE
 
 VACUUM conditionally acquires an exclusive relation lock and skips busy
@@ -213,8 +228,7 @@ return file space to the operating system.
 ## Remaining storage contracts
 
 Concurrent and parallel index builds, index-only scans, bitmap scans,
-non-B-tree indexes, speculative insertion and ON CONFLICT remain disabled.
-MERGE and updates that move rows between partitions remain unsupported.
+non-B-tree indexes and updates that move rows between partitions remain unsupported.
 Hot-standby
 reads are disabled until vacuum can publish standby snapshot-conflict
 horizons. Parallel and backward sequential scans, Serializable isolation,
