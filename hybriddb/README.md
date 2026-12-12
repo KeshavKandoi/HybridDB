@@ -15,7 +15,8 @@ visibility. Compaction packs surviving versions into a replacement
 relation file and publishes it through a transactional catalog
 update under an exclusive table lock.
 
-The engine supports INSERT, COPY, SELECT, UPDATE and DELETE, native
+The engine supports INSERT, COPY, SELECT, UPDATE, DELETE, MERGE and
+ON CONFLICT, native
 primary and secondary B-trees, PostgreSQL row-lock strengths,
 Read Committed and Repeatable Read, VACUUM, ANALYZE, and manual
 compaction. See the [storage design](docs/storage.md) and
@@ -23,7 +24,7 @@ compaction. See the [storage design](docs/storage.md) and
 [durable rewrite reservation](docs/storage-ownership.md) before creating
 replacement storage. WAL can reconstruct the reservation during
 physical restore. The [transaction-local Bloom path](docs/bloom-filters.md) supports
-opt-in integer equality scans. The [shared tail cache](docs/shared-tail-cache.md)
+opt-in integer and deterministic text equality scans. The [shared tail cache](docs/shared-tail-cache.md)
 can accelerate index fetches from the most recently published staging batch.
 
 ## Build and run
@@ -86,7 +87,7 @@ MemTables, background flush workers, online compaction, and automatic
 crash-orphan cleanup remain research work. Compaction requires temporary
 disk space and an exclusive lock. Large write transactions consume
 shared row-lock memory. Serializable isolation, standby reads, external
-TOAST, index-only and bitmap scans, MERGE, and ON CONFLICT are unsupported.
+TOAST, index-only and bitmap scans, and cross-partition row moves are unsupported.
 
 Future work includes durable rewrite ownership, concurrent buffering,
 batched secondary-index maintenance, adaptive Bloom filters, and

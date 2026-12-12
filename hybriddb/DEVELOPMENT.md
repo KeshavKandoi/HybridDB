@@ -20,7 +20,7 @@ HYBRIDDB_ASSERTIONS=1 hybriddb/scripts/build modified
 docker run --rm --network none --platform linux/arm64 --cpus 4 --memory 4g \
   --shm-size 512m -v "$PWD:/repo:ro" hybriddb-modified:assert bash -ec '
     make -s -C src/test/modules/injection_points install
-    for test in test-storage test-rewrite-backup test-lsm-bloom test-lsm-shared-tail test-run-recovery test-lsm-sql test-lsm-btree test-lsm-tail test-lsm-generation test-lsm-crud; do
+    for test in test-storage test-rewrite-backup test-lsm-upsert test-lsm-merge test-lsm-bloom test-lsm-shared-tail test-run-recovery test-lsm-sql test-lsm-btree test-lsm-tail test-lsm-generation test-lsm-crud; do
         /repo/hybriddb/scripts/"$test"
     done
     make -s -j4 check-world
@@ -118,10 +118,12 @@ unreachable files remain in place.
 - [x] Memory-bounded Bloom sizing and membership primitives, two seeded
   filters tested against a common key set, and an isolated cost estimator
   using measured joint false-positive probability.
-- [x] Native integer equality filtering with transaction-local,
+- [x] Native integer and deterministic text equality filtering with transaction-local,
   writer-excluding coverage, explicit modes and rejection counters.
 - [ ] Concurrent writable coverage, shared registry, live rebuild and
   adaptive mode switching.
+- [x] Native MERGE and ON CONFLICT with WAL-backed speculative completion,
+  cancellation and PostgreSQL token waits.
 - [ ] Broader SQL compatibility, scalable row locking, logical decoding
   and integrated comparative benchmarking.
 
@@ -198,3 +200,59 @@ corrected. The cache fixture now uses COPY to put both rows in one
 actual batch. The focused Bloom benchmark charged index scanning and
 filter construction separately, with results in
 [the Bloom documentation](docs/bloom-filters.md).
+
+## Text filtering and conflict handling
+
+Deterministic TEXT equality and equal-memory dual filters are implemented
+in `lsm_bloom_scan.c`. The focused benchmark uses
+`BLOOM_BENCH_KEY=id|name|email` in the disposable cluster and defaults to
+one million rows. Writable coverage and adaptive mode switching remain
+open. See [Bloom coverage](docs/bloom-filters.md).
+
+`executor/execMain.c` allows native MERGE and ON CONFLICT, and
+`lsmam.c` handles speculative WAL, token visibility and canceled
+versions. The catalog version separates the new record discriminator
+from earlier binaries. Run `test-lsm-upsert` with injection points
+enabled for the losing-insert and token-wait crash fixtures, and
+`test-lsm-merge` for heap equivalence and indexed recovery.
+
+The forced uniqueness race pauses the reader after it copies an
+unresolved tuple, lets the writer complete and commit, then resumes
+the reader. The fetch path re-reads the WAL-managed terminal state
+before returning a uniqueness result. The competitor received the
+expected unique violation. The crash fixture also checked that an
+index entry for a speculative tuple from an interrupted transaction
+cannot expose that tuple after restart.
+
+The [equal-memory benchmark](docs/bloom-filters.md#equal-memory-sql-comparison-at-one-million-rows)
+covers 90% misses and 10% hits for IDs, names and emails at one million
+rows. Single was faster end-to-end for text keys in this fixture.
+The first setup attempted singleton INSERT and was stopped before
+measurement. The reported runs used COPY in fresh clusters.
+
+### Remaining implementation boundaries
+
+- `access/transam/xact.c` and `twophase.c` still carry only native
+  pending relation deletes. Their selected lists do not preserve all
+  replacement ownership outcomes after WAL recycling. Add a transaction
+  payload and two-phase callback for the reservation locator and creating
+  subtransaction, then replay those outcomes into `catalog/storage.c`
+  before implementing reservation retirement or unlink.
+- `lsm_stage.c`, `lsm_run.c` and checkpoint processing still lack
+  durable unflushed generation ownership. Add restartable append and
+  flush progress before allowing a commit to depend on shared memory.
+- `lsm_bloom_scan.c` still relies on a writer-excluding lock. Moving
+  coverage into shared memory requires B-tree insert publication before
+  index visibility and an invalidation handoff during DDL and rebuild.
+  Runtime adaptation still needs exact-result sampling and hysteresis.
+- `executor/execIndexing.c` and `access/nbtree` have no durable
+  pending-entry stream. Introduce that stream and verify ordered merged
+  reads before acknowledging deferred secondary-index maintenance.
+- CDC still lacks logical changes for LSM row mutations. The next
+  integration point is logical decoding of native LSM WAL with
+  replica identity and transaction outcome handling. Row locks still
+  consume heavyweight lock-table capacity.
+
+The final race-fixed assertion build passed all twelve HybridDB test
+scripts, PostgreSQL `check-world` with 229 core SQL and 131 isolation
+tests, and upstream recovery TAP 013 and 021 with 28 assertions.

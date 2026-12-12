@@ -50,6 +50,7 @@
 #define LSM_TUPLE_VERSION 1
 #define LSM_MUTATED_TUPLE_VERSION 2
 #define LSM_SUCCESSOR_TUPLE_VERSION 3
+#define LSM_CANCELED_TUPLE_VERSION 4
 #define LSM_MAX_TUPLE_BYTES (LSM_RUN_BLOCK_BYTES - 32 - sizeof(LsmTupleRecord))
 #define LSM_TID_OFFSETS MaxOffsetNumber
 
@@ -198,7 +199,8 @@ lsm_read_record(const void *data, uint32 len, LsmTupleRecord *record)
 	memcpy(record, data, sizeof(*record));
 	if ((record->version != LSM_TUPLE_VERSION &&
 		 record->version != LSM_MUTATED_TUPLE_VERSION &&
-		 record->version != LSM_SUCCESSOR_TUPLE_VERSION) ||
+		 record->version != LSM_SUCCESSOR_TUPLE_VERSION &&
+		 record->version != LSM_CANCELED_TUPLE_VERSION) ||
 		record->length < SizeofHeapTupleHeader ||
 		(uint64) sizeof(*record) + record->length +
 		(record->version == LSM_SUCCESSOR_TUPLE_VERSION ? sizeof(uint64) : 0) != len ||
@@ -247,12 +249,22 @@ lsm_version_visible(const void *data, const LsmTupleRecord *record, Snapshot sna
 	HeapTupleHeaderData header;
 	TransactionId xmax;
 
-	if (!lsm_insertion_visible(record->xmin, record->cid, snapshot))
+	if (!lsm_insertion_visible(record->xmin, record->cid, snapshot) ||
+		record->version == LSM_CANCELED_TUPLE_VERSION)
 		return false;
 	if (snapshot->snapshot_type == SNAPSHOT_ANY)
 		return true;
 
 	lsm_record_header(data, &header);
+	if (HeapTupleHeaderIsSpeculative(&header))
+	{
+		if (snapshot->snapshot_type != SNAPSHOT_DIRTY)
+			return false;
+		if (!TransactionIdIsValid(snapshot->xmin))
+			return TransactionIdIsCurrentTransactionId(record->xmin);
+		snapshot->speculativeToken = HeapTupleHeaderGetSpeculativeToken(&header);
+		return true;
+	}
 	xmax = lsm_record_xmax(&header);
 	if (!TransactionIdIsValid(xmax))
 		return true;
@@ -338,7 +350,7 @@ lsm_scan_getnextslot(TableScanDesc descriptor, ScanDirection direction,
 
 static void
 lsm_insert_versions(Relation rel, TupleTableSlot **slots, int nslots,
-					CommandId cid, int options, uint64 root)
+					CommandId cid, int options, uint64 root, uint32 spec_token)
 {
 	TransactionId xid;
 	Size root_size = root == 0 ? 0 : sizeof(root);
@@ -381,6 +393,8 @@ lsm_insert_versions(Relation rel, TupleTableSlot **slots, int nslots,
 			tuple->t_tableOid = RelationGetRelid(rel);
 			lsm_set_tid(&tuple->t_self, key + 1);
 			tuple->t_data->t_ctid = tuple->t_self;
+			if (spec_token != 0)
+				HeapTupleHeaderSetSpeculativeToken(tuple->t_data, spec_token);
 			tuple->t_data->t_infomask &= ~HEAP_XACT_MASK;
 			tuple->t_data->t_infomask |= HEAP_XMAX_INVALID;
 			tuple->t_data->t_infomask2 &= ~HEAP2_XACT_MASK;
@@ -428,7 +442,7 @@ static void
 lsm_multi_insert(Relation rel, TupleTableSlot **slots, int nslots,
 				 CommandId cid, int options, struct BulkInsertStateData *bistate)
 {
-	lsm_insert_versions(rel, slots, nslots, cid, options, 0);
+	lsm_insert_versions(rel, slots, nslots, cid, options, 0, 0);
 }
 
 static void
@@ -671,8 +685,38 @@ lsm_fetch(Relation rel, ItemPointer tid, Snapshot snapshot,
 	}
 	else
 		data = lsm_find_record(rel, tid, lookup, &key, &record);
-	if (!data || !lsm_version_visible(data, &record, snapshot))
+	if (!data)
 		return false;
+#ifdef USE_INJECTION_POINTS
+	if (snapshot->snapshot_type == SNAPSHOT_DIRTY)
+	{
+		HeapTupleHeaderData header;
+
+		lsm_record_header(data, &header);
+		if (HeapTupleHeaderIsSpeculative(&header))
+			INJECTION_POINT("lsm-after-speculative-read");
+	}
+#endif
+	if (!lsm_version_visible(data, &record, snapshot))
+	{
+		HeapTupleHeaderData header;
+
+		if (snapshot->snapshot_type != SNAPSHOT_DIRTY)
+			return false;
+		lsm_record_header(data, &header);
+		if (!HeapTupleHeaderIsSpeculative(&header) ||
+			!TransactionIdDidCommit(record.xmin))
+			return false;
+
+		/*
+		 * The copied version may predate completion even though its XID
+		 * has now committed. Re-read the terminal state for uniqueness.
+		 */
+		lookup->block = lookup->run.nblocks;
+		data = lsm_find_record(rel, tid, lookup, &key, &record);
+		if (!data || !lsm_version_visible(data, &record, snapshot))
+			return false;
+	}
 	lsm_store_record(rel, key, data, &record, slot);
 	return true;
 }
@@ -751,8 +795,8 @@ lsm_tuple_insert_speculative(Relation rel,
 			struct BulkInsertStateData *bistate,
 			uint32 specToken)
 {
-	lsm_unsupported("Speculative insertion");
-	pg_unreachable();
+	lsm_insert_versions(rel, &slot, 1, cid, options, 0, specToken);
+	INJECTION_POINT("lsm-after-speculative-insert");
 }
 
 static void
@@ -761,8 +805,34 @@ lsm_tuple_complete_speculative(Relation rel,
 			uint32 specToken,
 			bool succeeded)
 {
-	lsm_unsupported("Speculative insertion");
-	pg_unreachable();
+	LsmStage   *stage;
+	LsmLookup	lookup = {0};
+	LsmTupleRecord record;
+	HeapTupleHeaderData header;
+	uint64		key;
+	const void *data;
+
+	INJECTION_POINT("lsm-before-speculative-completion");
+	stage = LsmStageAcquire(rel);
+	data = lsm_find_record(rel, &slot->tts_tid, &lookup, &key, &record);
+
+	if (!data || record.version != LSM_TUPLE_VERSION ||
+		!TransactionIdIsCurrentTransactionId(record.xmin))
+		elog(ERROR, "invalid LSM speculative tuple");
+	lsm_record_header(data, &header);
+	if (!HeapTupleHeaderIsSpeculative(&header) ||
+		HeapTupleHeaderGetSpeculativeToken(&header) != specToken)
+		elog(ERROR, "invalid LSM speculative insertion token");
+
+	header.t_ctid = slot->tts_tid;
+	if (!succeeded)
+		record.version = LSM_CANCELED_TUPLE_VERSION;
+	memcpy((char *) data, &record, sizeof(record));
+	memcpy((char *) data + sizeof(record), &header, SizeofHeapTupleHeader);
+	LsmBlockRefreshChecksum(lookup.bytes, sizeof(lookup.bytes));
+	LsmRunRewriteBlock(rel, &lookup.run, lookup.block, lookup.bytes);
+	LsmStageRelease(stage);
+	INJECTION_POINT("lsm-after-speculative-completion");
 }
 
 /*
@@ -1080,7 +1150,7 @@ lsm_tuple_update(Relation rel, ItemPointer otid, TupleTableSlot *slot,
 		if (!lsm_version_visible(data, &record, crosscheck))
 			return TM_Updated;
 	}
-	lsm_insert_versions(rel, &slot, 1, cid, 0, root);
+	lsm_insert_versions(rel, &slot, 1, cid, 0, root, 0);
 	INJECTION_POINT("lsm-after-successor-insert");
 	lsm_mark_version(rel, otid, &slot->tts_tid, cid, *lockmode == LockTupleExclusive, &lookup);
 	pgstat_count_heap_update(rel, false, true);
@@ -1292,6 +1362,12 @@ lsm_relation_vacuum(Relation rel, struct VacuumParams *params,
 				TransactionId xmax;
 
 				lsm_read_record(data, len, &record);
+				if (record.version == LSM_CANCELED_TUPLE_VERSION)
+				{
+					changed = true;
+					reclaimed++;
+					continue;
+				}
 				lsm_record_header(data, &header);
 				xmax = lsm_record_xmax(&header);
 				if (TransactionIdIsValid(xmax) &&
@@ -1608,8 +1684,9 @@ lsm_compact_copy(Relation oldrel, Relation newrel)
 				TransactionId xmax;
 
 				lsm_read_record(data, len, &record);
-				if (TransactionIdIsNormal(record.xmin) &&
-					TransactionIdDidAbort(record.xmin))
+				if (record.version == LSM_CANCELED_TUPLE_VERSION ||
+					(TransactionIdIsNormal(record.xmin) &&
+					 TransactionIdDidAbort(record.xmin)))
 					continue;
 				lsm_record_header(data, &header);
 				xmax = lsm_record_xmax(&header);
