@@ -33,19 +33,30 @@ for attempt in {1..200}; do
     sleep 0.05
 done
 test "$attempt" -lt 200
+abandoned=$(sql -Atc "BEGIN; SELECT lsm_compact('rows');
+    SELECT pg_relation_filenode('rows'); ROLLBACK" |
+    awk '/^[0-9]+$/ { locator=$0 } END { if (!locator) exit 1; print locator }')
 test "$(sql -Atc "SELECT lsm_compact('rows')")" = 1
-ownership=$(sql -Atc "SELECT name FROM pg_ls_dir('pg_lsm') name")
+published=$(sql -Atc "SELECT pg_relation_filenode('rows')")
+ownership=$(sql -Atc "SELECT name FROM pg_ls_dir('pg_lsm') name
+    WHERE name ~ '[.]$published$'")
+abort_ownership=$(sql -Atc "SELECT name FROM pg_ls_dir('pg_lsm') name
+    WHERE name ~ '[.]$abandoned$'")
 [[ "$ownership" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+[[ "$abort_ownership" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
 expected=$(sql -Atc "SELECT md5(pg_read_binary_file('pg_lsm/$ownership'))")
+abort_expected=$(sql -Atc "SELECT md5(pg_read_binary_file('pg_lsm/$abort_ownership.aborted'))")
 wait "$backup"
-# Force the restored directory to represent a copy taken before the new entry.
-if [ -f "$scratch/restore/pg_lsm/$ownership" ]; then
-    mv "$scratch/restore/pg_lsm/$ownership" "$scratch/copied-sidecar"
-fi
+# Force the restored directory to represent a copy taken before the new entries.
+rm -f -- "$scratch/restore/pg_lsm/$ownership" \
+    "$scratch/restore/pg_lsm/$abort_ownership" \
+    "$scratch/restore/pg_lsm/$abort_ownership.aborted"
 pg_ctl -D "$scratch/restore" -w -l "$scratch/restore.log" \
     -o "-k $PGHOST -p 55473 -c listen_addresses=''" start >/dev/null
 export PGPORT=55473
 test "$(sql -Atc "SELECT md5(pg_read_binary_file('pg_lsm/$ownership'))")" = "$expected"
+test "$(sql -Atc "SELECT md5(pg_read_binary_file('pg_lsm/$abort_ownership'))")" = "$abort_expected"
+test "$(sql -Atc "SELECT md5(pg_read_binary_file('pg_lsm/$abort_ownership.aborted'))")" = "$abort_expected"
 test "$(sql -Atc 'SELECT count(*) FROM rows')" = 10000
 test "$(sql -Atc 'SELECT payload FROM rows WHERE id=42')" = "$(sql -Atc 'SELECT md5(42::text)')"
-echo 'Physical backup replay reconstructed the rewrite reservation and preserved indexed rows'
+echo 'Physical backup replay reconstructed rewrite reservations and abort evidence and preserved indexed rows'

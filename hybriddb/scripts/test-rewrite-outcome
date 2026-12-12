@@ -1,0 +1,81 @@
+#!/usr/bin/env bash
+set -euo pipefail
+scratch=$(mktemp -d)
+export PGDATA="$scratch/data" PGHOST="$scratch"
+cleanup() {
+    local status=$?
+    pg_ctl -w -m immediate stop >/dev/null 2>&1 || true
+    if [ "$status" -ne 0 ] && [ -f "$scratch/server.log" ]; then
+        tail -90 "$scratch/server.log" >&2
+    fi
+    rm -rf -- "$scratch"
+}
+trap cleanup EXIT
+sql() { psql -X -v ON_ERROR_STOP=1 -At -d postgres "$@"; }
+start() {
+    pg_ctl -w -l "$scratch/server.log" -o "-k $PGHOST -c listen_addresses='' \
+        -c max_prepared_transactions=4 -c autovacuum=off -c checkpoint_timeout=1h \
+        -c min_wal_size=2MB -c max_wal_size=64MB" start >/dev/null
+}
+replacement() {
+    awk '/^[0-9]+$/ { locator=$0 } END { if (!locator) exit 1; print locator }'
+}
+check_evidence() {
+    local reservation
+    reservation=$(find "$PGDATA/pg_lsm" -name "*.$1")
+    test -n "$reservation"
+    cmp "$reservation" "$reservation.aborted"
+}
+
+initdb --no-sync --wal-segsize=1 --data-checksums --locale=C -A trust >/dev/null
+start
+sql -c 'CREATE TABLE rows (id int PRIMARY KEY) USING lsm'
+sql -c 'COPY rows FROM STDIN' < <(seq 10000)
+original=$(sql -c "SELECT pg_relation_filenode('rows')")
+sql -c 'CHECKPOINT'
+
+rolled_back=$(sql -c "BEGIN; SELECT lsm_compact('rows');
+    SELECT pg_relation_filenode('rows'); ROLLBACK" | replacement)
+savepoint=$(sql -c "BEGIN; SAVEPOINT outer_savepoint; SAVEPOINT inner_savepoint;
+    SELECT lsm_compact('rows'); SELECT pg_relation_filenode('rows');
+    RELEASE inner_savepoint; ROLLBACK TO outer_savepoint; COMMIT" | replacement)
+prepared=$(sql -c "BEGIN; SELECT lsm_compact('rows');
+    SELECT pg_relation_filenode('rows'); PREPARE TRANSACTION 'rewrite'" | replacement)
+test -z "$(find "$PGDATA/pg_lsm" -name "*.$prepared.aborted")"
+sql -c "ROLLBACK PREPARED 'rewrite'"
+
+for locator in "$rolled_back" "$savepoint" "$prepared"; do
+    test "$locator" != "$original"
+    check_evidence "$locator"
+done
+pg_ctl -w -m immediate stop >/dev/null
+# Simulate both missing and partially written outcome files.
+partial=$(find "$PGDATA/pg_lsm" -name "*.$savepoint.aborted")
+dd if="$partial" of="$scratch/partial" bs=1 count=16 status=none
+rm -- "$PGDATA"/pg_lsm/*.aborted
+mv -- "$scratch/partial" "$partial"
+start
+for locator in "$rolled_back" "$savepoint" "$prepared"; do
+    check_evidence "$locator"
+done
+
+# Force the WAL containing the abort records out of the retained range.
+abort_segment=$(sql -c 'SELECT pg_walfile_name(pg_current_wal_insert_lsn())')
+sql -c 'CHECKPOINT'
+for attempt in {1..40}; do
+    sql -c 'CREATE TABLE wal_padding AS SELECT i, repeat(md5(i::text),20)
+        FROM generate_series(1,3000) i' -c 'DROP TABLE wal_padding'         -c 'SELECT pg_switch_wal()' -c 'CHECKPOINT' >/dev/null
+    if [ ! -f "$PGDATA/pg_wal/$abort_segment" ]; then
+        break
+    fi
+done
+test ! -f "$PGDATA/pg_wal/$abort_segment"
+pg_ctl -w -m immediate stop >/dev/null
+start
+for locator in "$rolled_back" "$savepoint" "$prepared"; do
+    check_evidence "$locator"
+done
+test "$(sql -c "SELECT pg_relation_filenode('rows')")" = "$original"
+test "$(sql -c 'SELECT count(*) FROM rows')" = 10000
+test "$(sql -c 'SELECT id FROM rows WHERE id=42')" = 42
+echo 'Rewrite abort evidence survived crash replay and WAL recycling'

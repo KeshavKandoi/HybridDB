@@ -2495,6 +2495,9 @@ RecordTransactionAbortPrepared(TransactionId xid,
 	/* Mark the transaction aborted in clog */
 	TransactionIdAbortTree(xid, nchildren, children);
 
+	if (nrels > 0)
+		RelationRecordRewriteAborts(nrels, rels, xid, nchildren, children, recptr);
+
 	/* Checkpoint can proceed now */
 	MyProc->delayChkptFlags &= ~DELAY_CHKPT_START;
 

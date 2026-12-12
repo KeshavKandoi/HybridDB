@@ -28,6 +28,9 @@ extern SMgrRelation RelationCreateStorage(RelFileLocator rlocator,
 extern bool RelationRewriteLocatorReserved(RelFileLocator locator);
 extern void RelationReserveRewrite(Relation relation, RelFileLocator replacement,
 								   uint64 previous_generation);
+extern void RelationRecordRewriteAborts(int nrels, const RelFileLocator *rels,
+										TransactionId xid, int nchildren,
+										const TransactionId *children, XLogRecPtr lsn);
 extern void RelationDropStorage(Relation rel);
 extern void RelationPreserveStorage(RelFileLocator rlocator, bool atCommit);
 extern void RelationPreTruncate(Relation rel);

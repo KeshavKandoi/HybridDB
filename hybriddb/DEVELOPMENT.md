@@ -104,9 +104,16 @@ unreachable files remain in place.
 - [x] Reservation WAL encoding, replay and WAL diagnostics. The recovery
   test removes a reservation from a stopped test cluster and verifies
   byte-for-byte reconstruction.
-- [ ] Durable per-rewrite transaction outcome, including savepoints and
-  prepared transactions. Reclaim only after outcome and unlink are
-  durable and replay cannot recreate the replacement.
+- [x] Durable abort evidence for registered replacement files in native
+  abort WAL, including savepoint rollback and ROLLBACK PREPARED. Recovery
+  matches the replacement locator and full creator XID, then reconstructs
+  the evidence before native file removal. `test-rewrite-outcome` tests
+  byte-for-byte reconstruction and persistence after WAL recycling.
+- [ ] Complete per-rewrite transaction outcomes for successful publication
+  and reservations created before native storage registers its abort delete.
+- [ ] Physical orphan reclamation and durable reservation retirement.
+  Reclaim only after outcome and unlink are durable and replay cannot
+  recreate the replacement.
 - [x] Optional cross-backend cache of the latest frozen, already-published
   batch per staging shard. Compact tail append handles multi-insert batches.
 - [ ] Independent active and frozen generations, durable asynchronous
@@ -170,11 +177,13 @@ same Docker limits as the test command above.
 
 ### Next code changes
 
-- Storage lifecycle. Carry locator-specific outcomes through commit,
-  abort, subabort and two-phase state in `access/transam/xact.c` and
-  `twophase.c`. The reservation WAL alone does not prove a prepared
-  publication committed. Reconcile those outcomes in `catalog/storage.c`
-  before enabling physical unlink or locator release.
+- Storage lifecycle. Add explicit rewrite enrollment in `catalog/storage.c`
+  before replacement creation, including the cancellation window before
+  native abort-delete registration. Carry that enrollment across subcommit
+  and serialize it in `access/transam/twophase.c`. Add locator-specific
+  success and abort evidence to the native completion records in
+  `access/transam/xact.c` and parse it in `xactdesc.c`. Reconcile in
+  `catalog/storage.c` before enabling physical unlink or locator release.
 - Asynchronous LSM. Separate active and frozen batches from the reusable
   arenas in `lsm_stage.c`. Add ownership and pin lifetime to the persistent
   publication path in `lsm_run.c` and `lsm_directory.c`. The current cache
@@ -232,12 +241,14 @@ measurement. The reported runs used COPY in fresh clusters.
 
 ### Remaining implementation boundaries
 
-- `access/transam/xact.c` and `twophase.c` still carry only native
-  pending relation deletes. Their selected lists do not preserve all
-  replacement ownership outcomes after WAL recycling. Add a transaction
-  payload and two-phase callback for the reservation locator and creating
-  subtransaction, then replay those outcomes into `catalog/storage.c`
-  before implementing reservation retirement or unlink.
+- Native abort delete lists supply exact evidence for registered replacement
+  files. Commit delete lists contain sources and cannot identify each
+  successfully published replacement. Reservations created before abort
+  registration are also outside the current evidence path. Publication
+  outcomes and this reservation-to-registration window still need explicit
+  transaction payload coverage. Cleanup must retain ambiguous ownership and
+  make retirement durable after unlink and a safe WAL replay horizon.
+  Targeted PITR and interrupted cleanup remain unvalidated.
 - `lsm_stage.c`, `lsm_run.c` and checkpoint processing still lack
   durable unflushed generation ownership. Add restartable append and
   flush progress before allowing a commit to depend on shared memory.

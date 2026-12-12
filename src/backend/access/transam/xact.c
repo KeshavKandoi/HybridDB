@@ -1761,9 +1761,8 @@ RecordTransactionAbort(bool isSubXact)
 	/*
 	 * We have a valid XID, so we should write an ABORT record for it.
 	 *
-	 * We do not flush XLOG to disk here, since the default assumption after a
-	 * crash would be that we aborted, anyway.  For the same reason, we don't
-	 * need to worry about interlocking against checkpoint start.
+	 * Ordinary abort status can be inferred after a crash. Physical rewrite
+	 * outcomes require explicit WAL evidence before durable publication.
 	 */
 
 	/*
@@ -1787,6 +1786,12 @@ RecordTransactionAbort(bool isSubXact)
 
 	/* XXX do we really need a critical section here? */
 	START_CRIT_SECTION();
+
+	if (nrels > 0)
+	{
+		Assert(!(MyProc->delayChkptFlags & DELAY_CHKPT_START));
+		MyProc->delayChkptFlags |= DELAY_CHKPT_START;
+	}
 
 	/* Write the ABORT record */
 	if (isSubXact)
@@ -1829,6 +1834,13 @@ RecordTransactionAbort(bool isSubXact)
 	 * we'd be assumed to have aborted anyway.
 	 */
 	TransactionIdAbortTree(xid, nchildren, children);
+
+	if (nrels > 0)
+	{
+		RelationRecordRewriteAborts(nrels, rels, xid, nchildren, children,
+									XactLastRecEnd);
+		MyProc->delayChkptFlags &= ~DELAY_CHKPT_START;
+	}
 
 	END_CRIT_SECTION();
 
@@ -6324,6 +6336,8 @@ xact_redo_abort(xl_xact_parsed_abort *parsed, TransactionId xid,
 		 */
 		XLogFlush(lsn);
 
+		RelationRecordRewriteAborts(parsed->nrels, parsed->xlocators, xid,
+									parsed->nsubxacts, parsed->subxacts, lsn);
 		DropRelationFiles(parsed->xlocators, parsed->nrels, true);
 	}
 
