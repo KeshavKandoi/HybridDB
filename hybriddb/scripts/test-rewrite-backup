@@ -46,12 +46,17 @@ abort_ownership=$(sql -Atc "SELECT name FROM pg_ls_dir('pg_lsm') name
 [[ "$abort_ownership" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
 expected=$(sql -Atc "SELECT md5(pg_read_binary_file('pg_lsm/$ownership'))")
 abort_expected=$(sql -Atc "SELECT md5(pg_read_binary_file('pg_lsm/$abort_ownership.aborted'))")
+test "$(sql -Atc "SELECT lsm_rewrite_reclaim(tablespace, relfilenumber)
+    FROM lsm_rewrite_reservations() WHERE relfilenumber = $abandoned")" = t
+cmp "$PGDATA/pg_lsm/$abort_ownership" "$PGDATA/pg_lsm/$abort_ownership.reclaimed"
 wait "$backup"
 # Force the restored directory to represent a copy taken before the new entries.
 rm -f -- "$scratch/restore/pg_lsm/$ownership" \
     "$scratch/restore/pg_lsm/$ownership.published" \
     "$scratch/restore/pg_lsm/$abort_ownership" \
-    "$scratch/restore/pg_lsm/$abort_ownership.aborted"
+    "$scratch/restore/pg_lsm/$abort_ownership.aborted" \
+    "$scratch/restore/pg_lsm/$abort_ownership.reclaiming" \
+    "$scratch/restore/pg_lsm/$abort_ownership.reclaimed"
 pg_ctl -D "$scratch/restore" -w -l "$scratch/restore.log" \
     -o "-k $PGHOST -p 55473 -c listen_addresses=''" start >/dev/null
 export PGPORT=55473
@@ -59,6 +64,7 @@ test "$(sql -Atc "SELECT md5(pg_read_binary_file('pg_lsm/$ownership'))")" = "$ex
 test "$(sql -Atc "SELECT md5(pg_read_binary_file('pg_lsm/$ownership.published'))")" = "$expected"
 test "$(sql -Atc "SELECT md5(pg_read_binary_file('pg_lsm/$abort_ownership'))")" = "$abort_expected"
 test "$(sql -Atc "SELECT md5(pg_read_binary_file('pg_lsm/$abort_ownership.aborted'))")" = "$abort_expected"
+cmp "$PGDATA/pg_lsm/$abort_ownership" "$scratch/restore/pg_lsm/$abort_ownership.reclaimed"
 test "$(sql -Atc 'SELECT count(*) FROM rows')" = 10000
 test "$(sql -Atc 'SELECT payload FROM rows WHERE id=42')" = "$(sql -Atc 'SELECT md5(42::text)')"
-echo 'Physical backup replay reconstructed rewrite reservations and abort evidence and preserved indexed rows'
+echo 'Physical backup replay reconstructed rewrite reservations, abort evidence, and reclamation while preserving indexed rows'

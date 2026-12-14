@@ -239,6 +239,56 @@ if pg_config --configure | grep -q -- '--enable-injection-points'; then
                 check abandoned "SELECT status FROM lsm_rewrite_reservations()
                     WHERE relfilenumber = ${owner##*.}"
             fi
+            case "$point" in
+                lsm-generation-after-run|lsm-generation-before-root)
+                    orphan_path="$PGDATA/${old_path%/*}/${owner##*.}"
+                    test -s "$orphan_path"
+                    checkpoint_reclaimed=$owner
+                    # Simulate a gap left by a partially unlinked auxiliary fork.
+                    cp "$orphan_path" "$orphan_path"_vm.2
+                    cp "$orphan_path" "$orphan_path"_vm.4294967296
+                    if [ "$point" = lsm-generation-after-run ]; then
+                        reclaim_point=lsm-rewrite-before-reclaim-unlink
+                    else
+                        reclaim_point=lsm-rewrite-after-reclaim-unlink
+                    fi
+                    sql -c "SELECT injection_points_attach('$reclaim_point', 'wait')" >/dev/null
+                    sql -c "SELECT lsm_rewrite_reclaim(${owner%%.*}, ${owner##*.})" >"$scratch/reclaim.log" 2>&1 &
+                    reclaimer=$!
+                    wait_until "SELECT EXISTS (SELECT FROM pg_stat_activity WHERE wait_event = '$reclaim_point')"
+                    test -f "$PGDATA/pg_lsm/$owner.reclaiming"
+                    test ! -e "$PGDATA/pg_lsm/$owner.reclaimed"
+                    if [ "$point" = lsm-generation-after-run ]; then
+                        test -s "$orphan_path"
+                        sql -c 'CHECKPOINT' >"$scratch/reclaim-checkpoint.log" 2>&1 &
+                        reclaim_checkpointer=$!
+                        wait_until "SELECT EXISTS (SELECT FROM pg_stat_activity
+                            WHERE backend_type = 'checkpointer' AND wait_event = 'CheckpointDelayStart')"
+                    else
+                        test ! -e "$orphan_path"
+                        test ! -e "$orphan_path"_vm.2
+                    fi
+                    pg_ctl -w -m immediate stop >/dev/null
+                    if wait "$reclaimer"; then
+                        echo "Expected reclamation to be interrupted" >&2
+                        exit 1
+                    fi
+                    if [ "$point" = lsm-generation-after-run ] && wait "$reclaim_checkpointer"; then
+                        echo 'Checkpoint completed before reclamation became durable' >&2
+                        exit 1
+                    fi
+                    start
+                    test ! -e "$orphan_path"
+                    test ! -e "$orphan_path"_vm.2
+                    test -s "$orphan_path"_vm.4294967296
+                    rm -- "$orphan_path"_vm.4294967296
+                    cmp "$PGDATA/pg_lsm/$owner" "$PGDATA/pg_lsm/$owner.reclaimed"
+                    check reclaimed "SELECT status FROM lsm_rewrite_reservations()
+                        WHERE relfilenumber = ${owner##*.}"
+                    check f "SELECT lsm_rewrite_reclaim(${owner%%.*}, ${owner##*.})"
+                    ;;
+            esac
+
         fi
         test "$stable" = "$(file_number)"
         while read -r orphan; do
@@ -277,6 +327,9 @@ if [ -n "${reservation:-}" ]; then
     check "$reservation_digest" "SELECT md5(pg_read_binary_file('pg_lsm/$reservation'))"
     cmp "$PGDATA/pg_lsm/$reservation" "$PGDATA/pg_lsm/$reservation.abandoned"
     check t "SELECT (pg_stat_file('${old_path%/*}/${reservation##*.}', true)).size IS NULL"
+fi
+if [ -n "${checkpoint_reclaimed:-}" ]; then
+    cmp "$PGDATA/pg_lsm/$checkpoint_reclaimed" "$PGDATA/pg_lsm/$checkpoint_reclaimed.reclaimed"
 fi
 pg_ctl -w -m immediate stop >/dev/null
 start

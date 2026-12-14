@@ -4,7 +4,7 @@ scratch=$(mktemp -d)
 export PGDATA="$scratch/primary" PGHOST="$scratch"
 cleanup() {
     local status=$?
-    for dir in "$scratch/before" "$scratch/after" "$PGDATA"; do
+    for dir in "$scratch/before" "$scratch/after" "$scratch/reclaimed" "$PGDATA"; do
         pg_ctl -D "$dir" -w -m immediate stop >/dev/null 2>&1 || true
     done
     if [ "$status" -ne 0 ]; then
@@ -29,6 +29,7 @@ sql -c 'COPY rows FROM STDIN' < <(seq 10000)
 original=$(sql -c "SELECT pg_relation_filenode('rows')")
 pg_basebackup -D "$scratch/before" -X stream --checkpoint=fast
 cp -a "$scratch/before" "$scratch/after"
+cp -a "$scratch/before" "$scratch/reclaimed"
 
 sql -c "SELECT pg_create_restore_point('before_rewrite')"
 mapfile -t rewrites < <(sql -c "BEGIN; SELECT lsm_compact('rows');
@@ -43,7 +44,10 @@ cmp "$obsolete_owner" "$obsolete_owner.obsolete"
 test "$original" != "$published"
 owner=$(find "$PGDATA/pg_lsm" -name "*.$published")
 cmp "$owner" "$owner.published"
-archive_segment=$(sql -c "SELECT pg_walfile_name(pg_create_restore_point('after_rewrite'))")
+sql -c "SELECT pg_create_restore_point('after_rewrite')"
+test "$(sql -c "SELECT lsm_rewrite_reclaim(tablespace, relfilenumber)
+    FROM lsm_rewrite_reservations() WHERE relfilenumber = $obsolete")" = t
+archive_segment=$(sql -c "SELECT pg_walfile_name(pg_create_restore_point('reclaimed_rewrite'))")
 sql -c 'SELECT pg_switch_wal()'
 for attempt in {1..200}; do
     if [ -f "$scratch/archive/$archive_segment" ] &&
@@ -89,3 +93,10 @@ cmp "$obsolete_owner" "$scratch/after/pg_lsm/${obsolete_owner##*/}.obsolete"
 test "$(PGPORT=55474 sql -c "SELECT status FROM lsm_rewrite_reservations()
     WHERE relfilenumber = $obsolete")" = obsolete
 echo 'PITR selected the correct source and replacement before and after rewrite commit'
+
+test ! -e "$scratch/after/pg_lsm/${obsolete_owner##*/}.reclaiming"
+restore reclaimed 55475 "$published"
+cmp "$obsolete_owner" "$scratch/reclaimed/pg_lsm/${obsolete_owner##*/}.reclaimed"
+test "$(PGPORT=55475 sql -c "SELECT status FROM lsm_rewrite_reservations()
+    WHERE relfilenumber = $obsolete")" = reclaimed
+echo 'PITR replayed reclamation on the later timeline while preserving the live relation'
