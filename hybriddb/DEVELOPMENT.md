@@ -175,6 +175,25 @@ assertions across recovery TAP 013 and 021 passed. PostgreSQL
 Use the validation command above with a freshly initialized cluster. No cleanup
 benchmarks were run.
 
+### WAL-backed orphan reclamation
+
+`lsm_rewrite_reclaim(tablespace, relfilenumber)` accepts exact aborted,
+obsolete, or abandoned outcomes for `pg_default` in the connected
+database. WAL and a durable intent precede unlink. Native storage
+invalidation and unlink, exact segment cleanup, directory fsync, and
+a durable completion marker preserve crash safety. The reservation
+remains as a tombstone. This catalog change requires a compatible
+initialized test cluster.
+
+The assertion build passed all 14 HybridDB scripts, PostgreSQL
+`check-world` with 229 core SQL and 131 isolation tests, and 28
+assertions across recovery TAP 013 and 021. The generation fixture interrupted
+cleanup before and after unlink and verified redo, removal of an orphan
+main fork and a gapped auxiliary segment, repeated calls, and checkpoint
+coordination. Backup and PITR fixtures replayed reclamation and checked
+live rows and indexed reads. Use the assertion validation command above
+with freshly initialized clusters. No performance benchmarks were run.
+
 ## Single-node implementation checklist
 
 - [x] Native LSM rows, stable logical TIDs, native B-tree CRUD, snapshot
@@ -202,7 +221,8 @@ benchmarks were run.
   transaction status and a surviving, unchanged source locator.
 - [ ] Resolve aged-out ownership and cases without an unchanged source
   where independent durable evidence can prove abandonment.
-- [ ] Physical orphan reclamation and durable reservation retirement.
+- [x] WAL-backed administrative physical reclamation in `pg_default`.
+- [ ] Reservation retirement and allocator release across reuse.
   Reclaim only after outcome and unlink are durable and replay cannot
   recreate the replacement.
 - [x] Optional cross-backend cache of the latest frozen, already-published
@@ -268,13 +288,13 @@ same Docker limits as the test command above.
 
 ### Next code changes
 
-- Storage lifecycle. To retire a resolved locator, add an SMGR retirement
-  WAL record bound to
-  its exact ownership record. Implement replay and a checkpoint interlock
-  with durable fork and segment cleanup in `storage/smgr`, then release the
-  allocator reservation only after the replay boundary is accounted for.
-  Validate crashes between unlink, retirement WAL, and sidecar removal,
-  including database and tablespace lifecycle changes.
+- Storage lifecycle. Add incarnation-aware reservation release before
+  permitting locator reuse. Encode enough WAL identity to distinguish
+  the retired owner from newer ownership sidecars copied by a physical
+  backup. Rework reserve and outcome redo to handle that order, then
+  test a reused locator under backup and PITR before changing the
+  allocator. Cover non-default tablespaces and automatic bounded cleanup
+  after their additional lifecycle interlocks are in place.
 - Asynchronous LSM. Separate active and frozen batches from the reusable
   arenas in `lsm_stage.c`. Add ownership and pin lifetime to the persistent
   publication path in `lsm_run.c` and `lsm_directory.c`. The current cache

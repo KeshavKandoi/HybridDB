@@ -37,6 +37,11 @@ check_unreconciled() {
         FROM lsm_rewrite_reservations() WHERE relfilenumber = $1")" = f
 }
 
+check_reclaim() {
+    test "$(sql -c "SELECT lsm_rewrite_reclaim(tablespace, relfilenumber)
+        FROM lsm_rewrite_reservations() WHERE relfilenumber = $1")" = "$2"
+}
+
 initdb --no-sync --wal-segsize=1 --data-checksums --locale=C -A trust >/dev/null
 start
 sql -c 'CREATE TABLE rows (id int PRIMARY KEY) USING lsm'
@@ -54,6 +59,7 @@ prepared=$(sql -c "BEGIN; SELECT lsm_compact('rows');
 test -z "$(find "$PGDATA/pg_lsm" -name "*.$prepared.aborted")"
 check_status "$prepared" prepared
 check_unreconciled "$prepared"
+check_reclaim "$prepared" f
 sql -c "ROLLBACK PREPARED 'rewrite'"
 check_status "$prepared" aborted
 
@@ -161,10 +167,24 @@ check_publication "$prepared_commit"
 check_status "${prepared_chain[0]}" obsolete
 echo 'Rewrite publication evidence survived savepoints, prepared recovery and commit replay'
 
+drop_reclaim=$(sql -c "CREATE TABLE drop_reclaim (id int) USING lsm;
+    BEGIN; SELECT lsm_compact('drop_reclaim');
+    SELECT pg_relation_filenode('drop_reclaim'); DROP TABLE drop_reclaim; COMMIT" | replacement)
+check_status "$drop_reclaim" obsolete
+check_reclaim "$drop_reclaim" t
+check_status "$drop_reclaim" reclaimed
+
 dropped=$(sql -c "CREATE TABLE disposable (id int) USING lsm;
     BEGIN; SELECT lsm_compact('disposable');
     SELECT pg_relation_filenode('disposable'); DROP TABLE disposable; COMMIT" | replacement)
 check_status "$dropped" obsolete
+check_reclaim "$rolled_back" t
+check_status "$rolled_back" reclaimed
+check_reclaim "$rolled_back" f
+check_reclaim "${prepared_chain[0]}" t
+check_status "${prepared_chain[0]}" reclaimed
+check_reclaim "$prepared_commit" f
+test "$(sql -c 'SELECT id FROM rows WHERE id=42')" = 42
 sql -c 'CREATE ROLE observer; SET ROLE observer'
 if sql -c 'SET ROLE observer; SELECT * FROM lsm_rewrite_reservations()' >"$scratch/nonadmin.log" 2>&1; then
     echo 'Expected inspection to require a superuser' >&2
@@ -177,6 +197,7 @@ bad_outcome=$(find "$PGDATA/pg_lsm" -name "*.$dropped.obsolete")
 test -n "$bad_outcome"
 truncate -s 5 "$bad_outcome"
 check_status "$dropped" ambiguous
+check_reclaim "$dropped" f
 check_unreconciled "$dropped"
 test -f "${bad_outcome%.obsolete}"
 echo 'Rewrite diagnostics distinguished prepared, published, obsolete and ambiguous ownership'
@@ -197,4 +218,5 @@ bad_reservation=$(find "$PGDATA/pg_lsm" -name "*.$truncated")
 test -n "$bad_reservation"
 truncate -s 5 "$bad_reservation"
 check_status "$truncated" ambiguous
+check_reclaim "$truncated" f
 test -f "$bad_reservation"

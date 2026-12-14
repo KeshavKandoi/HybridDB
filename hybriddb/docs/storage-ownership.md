@@ -65,11 +65,9 @@ Recovery observations are reported as `recovery` until promotion.
 The results are diagnostic observations and may change during a scan.
 
 All reservations are retained. Crash reconciliation supplies durable
-evidence for eligible reservations. Cleanup needs a separate retirement
-protocol with durable unlink, database and tablespace lifecycle
-coordination, and a
-replay boundary that prevents locator reuse while WAL can recreate the
-abandoned file.
+evidence for eligible reservations. Physical reclamation retains an
+allocator tombstone until a release protocol can prove locator reuse
+safe.
 
 ## Crash reconciliation
 
@@ -98,6 +96,36 @@ durable unlink of all forks and segments before allocator exclusion can
 be lifted. Reconciliation cannot recover ownership whose transaction
 status has already aged out.
 
+## Physical reclamation
+
+On a writable primary a superuser can call
+`lsm_rewrite_reclaim(tablespace, relfilenumber)` for an aborted,
+obsolete, or abandoned replacement in the current database's
+`pg_default` tablespace. The backend conditionally locks the source
+relation OID, requires an unambiguous checksummed outcome for the exact
+replacement, rejects active or prepared ownership, and rechecks that
+the replacement has no reverse catalog mapping. The session protects
+the current database from DROP DATABASE. Other tablespaces remain
+outside the administrative cleanup path.
+
+The primary flushes `SMGR/REWRITE_RECLAIM` before it syncs a matching
+`.reclaiming` intent and unlinks storage. The checkpoint-start interlock
+spans WAL insertion through cleanup and completion. PostgreSQL's
+immediate storage-manager unlink discards buffers and invalidates
+cached storage handles. An exact fork-and-segment scan removes stragglers
+beyond gaps, and directory fsync makes the unlinks durable. The final
+`.reclaimed` marker is installed by durable rename. Redo validates the
+same ownership and outcome evidence and repeats cleanup idempotently.
+If an I/O error ends cleanup after durable intent, the administrator can
+retry the same locator even after a later checkpoint.
+
+The original reservation stays as a tombstone after reclamation. The
+allocator still excludes the locator. A backup can contain a sidecar
+from a newer allocation while replaying an older owner's WAL. Safe
+release requires distinguishing those incarnations through backup,
+redo and checkpoint horizons. Automatic reclamation and allocator
+release remain disabled.
+
 ## Reservation WAL
 
 After syncing the local sidecar, the backend logs a
@@ -112,5 +140,5 @@ requires the updated binary for replay.
 
 The reserve record establishes ownership. Abort evidence comes from
 native abort WAL and publication evidence comes from commit WAL.
-Physical reclamation requires a separate retirement protocol. Interrupted
-replay and PITR across ownership retirement still need validation.
+Allocator release requires a separate retirement protocol. PITR across
+locator reuse still needs validation.
