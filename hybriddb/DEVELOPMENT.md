@@ -154,6 +154,27 @@ row estimate. Run the validation command above to reproduce the
 build and suite. Reclamation and retirement remain gated, so no cleanup
 performance numbers were collected.
 
+### Durable crash reconciliation
+
+`lsm_rewrite_reconcile(tablespace, relfilenumber)` reconciles one
+reservation in the current database. It conditionally locks the source
+relation, checks source and replacement catalog identity, excludes
+active and prepared ownership, and requires retained transaction status
+for both full XIDs. `SMGR/REWRITE_ABANDON` durably records the decision
+and reconstructs the evidence during redo. The function updates the
+catalog version and requires a compatible initialized cluster.
+
+The clean assertion build passed all 14 HybridDB scripts. The generation
+test reconciled crash points from reservation through run construction,
+reconstructed a missing abandonment sidecar during replay, verified that
+the sidecar survived WAL recycling, and checked the original rows and
+indexed reads. The outcome test declined prepared and ambiguous
+reservations. Physical backup, PITR across rewrite commit and 28
+assertions across recovery TAP 013 and 021 passed. PostgreSQL
+`check-world` passed, including 229 core SQL and 131 isolation tests.
+Use the validation command above with a freshly initialized cluster. No cleanup
+benchmarks were run.
+
 ## Single-node implementation checklist
 
 - [x] Native LSM rows, stable logical TIDs, native B-tree CRUD, snapshot
@@ -177,8 +198,10 @@ performance numbers were collected.
 - [x] Describe active, prepared, published, aborted, obsolete, unresolved
   and ambiguous reservations through a read-only administrative function.
 - [x] Durable evidence for same-transaction superseded or dropped replacements.
-- [ ] Resolve reservations whose creator crashed without transaction
-  completion WAL. Diagnostic transaction status does not authorize unlink.
+- [x] Persist abandonment evidence for unresolved crashes with retained
+  transaction status and a surviving, unchanged source locator.
+- [ ] Resolve aged-out ownership and cases without an unchanged source
+  where independent durable evidence can prove abandonment.
 - [ ] Physical orphan reclamation and durable reservation retirement.
   Reclaim only after outcome and unlink are durable and replay cannot
   recreate the replacement.
@@ -245,13 +268,8 @@ same Docker limits as the test command above.
 
 ### Next code changes
 
-- Storage lifecycle. Reconcile unresolved reservations in
-  `catalog/storage.c` before enabling physical unlink or locator release.
-  If a crash leaves no completion WAL, the reservation establishes full
-  transaction and locator identity, but the replacement may still belong
-  to a prepared transaction. Distinguish pending and abandoned ownership
-  using durable transaction evidence, and retain ambiguous records.
-  To retire a resolved locator, add an SMGR retirement WAL record bound to
+- Storage lifecycle. To retire a resolved locator, add an SMGR retirement
+  WAL record bound to
   its exact ownership record. Implement replay and a checkpoint interlock
   with durable fork and segment cleanup in `storage/smgr`, then release the
   allocator reservation only after the replay boundary is accounted for.

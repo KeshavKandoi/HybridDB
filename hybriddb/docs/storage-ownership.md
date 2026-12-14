@@ -64,12 +64,39 @@ transaction IDs outside the retained status horizon remain unresolved.
 Recovery observations are reported as `recovery` until promotion.
 The results are diagnostic observations and may change during a scan.
 
-All reservations are retained. Reconciliation still needs durable
-evidence for crashes without completion WAL before it can authorize
-any cleanup. Retirement needs
-durable unlink, database and tablespace lifecycle coordination, and a
+All reservations are retained. Crash reconciliation supplies durable
+evidence for eligible reservations. Cleanup needs a separate retirement
+protocol with durable unlink, database and tablespace lifecycle
+coordination, and a
 replay boundary that prevents locator reuse while WAL can recreate the
 abandoned file.
+
+## Crash reconciliation
+
+A superuser on a writable primary can call
+`lsm_rewrite_reconcile(tablespace, relfilenumber)` for one reservation
+in the current database. The operation conditionally locks the original
+relation exclusively. It requires the recorded source locator to remain
+current and the replacement to have no reverse catalog mapping. It
+checks the reservation and outcome sidecars, excludes prepared and
+active owners, and requires both full transaction IDs to remain within
+the retained transaction-status range. A committed creator or parent,
+uncertain ownership, a changed source, or a missing source causes the
+operation to decline.
+
+The proof is written as `SMGR/REWRITE_ABANDON` with the exact ownership
+record. The primary holds the checkpoint-start interlock from WAL
+insertion through WAL flush and sidecar synchronization. Redo checks
+the payload and checksum, advances the minimum recovery point, restores
+the reservation if needed, and reconstructs the `.abandoned` sidecar.
+The existing sidecar writer accepts exact matches and matching partial
+prefixes. An already reconciled locator is skipped on subsequent calls.
+
+The proof retains the allocator exclusion and does not unlink files.
+Retirement needs its own record and checkpoint/replay boundary, plus
+durable unlink of all forks and segments before allocator exclusion can
+be lifted. Reconciliation cannot recover ownership whose transaction
+status has already aged out.
 
 ## Reservation WAL
 

@@ -32,6 +32,11 @@ check_status() {
         WHERE relfilenumber = $1")" = "$2"
 }
 
+check_unreconciled() {
+    test "$(sql -c "SELECT lsm_rewrite_reconcile(tablespace, relfilenumber)
+        FROM lsm_rewrite_reservations() WHERE relfilenumber = $1")" = f
+}
+
 initdb --no-sync --wal-segsize=1 --data-checksums --locale=C -A trust >/dev/null
 start
 sql -c 'CREATE TABLE rows (id int PRIMARY KEY) USING lsm'
@@ -48,6 +53,7 @@ prepared=$(sql -c "BEGIN; SELECT lsm_compact('rows');
     SELECT pg_relation_filenode('rows'); PREPARE TRANSACTION 'rewrite'" | replacement)
 test -z "$(find "$PGDATA/pg_lsm" -name "*.$prepared.aborted")"
 check_status "$prepared" prepared
+check_unreconciled "$prepared"
 sql -c "ROLLBACK PREPARED 'rewrite'"
 check_status "$prepared" aborted
 
@@ -128,11 +134,13 @@ test "${#prepared_chain[@]}" = 2
 prepared_commit=${prepared_chain[1]}
 check_status "${prepared_chain[0]}" prepared
 check_status "$prepared_commit" prepared
+check_unreconciled "$prepared_commit"
 test -z "$(find "$PGDATA/pg_lsm" -name "*.$prepared_commit.published")"
 pg_ctl -w -m immediate stop >/dev/null
 start
 test "$(sql -c "SELECT count(*) FROM pg_prepared_xacts WHERE gid='publish'")" = 1
 check_status "$prepared_commit" prepared
+check_unreconciled "$prepared_commit"
 sql -c "COMMIT PREPARED 'publish'"
 check_status "${prepared_chain[0]}" obsolete
 check_publication "$prepared_commit"
@@ -169,6 +177,7 @@ bad_outcome=$(find "$PGDATA/pg_lsm" -name "*.$dropped.obsolete")
 test -n "$bad_outcome"
 truncate -s 5 "$bad_outcome"
 check_status "$dropped" ambiguous
+check_unreconciled "$dropped"
 test -f "${bad_outcome%.obsolete}"
 echo 'Rewrite diagnostics distinguished prepared, published, obsolete and ambiguous ownership'
 

@@ -226,6 +226,19 @@ if pg_config --configure | grep -q -- '--enable-injection-points'; then
             check "$owner_digest" "SELECT md5(pg_read_binary_file('pg_lsm/$owner'))"
             check unresolved_inactive "SELECT status FROM lsm_rewrite_reservations()
                 WHERE relfilenumber = ${owner##*.}"
+            check t "SELECT lsm_rewrite_reconcile(${owner%%.*}, ${owner##*.})"
+            check abandoned "SELECT status FROM lsm_rewrite_reservations()
+                WHERE relfilenumber = ${owner##*.}"
+            check f "SELECT lsm_rewrite_reconcile(${owner%%.*}, ${owner##*.})"
+            cmp "$PGDATA/pg_lsm/$owner" "$PGDATA/pg_lsm/$owner.abandoned"
+            if [ "$point" = lsm-rewrite-after-ownership ]; then
+                pg_ctl -w -m immediate stop >/dev/null
+                rm -- "$PGDATA/pg_lsm/$owner.abandoned"
+                start
+                cmp "$PGDATA/pg_lsm/$owner" "$PGDATA/pg_lsm/$owner.abandoned"
+                check abandoned "SELECT status FROM lsm_rewrite_reservations()
+                    WHERE relfilenumber = ${owner##*.}"
+            fi
         fi
         test "$stable" = "$(file_number)"
         while read -r orphan; do
@@ -262,6 +275,7 @@ sql -c 'CHECKPOINT' -c 'CHECKPOINT' >/dev/null
 check t "SELECT NOT EXISTS (SELECT FROM pg_ls_waldir() WHERE name = '$segment')"
 if [ -n "${reservation:-}" ]; then
     check "$reservation_digest" "SELECT md5(pg_read_binary_file('pg_lsm/$reservation'))"
+    cmp "$PGDATA/pg_lsm/$reservation" "$PGDATA/pg_lsm/$reservation.abandoned"
     check t "SELECT (pg_stat_file('${old_path%/*}/${reservation##*.}', true)).size IS NULL"
 fi
 pg_ctl -w -m immediate stop >/dev/null
