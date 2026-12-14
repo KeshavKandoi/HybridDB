@@ -1,0 +1,80 @@
+#!/usr/bin/env bash
+set -euo pipefail
+scratch=$(mktemp -d)
+export PGDATA="$scratch/primary" PGHOST="$scratch"
+cleanup() {
+    local status=$?
+    for dir in "$scratch/before" "$scratch/after" "$PGDATA"; do
+        pg_ctl -D "$dir" -w -m immediate stop >/dev/null 2>&1 || true
+    done
+    if [ "$status" -ne 0 ]; then
+        for log in "$scratch"/*.log; do
+            [ ! -f "$log" ] || tail -70 "$log" >&2
+        done
+    fi
+    rm -rf -- "$scratch"
+}
+trap cleanup EXIT
+sql() { psql -X -v ON_ERROR_STOP=1 -At -d postgres "$@"; }
+
+mkdir "$scratch/archive"
+initdb --no-sync --wal-segsize=1 --data-checksums --locale=C -A trust >/dev/null
+cat >> "$PGDATA/postgresql.conf" <<CONFIG
+archive_mode = on
+archive_command = 'cp %p $scratch/archive/%f'
+CONFIG
+pg_ctl -w -l "$scratch/primary.log" -o "-k $PGHOST -c listen_addresses=''" start >/dev/null
+sql -c 'CREATE TABLE rows (id int PRIMARY KEY) USING lsm'
+sql -c 'COPY rows FROM STDIN' < <(seq 10000)
+original=$(sql -c "SELECT pg_relation_filenode('rows')")
+pg_basebackup -D "$scratch/before" -X stream --checkpoint=fast
+cp -a "$scratch/before" "$scratch/after"
+
+sql -c "SELECT pg_create_restore_point('before_rewrite')"
+sql -c "SELECT lsm_compact('rows')"
+published=$(sql -c "SELECT pg_relation_filenode('rows')")
+test "$original" != "$published"
+owner=$(find "$PGDATA/pg_lsm" -name "*.$published")
+cmp "$owner" "$owner.published"
+archive_segment=$(sql -c "SELECT pg_walfile_name(pg_create_restore_point('after_rewrite'))")
+sql -c 'SELECT pg_switch_wal()'
+for attempt in {1..200}; do
+    if [ -f "$scratch/archive/$archive_segment" ] &&
+       [ -f "$PGDATA/pg_wal/archive_status/$archive_segment.done" ]; then
+        break
+    fi
+    sleep 0.05
+done
+test "$attempt" -lt 200
+
+restore() {
+    local when=$1 port=$2 expected=$3 dir="$scratch/$1" attempt
+    cat >> "$dir/postgresql.auto.conf" <<CONFIG
+restore_command = 'cp $scratch/archive/%f %p'
+recovery_target_name = '${when}_rewrite'
+recovery_target_action = 'promote'
+archive_mode = off
+hot_standby = off
+CONFIG
+    touch "$dir/recovery.signal"
+    pg_ctl -D "$dir" -w -l "$scratch/$when.log" \
+        -o "-k $PGHOST -p $port -c listen_addresses=''" start >/dev/null
+    for attempt in {1..200}; do
+        if [ "$(PGPORT=$port sql -c 'SELECT pg_is_in_recovery()' 2>/dev/null)" = f ]; then
+            break
+        fi
+        sleep 0.05
+    done
+    test "$attempt" -lt 200
+    test "$(PGPORT=$port sql -c "SELECT pg_relation_filenode('rows')")" = "$expected"
+    test "$(PGPORT=$port sql -c 'SELECT count(*) FROM rows')" = 10000
+    test "$(PGPORT=$port sql -c 'SELECT id FROM rows WHERE id = 42')" = 42
+}
+
+restore before 55473 "$original"
+test ! -e "$scratch/before/pg_lsm/${owner##*/}"
+test ! -e "$scratch/before/pg_lsm/${owner##*/}.published"
+restore after 55474 "$published"
+cmp "$owner" "$scratch/after/pg_lsm/${owner##*/}"
+cmp "$owner" "$scratch/after/pg_lsm/${owner##*/}.published"
+echo 'PITR selected the correct source and replacement before and after rewrite commit'

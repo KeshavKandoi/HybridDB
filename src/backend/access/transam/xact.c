@@ -35,6 +35,7 @@
 #include "catalog/namespace.h"
 #include "catalog/pg_enum.h"
 #include "catalog/storage.h"
+#include "catalog/storage_xlog.h"
 #include "commands/async.h"
 #include "commands/tablecmds.h"
 #include "commands/trigger.h"
@@ -1317,6 +1318,8 @@ RecordTransactionCommit(void)
 	SharedInvalidationMessage *invalMessages = NULL;
 	bool		RelcacheInitFileInval = false;
 	bool		wrote_xlog;
+	int			nrewrites = 0;
+	RewriteOwnership *rewrites = NULL;
 
 	/*
 	 * Log pending invalidations for logical decoding of in-progress
@@ -1336,6 +1339,18 @@ RecordTransactionCommit(void)
 		nmsgs = xactGetCommittedInvalidationMessages(&invalMessages,
 													 &RelcacheInitFileInval);
 	wrote_xlog = (XactLastRecEnd != 0);
+
+	if (markXidCommitted && nrels > 0)
+	{
+		RelFileLocator *abortrels;
+		int			nabort = smgrGetPendingDeletes(false, &abortrels);
+
+		nrewrites = RelationGetRewritePublications(xid, nchildren, children,
+												   nrels, rels, nabort, abortrels,
+												   &rewrites);
+		if (abortrels != NULL)
+			pfree(abortrels);
+	}
 
 	/*
 	 * If we haven't been assigned an XID yet, we neither can, nor do we want
@@ -1435,7 +1450,8 @@ RecordTransactionCommit(void)
 							nmsgs, invalMessages,
 							RelcacheInitFileInval,
 							MyXactFlags,
-							InvalidTransactionId, NULL /* plain commit */ );
+							InvalidTransactionId, NULL,
+							nrewrites, rewrites);
 
 		if (replorigin)
 			/* Move LSNs forward for this replication origin */
@@ -1527,6 +1543,8 @@ RecordTransactionCommit(void)
 	 */
 	if (markXidCommitted)
 	{
+		RelationRecordRewritePublications(nrewrites, (const char *) rewrites,
+										  XactLastRecEnd);
 		MyProc->delayChkptFlags &= ~DELAY_CHKPT_START;
 		END_CRIT_SECTION();
 	}
@@ -1557,6 +1575,9 @@ cleanup:
 		pfree(rels);
 	if (ndroppedstats)
 		pfree(droppedstats);
+
+	if (rewrites != NULL)
+		pfree(rewrites);
 
 	return latestXid;
 }
@@ -5808,7 +5829,8 @@ XactLogCommitRecord(TimestampTz commit_time,
 					int nmsgs, SharedInvalidationMessage *msgs,
 					bool relcacheInval,
 					int xactflags, TransactionId twophase_xid,
-					const char *twophase_gid)
+					const char *twophase_gid,
+					int nrewrites, RewriteOwnership *rewrites)
 {
 	xl_xact_commit xlrec;
 	xl_xact_xinfo xl_xinfo;
@@ -5824,6 +5846,8 @@ XactLogCommitRecord(TimestampTz commit_time,
 	Assert(CritSectionCount > 0);
 
 	xl_xinfo.xinfo = 0;
+	if (nrewrites > 0)
+		xl_xinfo.xinfo |= XACT_XINFO_HAS_REWRITE_PUBLICATIONS;
 
 	/* decide between a plain and 2pc commit */
 	if (!TransactionIdIsValid(twophase_xid))
@@ -5959,6 +5983,12 @@ XactLogCommitRecord(TimestampTz commit_time,
 
 	if (xl_xinfo.xinfo & XACT_XINFO_HAS_ORIGIN)
 		XLogRegisterData((char *) (&xl_origin), sizeof(xl_xact_origin));
+
+	if (nrewrites > 0)
+	{
+		XLogRegisterData((char *) &nrewrites, sizeof(nrewrites));
+		XLogRegisterData((char *) rewrites, nrewrites * sizeof(*rewrites));
+	}
 
 	/* we allow filtering by xacts */
 	XLogSetRecordFlags(XLOG_INCLUDE_ORIGIN);
@@ -6205,6 +6235,8 @@ xact_redo_commit(xl_xact_parsed_commit *parsed,
 	}
 
 	/* Make sure files supposed to be dropped are dropped */
+	RelationRecordRewritePublications(parsed->nrewrites, parsed->rewrites, lsn);
+
 	if (parsed->nrels > 0)
 	{
 		/*

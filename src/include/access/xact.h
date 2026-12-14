@@ -194,6 +194,7 @@ typedef struct SavedTransactionCharacteristics
 #define XACT_XINFO_HAS_AE_LOCKS			(1U << 6)
 #define XACT_XINFO_HAS_GID				(1U << 7)
 #define XACT_XINFO_HAS_DROPPED_STATS	(1U << 8)
+#define XACT_XINFO_HAS_REWRITE_PUBLICATIONS (1U << 9)
 
 /*
  * Also stored in xinfo, these indicating a variety of additional actions that
@@ -324,6 +325,7 @@ typedef struct xl_xact_commit
 	/* xl_xact_twophase follows if XINFO_HAS_TWOPHASE */
 	/* twophase_gid follows if XINFO_HAS_GID. As a null-terminated string. */
 	/* xl_xact_origin follows if XINFO_HAS_ORIGIN, stored unaligned! */
+	/* Rewrite count and RewriteOwnership records follow if XINFO_HAS_REWRITE_PUBLICATIONS. */
 } xl_xact_commit;
 #define MinSizeOfXactCommit (offsetof(xl_xact_commit, xact_time) + sizeof(TimestampTz))
 
@@ -397,6 +399,8 @@ typedef struct xl_xact_parsed_commit
 
 	XLogRecPtr	origin_lsn;
 	TimestampTz origin_timestamp;
+	int			nrewrites;
+	const char *rewrites;
 } xl_xact_parsed_commit;
 
 typedef xl_xact_parsed_commit xl_xact_parsed_prepare;
@@ -494,6 +498,7 @@ extern void MarkSubxactTopXidLogged(void);
 
 extern int	xactGetCommittedChildren(TransactionId **ptr);
 
+struct RewriteOwnership;
 extern XLogRecPtr XactLogCommitRecord(TimestampTz commit_time,
 									  int nsubxacts, TransactionId *subxacts,
 									  int nrels, RelFileLocator *rels,
@@ -503,7 +508,8 @@ extern XLogRecPtr XactLogCommitRecord(TimestampTz commit_time,
 									  bool relcacheInval,
 									  int xactflags,
 									  TransactionId twophase_xid,
-									  const char *twophase_gid);
+									  const char *twophase_gid,
+									  int nrewrites, struct RewriteOwnership *rewrites);
 
 extern XLogRecPtr XactLogAbortRecord(TimestampTz abort_time,
 									 int nsubxacts, TransactionId *subxacts,

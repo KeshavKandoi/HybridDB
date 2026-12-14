@@ -59,17 +59,20 @@ for locator in "$rolled_back" "$savepoint" "$prepared"; do
     check_evidence "$locator"
 done
 
-# Force the WAL containing the abort records out of the retained range.
-abort_segment=$(sql -c 'SELECT pg_walfile_name(pg_current_wal_insert_lsn())')
-sql -c 'CHECKPOINT'
-for attempt in {1..40}; do
-    sql -c 'CREATE TABLE wal_padding AS SELECT i, repeat(md5(i::text),20)
-        FROM generate_series(1,3000) i' -c 'DROP TABLE wal_padding'         -c 'SELECT pg_switch_wal()' -c 'CHECKPOINT' >/dev/null
-    if [ ! -f "$PGDATA/pg_wal/$abort_segment" ]; then
-        break
-    fi
-done
-test ! -f "$PGDATA/pg_wal/$abort_segment"
+recycle_completion_wal() {
+    segment=$(sql -c 'SELECT pg_walfile_name(pg_current_wal_insert_lsn())')
+    sql -c 'CHECKPOINT'
+    for attempt in {1..40}; do
+        sql -c 'CREATE TABLE wal_padding AS SELECT i, repeat(md5(i::text),20)
+            FROM generate_series(1,3000) i' -c 'DROP TABLE wal_padding'         -c 'SELECT pg_switch_wal()' -c 'CHECKPOINT' >/dev/null
+        if [ ! -f "$PGDATA/pg_wal/$segment" ]; then
+            break
+        fi
+    done
+    test ! -f "$PGDATA/pg_wal/$segment"
+}
+
+recycle_completion_wal
 pg_ctl -w -m immediate stop >/dev/null
 start
 for locator in "$rolled_back" "$savepoint" "$prepared"; do
@@ -79,3 +82,53 @@ test "$(sql -c "SELECT pg_relation_filenode('rows')")" = "$original"
 test "$(sql -c 'SELECT count(*) FROM rows')" = 10000
 test "$(sql -c 'SELECT id FROM rows WHERE id=42')" = 42
 echo 'Rewrite abort evidence survived crash replay and WAL recycling'
+
+check_publication() {
+    local reservation
+    reservation=$(find "$PGDATA/pg_lsm" -name "*.$1")
+    test -n "$reservation"
+    cmp "$reservation" "$reservation.published"
+}
+
+sql -c 'CHECKPOINT'
+mapfile -t publications < <(sql -c "BEGIN; SAVEPOINT removed; SELECT lsm_compact('rows');
+    SELECT 'locator:' || pg_relation_filenode('rows'); ROLLBACK TO removed;
+    SAVEPOINT kept; SELECT lsm_compact('rows');
+    SELECT 'locator:' || pg_relation_filenode('rows'); RELEASE kept; COMMIT" |
+    sed -n 's/^locator://p')
+test "${#publications[@]}" = 2
+discarded=${publications[0]}
+published=${publications[1]}
+check_evidence "$discarded"
+test -z "$(find "$PGDATA/pg_lsm" -name "*.$discarded.published")"
+check_publication "$published"
+
+mapfile -t chain < <(sql -c "BEGIN; SELECT lsm_compact('rows');
+    SELECT 'locator:' || pg_relation_filenode('rows'); SELECT lsm_compact('rows');
+    SELECT 'locator:' || pg_relation_filenode('rows'); COMMIT" |
+    sed -n 's/^locator://p')
+test "${#chain[@]}" = 2
+test -z "$(find "$PGDATA/pg_lsm" -name "*.${chain[0]}.published")"
+check_publication "${chain[1]}"
+
+prepared_commit=$(sql -c "BEGIN; SELECT lsm_compact('rows');
+    SELECT pg_relation_filenode('rows'); PREPARE TRANSACTION 'publish'" | replacement)
+test -z "$(find "$PGDATA/pg_lsm" -name "*.$prepared_commit.published")"
+pg_ctl -w -m immediate stop >/dev/null
+start
+test "$(sql -c "SELECT count(*) FROM pg_prepared_xacts WHERE gid='publish'")" = 1
+sql -c "COMMIT PREPARED 'publish'"
+check_publication "$prepared_commit"
+
+pg_ctl -w -m immediate stop >/dev/null
+rm -- "$PGDATA"/pg_lsm/*."$prepared_commit".published
+start
+check_publication "$prepared_commit"
+test "$(sql -c "SELECT pg_relation_filenode('rows')")" = "$prepared_commit"
+test "$(sql -c 'SELECT count(*) FROM rows')" = 10000
+test "$(sql -c 'SELECT id FROM rows WHERE id=42')" = 42
+recycle_completion_wal
+pg_ctl -w -m immediate stop >/dev/null
+start
+check_publication "$prepared_commit"
+echo 'Rewrite publication evidence survived savepoints, prepared recovery and commit replay'

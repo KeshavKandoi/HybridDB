@@ -49,12 +49,14 @@ abort_expected=$(sql -Atc "SELECT md5(pg_read_binary_file('pg_lsm/$abort_ownersh
 wait "$backup"
 # Force the restored directory to represent a copy taken before the new entries.
 rm -f -- "$scratch/restore/pg_lsm/$ownership" \
+    "$scratch/restore/pg_lsm/$ownership.published" \
     "$scratch/restore/pg_lsm/$abort_ownership" \
     "$scratch/restore/pg_lsm/$abort_ownership.aborted"
 pg_ctl -D "$scratch/restore" -w -l "$scratch/restore.log" \
     -o "-k $PGHOST -p 55473 -c listen_addresses=''" start >/dev/null
 export PGPORT=55473
 test "$(sql -Atc "SELECT md5(pg_read_binary_file('pg_lsm/$ownership'))")" = "$expected"
+test "$(sql -Atc "SELECT md5(pg_read_binary_file('pg_lsm/$ownership.published'))")" = "$expected"
 test "$(sql -Atc "SELECT md5(pg_read_binary_file('pg_lsm/$abort_ownership'))")" = "$abort_expected"
 test "$(sql -Atc "SELECT md5(pg_read_binary_file('pg_lsm/$abort_ownership.aborted'))")" = "$abort_expected"
 test "$(sql -Atc 'SELECT count(*) FROM rows')" = 10000

@@ -27,21 +27,31 @@ without a reservation remain unidentified.
 
 ## Reconciliation contract
 
-The registry persists reservations and exact abort evidence. Native abort
-WAL yields an `.aborted` copy of the checksummed reservation when the
-replacement locator and full creating transaction ID match. All
-reservations are retained, including those from successful compactions
-and ordinary rollbacks. There is no startup unlink, record retirement,
-or automatic cleanup. Administrators can inspect the reservation names
-with `SELECT * FROM pg_ls_dir('pg_lsm')` as a superuser.
+The registry persists reservations, exact abort evidence and successful
+publication evidence. Native abort WAL yields an `.aborted` copy of the
+checksummed reservation when the replacement locator and full creating
+transaction ID match. Successful commit WAL carries the full reservation
+for each surviving replacement and produces a `.published` copy.
 
-The next dependency is durable per-locator evidence of successful
-publication, followed by a recovery-time reconciler. It must
-validate the reservation checksum, distinguish subtransaction rollback
-from top-level commit, interlock with database and tablespace lifecycle,
-and retain a reservation until unlink is durable and replay can no
-longer recreate the file. Reservation replay is covered below. Binary-upgrade assignment and
-asynchronous publication are outside this path.
+Publication candidates come from the abort-delete list, which identifies
+replacements created in the committing transaction and its surviving
+subtransactions. The commit-delete list must contain the source and must
+omit the replacement. This excludes a replacement superseded or dropped
+in the same transaction. COMMIT PREPARED uses the two pending-delete lists
+already serialized in the prepare state.
+
+A checkpoint waits until commit WAL and publication evidence are durable.
+Redo reconstructs missing or partial publication files from commit WAL.
+`test-rewrite-outcome`, `test-rewrite-backup` and `test-rewrite-pitr`
+cover transaction completion, crash replay, WAL recycling, physical
+backup and recovery targets on both sides of the commit.
+
+Reconciliation and retirement remain open. Reservations without
+completion evidence can include prepared transactions or backends lost
+during a rewrite. All reservations are retained. Retirement needs
+durable unlink, database and tablespace lifecycle coordination, and a
+replay boundary that prevents locator reuse while WAL can recreate the
+abandoned file.
 
 ## Reservation WAL
 
@@ -56,7 +66,6 @@ and never unlinks relation storage. This is a new WAL record type that
 requires the updated binary for replay.
 
 The reserve record establishes ownership. Abort evidence comes from
-native transaction completion WAL. Physical reclamation requires a
-separate, validated retirement protocol. Interrupted replay and PITR
-across ownership retirement remain to be validated when a reconciler
-exists.
+native abort WAL and publication evidence comes from commit WAL.
+Physical reclamation requires a separate retirement protocol. Interrupted
+replay and PITR across ownership retirement still need validation.

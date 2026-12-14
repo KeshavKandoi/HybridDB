@@ -80,14 +80,14 @@ RelationRewriteLocatorReserved(RelFileLocator locator)
  * including a prefix of a file copied while it was being written.
  */
 static void
-write_rewrite_ownership(const RewriteOwnership *record, bool redo, bool aborted)
+write_rewrite_ownership(const RewriteOwnership *record, bool redo, const char *suffix)
 {
 	char		path[MAXPGPATH];
 	int			fd;
 
 	snprintf(path, sizeof(path), REWRITE_OWNERSHIP_DIR "/%u.%u.%u%s",
 			 record->replacement.spcOid, record->replacement.dbOid,
-			 record->replacement.relNumber, aborted ? ".aborted" : "");
+			 record->replacement.relNumber, suffix);
 
 	if (MakePGDirectory(REWRITE_OWNERSHIP_DIR) < 0 && errno != EEXIST)
 		ereport(ERROR,
@@ -135,6 +135,127 @@ write_rewrite_ownership(const RewriteOwnership *record, bool redo, bool aborted)
 	fsync_fname(REWRITE_OWNERSHIP_DIR, true);
 }
 
+static bool
+read_rewrite_ownership(RelFileLocator locator, FullTransactionId next,
+					   TransactionId xid, int nchildren,
+					   const TransactionId *children, RewriteOwnership *record)
+{
+	char		path[MAXPGPATH];
+	TransactionId creator;
+	pg_crc32c	crc;
+	ssize_t		nread;
+	int			fd;
+
+	snprintf(path, sizeof(path), REWRITE_OWNERSHIP_DIR "/%u.%u.%u",
+			 locator.spcOid, locator.dbOid, locator.relNumber);
+	fd = OpenTransientFile(path, O_RDONLY | PG_BINARY);
+	if (fd < 0)
+	{
+		if (errno == ENOENT)
+			return false;
+		ereport(ERROR,
+				(errcode_for_file_access(),
+				 errmsg("could not open rewrite ownership file \"%s\": %m", path)));
+	}
+
+	nread = pg_pread(fd, record, sizeof(*record), 0);
+	if (nread < 0)
+		ereport(ERROR,
+				(errcode_for_file_access(),
+				 errmsg("could not read rewrite ownership file \"%s\": %m", path)));
+	if (CloseTransientFile(fd) != 0)
+		ereport(ERROR,
+				(errcode_for_file_access(),
+				 errmsg("could not close rewrite ownership file \"%s\": %m", path)));
+	if (nread != sizeof(*record) || record->version != REWRITE_OWNERSHIP_VERSION ||
+		!RelFileLocatorEquals(record->replacement, locator))
+		return false;
+
+	INIT_CRC32C(crc);
+	COMP_CRC32C(crc, record, offsetof(RewriteOwnership, crc));
+	FIN_CRC32C(crc);
+	if (!EQ_CRC32C(crc, record->crc))
+		return false;
+
+	creator = XidFromFullTransactionId(record->creator);
+	if (creator != xid)
+	{
+		int			child;
+
+		for (child = 0; child < nchildren; child++)
+			if (children[child] == creator)
+				break;
+		if (child == nchildren)
+			return false;
+	}
+	if (!FullTransactionIdEquals(record->creator,
+								 FullTransactionIdFromAllowableAt(next, creator)))
+		return false;
+	return true;
+}
+
+static bool
+rewrite_locator_in_list(RelFileLocator locator, int nrels,
+						const RelFileLocator *rels)
+{
+	for (int i = 0; i < nrels; i++)
+		if (RelFileLocatorEquals(locator, rels[i]))
+			return true;
+	return false;
+}
+
+/* The abort list supplies candidates, and the commit list rules out rewrites
+ * subsequently superseded or dropped in the same transaction. */
+int
+RelationGetRewritePublications(TransactionId xid, int nchildren,
+							   const TransactionId *children,
+							   int ncommit, const RelFileLocator *commitrels,
+							   int nabort, const RelFileLocator *abortrels,
+							   RewriteOwnership **records)
+{
+	FullTransactionId next;
+	int			count = 0;
+
+	*records = NULL;
+	if (ncommit == 0 || nabort == 0)
+		return 0;
+
+	next = ReadNextFullTransactionId();
+	for (int i = 0; i < nabort; i++)
+	{
+		RewriteOwnership record;
+
+		if (!read_rewrite_ownership(abortrels[i], next, xid, nchildren,
+									children, &record) ||
+			!FullTransactionIdEquals(record.top_creator,
+									 FullTransactionIdFromAllowableAt(next, xid)) ||
+			!rewrite_locator_in_list(record.source, ncommit, commitrels) ||
+			rewrite_locator_in_list(record.replacement, ncommit, commitrels))
+			continue;
+
+		if (*records == NULL)
+			*records = palloc_array(RewriteOwnership, nabort);
+		(*records)[count++] = record;
+	}
+	return count;
+}
+
+void
+RelationRecordRewritePublications(int count, const char *records, XLogRecPtr lsn)
+{
+	if (count == 0)
+		return;
+	XLogFlush(lsn);
+	for (int i = 0; i < count; i++)
+	{
+		RewriteOwnership record;
+
+		/* Commit WAL can place the array at an unaligned offset. */
+		memcpy(&record, records + i * sizeof(record), sizeof(record));
+		write_rewrite_ownership(&record, true, ".published");
+	}
+}
+
 /*
  * An abort WAL record lists the physical files this transaction may drop.
  * Match both the locator and its creating XID before persisting evidence.
@@ -149,57 +270,10 @@ RelationRecordRewriteAborts(int nrels, const RelFileLocator *rels,
 
 	for (int i = 0; i < nrels; i++)
 	{
-		char		path[MAXPGPATH];
 		RewriteOwnership record;
-		TransactionId creator;
-		pg_crc32c	crc;
-		ssize_t		nread;
-		int			fd;
 
-		snprintf(path, sizeof(path), REWRITE_OWNERSHIP_DIR "/%u.%u.%u",
-				 rels[i].spcOid, rels[i].dbOid, rels[i].relNumber);
-		fd = OpenTransientFile(path, O_RDONLY | PG_BINARY);
-		if (fd < 0)
-		{
-			if (errno == ENOENT)
-				continue;
-			ereport(ERROR,
-					(errcode_for_file_access(),
-					 errmsg("could not open rewrite ownership file \"%s\": %m", path)));
-		}
-
-		nread = pg_pread(fd, &record, sizeof(record), 0);
-		if (nread < 0)
-			ereport(ERROR,
-					(errcode_for_file_access(),
-					 errmsg("could not read rewrite ownership file \"%s\": %m", path)));
-		if (CloseTransientFile(fd) != 0)
-			ereport(ERROR,
-					(errcode_for_file_access(),
-					 errmsg("could not close rewrite ownership file \"%s\": %m", path)));
-		if (nread != sizeof(record) || record.version != REWRITE_OWNERSHIP_VERSION ||
-			!RelFileLocatorEquals(record.replacement, rels[i]))
-			continue;
-
-		INIT_CRC32C(crc);
-		COMP_CRC32C(crc, &record, offsetof(RewriteOwnership, crc));
-		FIN_CRC32C(crc);
-		if (!EQ_CRC32C(crc, record.crc))
-			continue;
-
-		creator = XidFromFullTransactionId(record.creator);
-		if (creator != xid)
-		{
-			int			child;
-
-			for (child = 0; child < nchildren; child++)
-				if (children[child] == creator)
-					break;
-			if (child == nchildren)
-				continue;
-		}
-		if (!FullTransactionIdEquals(record.creator,
-									 FullTransactionIdFromAllowableAt(next, creator)))
+		if (!read_rewrite_ownership(rels[i], next, xid, nchildren,
+									children, &record))
 			continue;
 
 		if (!flushed)
@@ -207,7 +281,7 @@ RelationRecordRewriteAborts(int nrels, const RelFileLocator *rels,
 			XLogFlush(lsn);
 			flushed = true;
 		}
-		write_rewrite_ownership(&record, true, true);
+		write_rewrite_ownership(&record, true, ".aborted");
 	}
 }
 
@@ -290,7 +364,7 @@ RelationReserveRewrite(Relation relation, RelFileLocator replacement,
 	/* Allocate before writing ownership, then enroll before creating storage. */
 	pending = allocate_abort_delete(TopTransactionContext, replacement,
 									INVALID_PROC_NUMBER);
-	write_rewrite_ownership(&record, false, false);
+	write_rewrite_ownership(&record, false, "");
 	pending->next = pendingDeletes;
 	pendingDeletes = pending;
 	XLogBeginInsert();
@@ -1215,7 +1289,7 @@ smgr_redo(XLogReaderState *record)
 		if (ownership.version != REWRITE_OWNERSHIP_VERSION ||
 			!EQ_CRC32C(ownership.crc, crc))
 			elog(PANIC, "invalid rewrite ownership WAL record");
-		write_rewrite_ownership(&ownership, true, false);
+		write_rewrite_ownership(&ownership, true, "");
 	}
 	else if (info == XLOG_SMGR_TRUNCATE)
 	{

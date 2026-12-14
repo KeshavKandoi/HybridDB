@@ -135,6 +135,11 @@ ParseCommitRecord(uint8 info, xl_xact_commit *xlrec, xl_xact_parsed_commit *pars
 
 		data += sizeof(xl_xact_origin);
 	}
+	if (parsed->xinfo & XACT_XINFO_HAS_REWRITE_PUBLICATIONS)
+	{
+		memcpy(&parsed->nrewrites, data, sizeof(parsed->nrewrites));
+		parsed->rewrites = data + sizeof(parsed->nrewrites);
+	}
 }
 
 void
@@ -345,6 +350,8 @@ xact_desc_commit(StringInfo buf, uint8 info, xl_xact_commit *xlrec, RepOriginId 
 	xact_desc_relations(buf, "rels", parsed.nrels, parsed.xlocators);
 	xact_desc_subxacts(buf, parsed.nsubxacts, parsed.subxacts);
 	xact_desc_stats(buf, "", parsed.nstats, parsed.stats);
+	if (parsed.nrewrites > 0)
+		appendStringInfo(buf, "; rewrite publications: %d", parsed.nrewrites);
 
 	standby_desc_invalidations(buf, parsed.nmsgs, parsed.msgs, parsed.dbId,
 							   parsed.tsId,

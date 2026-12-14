@@ -28,6 +28,14 @@ extern SMgrRelation RelationCreateStorage(RelFileLocator rlocator,
 extern bool RelationRewriteLocatorReserved(RelFileLocator locator);
 extern void RelationReserveRewrite(Relation relation, RelFileLocator replacement,
 								   uint64 previous_generation);
+struct RewriteOwnership;
+extern int RelationGetRewritePublications(TransactionId xid, int nchildren,
+										   const TransactionId *children,
+										   int ncommit, const RelFileLocator *commitrels,
+										   int nabort, const RelFileLocator *abortrels,
+										   struct RewriteOwnership **records);
+extern void RelationRecordRewritePublications(int count, const char *records,
+											  XLogRecPtr lsn);
 extern void RelationRecordRewriteAborts(int nrels, const RelFileLocator *rels,
 										TransactionId xid, int nchildren,
 										const TransactionId *children, XLogRecPtr lsn);

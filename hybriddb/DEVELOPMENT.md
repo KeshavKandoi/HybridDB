@@ -20,7 +20,7 @@ HYBRIDDB_ASSERTIONS=1 hybriddb/scripts/build modified
 docker run --rm --network none --platform linux/arm64 --cpus 4 --memory 4g \
   --shm-size 512m -v "$PWD:/repo:ro" hybriddb-modified:assert bash -ec '
     make -s -C src/test/modules/injection_points install
-    for test in test-storage test-rewrite-backup test-rewrite-outcome test-lsm-upsert test-lsm-merge test-lsm-bloom test-lsm-shared-tail test-run-recovery test-lsm-sql test-lsm-btree test-lsm-tail test-lsm-generation test-lsm-crud; do
+    for test in test-storage test-rewrite-backup test-rewrite-outcome test-rewrite-pitr test-lsm-upsert test-lsm-merge test-lsm-bloom test-lsm-shared-tail test-run-recovery test-lsm-sql test-lsm-btree test-lsm-tail test-lsm-generation test-lsm-crud; do
         /repo/hybriddb/scripts/"$test"
     done
     make -s -j4 check-world
@@ -104,13 +104,33 @@ injection points, compares the abort sidecar with its reservation, and
 checks the original locator and rows. A postmaster crash before native
 completion WAL can still leave a reservation without outcome evidence.
 
-The ARM64 assertion build passed all 13 HybridDB scripts listed above
+The ARM64 assertion build passed the 13 HybridDB scripts available at that revision
 and PostgreSQL `check-world` (229 core SQL and 131 isolation tests).
 Upstream recovery TAP 013 and 021 passed all 28 assertions after
 installing `libipc-run-perl` in the disposable container. The pinned PostgreSQL build passed all 229 core SQL tests. Validation
 containers used four CPUs, 4 GiB of memory, and 512 MiB of shared memory.
 Use the validation command above to reproduce the build and test runs.
 This milestone did not run a new performance matrix.
+
+### Durable rewrite publication
+
+Starting from `f36607cb78`, `xact.c` and `twophase.c` add the full
+ownership record of each surviving replacement to commit WAL.
+`catalog/storage.c` persists it as `.published` before the checkpoint
+interlock is released. `xactdesc.c` parses and reports the publication
+count. Existing prepared state supplies both pending-delete lists.
+
+The focused assertion-build tests verified savepoint rollback and
+release, a superseded replacement, restart before COMMIT PREPARED,
+replay after commit, WAL recycling, physical backup restore, and
+recovery targets before and after commit. The clean ARM64 assertion
+build passed all 14 HybridDB scripts, PostgreSQL `check-world` (229
+core SQL and 131 isolation tests), and 28 assertions across recovery
+TAP 013 and 021. An initial incremental build retained old consumers
+of the changed WAL parser structure and failed logical decoding
+tests. Recompiling those consumers and rebuilding from the complete
+working tree resolved the failures. The validation command above
+reproduces the build and suite.
 
 ## Single-node implementation checklist
 
@@ -129,8 +149,12 @@ This milestone did not run a new performance matrix.
 - [x] Native abort enrollment before replacement storage creation. The
   generation test cancels immediately after reservation WAL and verifies
   the abort evidence while the source remains readable.
-- [ ] Complete per-rewrite outcomes for successful publication and recovery
-  of reservations whose creator crashed before writing transaction completion.
+- [x] Locator-specific successful-publication evidence in COMMIT and
+  COMMIT PREPARED, including subtransaction filtering, crash replay,
+  WAL recycling, physical backup and PITR across rewrite commit.
+- [ ] Reconcile reservations whose creator crashed before writing
+  transaction completion and classify superseded or dropped replacements
+  for reclamation.
 - [ ] Physical orphan reclamation and durable reservation retirement.
   Reclaim only after outcome and unlink are durable and replay cannot
   recreate the replacement.
@@ -197,12 +221,12 @@ same Docker limits as the test command above.
 
 ### Next code changes
 
-- Storage lifecycle. Add locator-specific publication evidence to commit WAL
-  in `access/transam/xact.c`, including COMMIT PREPARED in `twophase.c`.
-  Parse it in `xactdesc.c` and persist it in `catalog/storage.c`. A
-  replacement that was rolled back, superseded, or dropped must not be
-  classified as the surviving publication. Reconcile reservations without
-  completion evidence before allowing physical unlink or locator release.
+- Storage lifecycle. Reconcile unresolved reservations in
+  `catalog/storage.c` before enabling physical unlink or locator release.
+  If a crash leaves no completion WAL, the reservation establishes full
+  transaction and locator identity, but the replacement may still belong
+  to a prepared transaction. Distinguish pending and abandoned ownership
+  using durable transaction evidence, and retain ambiguous records.
 - Asynchronous LSM. Separate active and frozen batches from the reusable
   arenas in `lsm_stage.c`. Add ownership and pin lifetime to the persistent
   publication path in `lsm_run.c` and `lsm_directory.c`. The current cache
@@ -260,13 +284,12 @@ measurement. The reported runs used COPY in fresh clusters.
 
 ### Remaining implementation boundaries
 
-- Native abort delete lists supply exact evidence for registered replacement
-  files. Commit delete lists contain sources and cannot identify each
-  successfully published replacement. A server crash without completion WAL
-  still requires reconciliation, including the interval before the storage
-  file exists. Cleanup must retain ambiguous ownership and
-  make retirement durable after unlink and a safe WAL replay horizon.
-  Targeted PITR and interrupted cleanup remain unvalidated.
+- Native transaction completion WAL supplies durable evidence for explicit
+  aborts and surviving rewrite commits. On a crash without completion WAL,
+  reconcile against prepared ownership and recovery evidence before any
+  reclamation. Add a WAL-backed retirement action tied to durable physical
+  unlink and a safe replay horizon. PITR across rewrite commit passed.
+  PITR across retirement and interrupted cleanup still need coverage.
 - `lsm_stage.c`, `lsm_run.c` and checkpoint processing still lack
   durable unflushed generation ownership. Add restartable append and
   flush progress before allowing a commit to depend on shared memory.

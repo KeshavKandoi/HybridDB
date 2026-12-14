@@ -90,6 +90,7 @@
 #include "access/xlogutils.h"
 #include "catalog/pg_type.h"
 #include "catalog/storage.h"
+#include "catalog/storage_xlog.h"
 #include "common/string.h"
 #include "funcapi.h"
 #include "miscadmin.h"
@@ -208,7 +209,8 @@ static void RecordTransactionCommitPrepared(TransactionId xid,
 											int ninvalmsgs,
 											SharedInvalidationMessage *invalmsgs,
 											bool initfileinval,
-											const char *gid);
+											const char *gid, int nrewrites,
+											RewriteOwnership *rewrites);
 static void RecordTransactionAbortPrepared(TransactionId xid,
 										   int nchildren,
 										   TransactionId *children,
@@ -1559,13 +1561,25 @@ FinishPreparedTransaction(const char *gid, bool isCommit)
 	 * callbacks will release the locks the transaction held.
 	 */
 	if (isCommit)
+	{
+		RewriteOwnership *rewrites;
+		int			nrewrites;
+
+		nrewrites = RelationGetRewritePublications(xid, hdr->nsubxacts, children,
+												   hdr->ncommitrels, commitrels,
+												   hdr->nabortrels, abortrels,
+												   &rewrites);
 		RecordTransactionCommitPrepared(xid,
 										hdr->nsubxacts, children,
 										hdr->ncommitrels, commitrels,
 										hdr->ncommitstats,
 										commitstats,
 										hdr->ninvalmsgs, invalmsgs,
-										hdr->initfileinval, gid);
+										hdr->initfileinval, gid,
+										nrewrites, rewrites);
+		if (rewrites != NULL)
+			pfree(rewrites);
+	}
 	else
 		RecordTransactionAbortPrepared(xid,
 									   hdr->nsubxacts, children,
@@ -2342,7 +2356,8 @@ RecordTransactionCommitPrepared(TransactionId xid,
 								int ninvalmsgs,
 								SharedInvalidationMessage *invalmsgs,
 								bool initfileinval,
-								const char *gid)
+								const char *gid, int nrewrites,
+								RewriteOwnership *rewrites)
 {
 	XLogRecPtr	recptr;
 	TimestampTz committs = GetCurrentTimestamp();
@@ -2372,7 +2387,7 @@ RecordTransactionCommitPrepared(TransactionId xid,
 								 ninvalmsgs, invalmsgs,
 								 initfileinval,
 								 MyXactFlags | XACT_FLAGS_ACQUIREDACCESSEXCLUSIVELOCK,
-								 xid, gid);
+								 xid, gid, nrewrites, rewrites);
 
 
 	if (replorigin)
@@ -2406,6 +2421,8 @@ RecordTransactionCommitPrepared(TransactionId xid,
 
 	/* Mark the transaction committed in pg_xact */
 	TransactionIdCommitTree(xid, nchildren, children);
+
+	RelationRecordRewritePublications(nrewrites, (const char *) rewrites, recptr);
 
 	/* Checkpoint can proceed now */
 	MyProc->delayChkptFlags &= ~DELAY_CHKPT_START;
