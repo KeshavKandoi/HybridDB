@@ -31,6 +31,7 @@
 #include "access/xlog.h"
 #include "access/xloginsert.h"
 #include "access/xlogutils.h"
+#include "catalog/pg_tablespace_d.h"
 #include "catalog/storage.h"
 #include "catalog/storage_xlog.h"
 #include "funcapi.h"
@@ -39,6 +40,7 @@
 #include "storage/freespace.h"
 #include "storage/fd.h"
 #include "storage/lmgr.h"
+#include "storage/md.h"
 #include "port/pg_crc32c.h"
 #include "utils/injection_point.h"
 #include "storage/proc.h"
@@ -322,6 +324,140 @@ RelationRecordRewriteDeletes(int nrels, const RelFileLocator *rels,
 	}
 }
 
+static bool
+rewrite_marker_matches(const RewriteOwnership *ownership, const char *suffix)
+{
+	RewriteOwnership marker;
+
+	return read_rewrite_record(ownership->replacement, suffix, &marker) ==
+		REWRITE_RECORD_VALID && memcmp(&marker, ownership, sizeof(marker)) == 0;
+}
+
+static bool
+rewrite_reclaim_evidence(const RewriteOwnership *ownership)
+{
+	static const char *const outcomes[] = {".aborted", ".obsolete", ".abandoned"};
+	RewriteOwnership marker;
+	int			matches = 0;
+
+	if (read_rewrite_record(ownership->replacement, ".published", &marker) !=
+		REWRITE_RECORD_MISSING)
+		return false;
+
+	for (int i = 0; i < lengthof(outcomes); i++)
+	{
+		RewriteRecordState state;
+
+		state = read_rewrite_record(ownership->replacement, outcomes[i], &marker);
+		if (state == REWRITE_RECORD_MISSING)
+			continue;
+		if (state != REWRITE_RECORD_VALID || memcmp(&marker, ownership, sizeof(marker)) != 0)
+			return false;
+		matches++;
+	}
+	return matches == 1;
+}
+
+/* Match only md's permanent fork names and canonical numbered segments. */
+static bool
+rewrite_segment_matches(const char *entry, const char *base)
+{
+	char	   *end;
+	unsigned long segno;
+	size_t		len = strlen(base);
+
+	if (strncmp(entry, base, len) != 0)
+		return false;
+	if (entry[len] == '\0')
+		return true;
+	if (entry[len] != '.' || entry[len + 1] < '1' || entry[len + 1] > '9')
+		return false;
+	errno = 0;
+	segno = strtoul(entry + len + 1, &end, 10);
+	return *end == '\0' && errno == 0 && segno <= PG_UINT32_MAX;
+}
+
+static void
+rewrite_finish_reclaim(const RewriteOwnership *ownership, bool redo)
+{
+	RelFileLocator locator = ownership->replacement;
+	char	   *dirpath = relpathperm(locator, MAIN_FORKNUM);
+	char	   *forknames[MAX_FORKNUM + 1];
+	DIR		   *dir;
+	struct dirent *entry;
+
+	*strrchr(dirpath, '/') = '\0';
+	for (ForkNumber fork = MAIN_FORKNUM; fork <= MAX_FORKNUM; fork++)
+		forknames[fork] = relpathperm(locator, fork);
+
+	if (redo)
+		DropRelationFiles(&locator, 1, true);
+	else
+	{
+		SMgrRelation smgr = smgropen(locator, INVALID_PROC_NUMBER);
+
+		/* Use immediate rather than checkpoint-deferred md unlink. */
+		smgrdounlinkall(&smgr, 1, true);
+		smgrclose(smgr);
+	}
+
+	/*
+	 * md stops at the first absent segment. An interrupted unlink can leave
+	 * gaps, so sweep the exact fork names before recording completion.
+	 */
+	dir = AllocateDir(dirpath);
+	if (dir != NULL || errno != ENOENT)
+	{
+		while ((entry = ReadDir(dir, dirpath)) != NULL)
+		{
+			for (ForkNumber fork = MAIN_FORKNUM; fork <= MAX_FORKNUM; fork++)
+			{
+				if (rewrite_segment_matches(entry->d_name,
+											strrchr(forknames[fork], '/') + 1))
+				{
+					char	   *path = psprintf("%s/%s", dirpath, entry->d_name);
+					const char *dot = strrchr(entry->d_name, '.');
+					unsigned long segment = dot ? strtoul(dot + 1, NULL, 10) : 0;
+
+					ForgetRelationSegmentSyncRequests(locator, fork, segment);
+					if (unlink(path) != 0 && errno != ENOENT)
+						ereport(ERROR,
+								(errcode_for_file_access(),
+								 errmsg("could not remove rewrite segment \"%s\": %m", path)));
+					pfree(path);
+					break;
+				}
+			}
+		}
+		FreeDir(dir);
+		fsync_fname(dirpath, true);
+	}
+	for (ForkNumber fork = MAIN_FORKNUM; fork <= MAX_FORKNUM; fork++)
+		pfree(forknames[fork]);
+	pfree(dirpath);
+	if (!redo)
+		INJECTION_POINT("lsm-rewrite-after-reclaim-unlink");
+	if (!rewrite_marker_matches(ownership, ".reclaimed"))
+	{
+		char	   *base = rewrite_ownership_path(locator);
+		char	   *pending = psprintf("%s.reclaim-sync", base);
+		char	   *completed = psprintf("%s.reclaimed", base);
+		RewriteOwnership marker;
+
+		if (read_rewrite_record(locator, ".reclaimed", &marker) != REWRITE_RECORD_MISSING)
+			elog(ERROR, "conflicting rewrite completion marker for %s", base);
+		if (unlink(pending) != 0 && errno != ENOENT)
+			ereport(ERROR,
+					(errcode_for_file_access(),
+					 errmsg("could not remove temporary rewrite marker \"%s\": %m", pending)));
+		write_rewrite_ownership(ownership, false, ".reclaim-sync");
+		durable_rename(pending, completed, ERROR);
+		pfree(completed);
+		pfree(pending);
+		pfree(base);
+	}
+}
+
 /*
  * Diagnostic evidence only. Transaction and file state may change during
  * inspection, so none of these labels grants permission to remove storage.
@@ -368,6 +504,26 @@ rewrite_reservation_status(const RewriteOwnership *ownership)
 		 memcmp(&abandoned, ownership, sizeof(abandoned)) != 0) ||
 		matches > 1)
 		return "ambiguous";
+	if (publish_state == REWRITE_RECORD_MISSING && matches == 1)
+	{
+		RewriteOwnership marker;
+		RewriteRecordState intent;
+		RewriteRecordState done;
+
+		intent = read_rewrite_record(ownership->replacement, ".reclaiming", &marker);
+		if (intent != REWRITE_RECORD_MISSING &&
+			(intent != REWRITE_RECORD_VALID || memcmp(&marker, ownership, sizeof(marker)) != 0))
+			return "ambiguous";
+		done = read_rewrite_record(ownership->replacement, ".reclaimed", &marker);
+		if (done != REWRITE_RECORD_MISSING &&
+			(done != REWRITE_RECORD_VALID || intent != REWRITE_RECORD_VALID ||
+			 memcmp(&marker, ownership, sizeof(marker)) != 0))
+			return "ambiguous";
+		if (done == REWRITE_RECORD_VALID)
+			return "reclaimed";
+		if (intent == REWRITE_RECORD_VALID)
+			return "reclaiming";
+	}
 	if (abort_state == REWRITE_RECORD_VALID)
 		return "aborted";
 	if (publish_state == REWRITE_RECORD_VALID)
@@ -483,6 +639,90 @@ lsm_rewrite_reconcile(PG_FUNCTION_ARGS)
 		END_CRIT_SECTION();
 	}
 	relation_close(source, AccessExclusiveLock);
+	PG_RETURN_BOOL(eligible);
+}
+
+/*
+ * Administrative reclamation retains the original reservation as a tombstone.
+ * There is no locator reuse while earlier reserve WAL can still be replayed.
+ */
+Datum
+lsm_rewrite_reclaim(PG_FUNCTION_ARGS)
+{
+	RelFileLocator locator;
+	RewriteOwnership ownership;
+	const char *status;
+	FullTransactionId next;
+	TransactionId xid;
+	bool		active;
+	bool		eligible;
+
+	if (!superuser())
+		ereport(ERROR,
+				(errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+				 errmsg("must be superuser to reclaim LSM rewrite storage")));
+	if (RecoveryInProgress() || XactReadOnly || IsInParallelMode())
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("LSM rewrite reclamation requires a writable primary")));
+
+	locator.spcOid = PG_GETARG_OID(0);
+	locator.dbOid = MyDatabaseId;
+	locator.relNumber = PG_GETARG_OID(1);
+
+	/*
+	 * The connected database protects its directory from DROP DATABASE.
+	 * Restrict cleanup to pg_default until cross-tablespace DDL is interlocked.
+	 */
+	if (locator.spcOid != DEFAULTTABLESPACE_OID ||
+		read_rewrite_record(locator, "", &ownership) != REWRITE_RECORD_VALID ||
+		ownership.source.dbOid != MyDatabaseId ||
+		!OidIsValid(ownership.relation) ||
+		!ConditionalLockRelationOid(ownership.relation, AccessExclusiveLock))
+		PG_RETURN_BOOL(false);
+
+	status = rewrite_reservation_status(&ownership);
+	xid = XidFromFullTransactionId(ownership.top_creator);
+	next = ReadNextFullTransactionId();
+	active = TransactionIdIsNormal(xid) &&
+		TransactionIdPrecedes(xid, XidFromFullTransactionId(next)) &&
+		FullTransactionIdEquals(ownership.top_creator,
+								 FullTransactionIdFromAllowableAt(next, xid)) &&
+		TransactionIdIsInProgress(xid);
+	eligible = TransactionIdIsNormal(xid) &&
+		FullTransactionIdPrecedes(ownership.top_creator, next) && !active &&
+		!TwoPhaseHasPreparedXid(ownership.top_creator, MyDatabaseId) &&
+		(strcmp(status, "aborted") == 0 || strcmp(status, "obsolete") == 0 ||
+		 strcmp(status, "abandoned") == 0 || strcmp(status, "reclaiming") == 0) &&
+		!OidIsValid(RelidByRelfilenumber(locator.spcOid, locator.relNumber));
+
+	if (eligible)
+	{
+		XLogRecPtr	lsn;
+
+		START_CRIT_SECTION();
+		Assert(!(MyProc->delayChkptFlags & DELAY_CHKPT_START));
+		MyProc->delayChkptFlags |= DELAY_CHKPT_START;
+		XLogBeginInsert();
+		XLogRegisterData((char *) &ownership, sizeof(ownership));
+		lsn = XLogInsert(RM_SMGR_ID, XLOG_SMGR_REWRITE_RECLAIM);
+		XLogFlush(lsn);
+		write_rewrite_ownership(&ownership, true, ".reclaiming");
+		END_CRIT_SECTION();
+
+		PG_TRY();
+		{
+			INJECTION_POINT("lsm-rewrite-before-reclaim-unlink");
+			rewrite_finish_reclaim(&ownership, false);
+		}
+		PG_FINALLY();
+		{
+			/* On error the durable intent still allows an explicit retry. */
+			MyProc->delayChkptFlags &= ~DELAY_CHKPT_START;
+		}
+		PG_END_TRY();
+	}
+	UnlockRelationOid(ownership.relation, AccessExclusiveLock);
 	PG_RETURN_BOOL(eligible);
 }
 
@@ -1549,7 +1789,8 @@ smgr_redo(XLogReaderState *record)
 		reln = smgropen(xlrec->rlocator, INVALID_PROC_NUMBER);
 		smgrcreate(reln, xlrec->forkNum, true);
 	}
-	else if (info == XLOG_SMGR_REWRITE_RESERVE || info == XLOG_SMGR_REWRITE_ABANDON)
+	else if (info == XLOG_SMGR_REWRITE_RESERVE || info == XLOG_SMGR_REWRITE_ABANDON ||
+			 info == XLOG_SMGR_REWRITE_RECLAIM)
 	{
 		RewriteOwnership ownership;
 		pg_crc32c	crc;
@@ -1563,11 +1804,20 @@ smgr_redo(XLogReaderState *record)
 		if (ownership.version != REWRITE_OWNERSHIP_VERSION ||
 			!EQ_CRC32C(ownership.crc, crc))
 			elog(PANIC, "invalid rewrite ownership WAL record");
-		if (info == XLOG_SMGR_REWRITE_ABANDON)
+		if (info != XLOG_SMGR_REWRITE_RESERVE)
 			XLogFlush(record->EndRecPtr);
 		write_rewrite_ownership(&ownership, true, "");
 		if (info == XLOG_SMGR_REWRITE_ABANDON)
 			write_rewrite_ownership(&ownership, true, ".abandoned");
+		if (info == XLOG_SMGR_REWRITE_RECLAIM)
+		{
+			if (ownership.replacement.spcOid != DEFAULTTABLESPACE_OID ||
+				!OidIsValid(ownership.replacement.dbOid) ||
+				!rewrite_reclaim_evidence(&ownership))
+				elog(PANIC, "invalid rewrite reclamation evidence");
+			write_rewrite_ownership(&ownership, true, ".reclaiming");
+			rewrite_finish_reclaim(&ownership, true);
+		}
 	}
 	else if (info == XLOG_SMGR_TRUNCATE)
 	{

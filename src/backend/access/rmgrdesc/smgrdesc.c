@@ -31,7 +31,8 @@ smgr_desc(StringInfo buf, XLogReaderState *record)
 		appendStringInfoString(buf, path);
 		pfree(path);
 	}
-	else if (info == XLOG_SMGR_REWRITE_RESERVE || info == XLOG_SMGR_REWRITE_ABANDON)
+	else if (info == XLOG_SMGR_REWRITE_RESERVE || info == XLOG_SMGR_REWRITE_ABANDON ||
+			 info == XLOG_SMGR_REWRITE_RECLAIM)
 	{
 		RewriteOwnership ownership;
 
@@ -69,6 +70,9 @@ smgr_identify(uint8 info)
 			break;
 		case XLOG_SMGR_REWRITE_ABANDON:
 			id = "REWRITE_ABANDON";
+			break;
+		case XLOG_SMGR_REWRITE_RECLAIM:
+			id = "REWRITE_RECLAIM";
 			break;
 		case XLOG_SMGR_TRUNCATE:
 			id = "TRUNCATE";
