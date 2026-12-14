@@ -945,6 +945,29 @@ AdjustToFullTransactionId(TransactionId xid)
 	return FullTransactionIdFromAllowableAt(ReadNextFullTransactionId(), xid);
 }
 
+bool
+TwoPhaseHasPreparedXid(FullTransactionId fxid, Oid dbid)
+{
+	bool		found = false;
+	TransactionId xid = XidFromFullTransactionId(fxid);
+
+	LWLockAcquire(TwoPhaseStateLock, LW_SHARED);
+	for (int i = 0; i < TwoPhaseState->numPrepXacts; i++)
+	{
+		GlobalTransaction gxact = TwoPhaseState->prepXacts[i];
+
+		if (gxact->valid && gxact->xid == xid &&
+			GetPGProcByNumber(gxact->pgprocno)->databaseId == dbid &&
+			FullTransactionIdEquals(AdjustToFullTransactionId(xid), fxid))
+		{
+			found = true;
+			break;
+		}
+	}
+	LWLockRelease(TwoPhaseStateLock);
+	return found;
+}
+
 static inline int
 TwoPhaseFilePath(char *path, TransactionId xid)
 {
@@ -2424,6 +2447,10 @@ RecordTransactionCommitPrepared(TransactionId xid,
 
 	RelationRecordRewritePublications(nrewrites, (const char *) rewrites, recptr);
 
+	if (nrels > 0)
+		RelationRecordRewriteDeletes(nrels, rels, xid, nchildren, children,
+									 recptr, true);
+
 	/* Checkpoint can proceed now */
 	MyProc->delayChkptFlags &= ~DELAY_CHKPT_START;
 
@@ -2513,7 +2540,7 @@ RecordTransactionAbortPrepared(TransactionId xid,
 	TransactionIdAbortTree(xid, nchildren, children);
 
 	if (nrels > 0)
-		RelationRecordRewriteAborts(nrels, rels, xid, nchildren, children, recptr);
+		RelationRecordRewriteDeletes(nrels, rels, xid, nchildren, children, recptr, false);
 
 	/* Checkpoint can proceed now */
 	MyProc->delayChkptFlags &= ~DELAY_CHKPT_START;

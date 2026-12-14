@@ -1545,6 +1545,9 @@ RecordTransactionCommit(void)
 	{
 		RelationRecordRewritePublications(nrewrites, (const char *) rewrites,
 										  XactLastRecEnd);
+		if (nrels > 0)
+			RelationRecordRewriteDeletes(nrels, rels, xid, nchildren, children,
+										 XactLastRecEnd, true);
 		MyProc->delayChkptFlags &= ~DELAY_CHKPT_START;
 		END_CRIT_SECTION();
 	}
@@ -1858,8 +1861,8 @@ RecordTransactionAbort(bool isSubXact)
 
 	if (nrels > 0)
 	{
-		RelationRecordRewriteAborts(nrels, rels, xid, nchildren, children,
-									XactLastRecEnd);
+		RelationRecordRewriteDeletes(nrels, rels, xid, nchildren, children,
+									XactLastRecEnd, false);
 		MyProc->delayChkptFlags &= ~DELAY_CHKPT_START;
 	}
 
@@ -6257,6 +6260,8 @@ xact_redo_commit(xl_xact_parsed_commit *parsed,
 		XLogFlush(lsn);
 
 		/* Make sure files supposed to be dropped are dropped */
+		RelationRecordRewriteDeletes(parsed->nrels, parsed->xlocators, xid,
+									 parsed->nsubxacts, parsed->subxacts, lsn, true);
 		DropRelationFiles(parsed->xlocators, parsed->nrels, true);
 	}
 
@@ -6368,8 +6373,8 @@ xact_redo_abort(xl_xact_parsed_abort *parsed, TransactionId xid,
 		 */
 		XLogFlush(lsn);
 
-		RelationRecordRewriteAborts(parsed->nrels, parsed->xlocators, xid,
-									parsed->nsubxacts, parsed->subxacts, lsn);
+		RelationRecordRewriteDeletes(parsed->nrels, parsed->xlocators, xid,
+									parsed->nsubxacts, parsed->subxacts, lsn, false);
 		DropRelationFiles(parsed->xlocators, parsed->nrels, true);
 	}
 

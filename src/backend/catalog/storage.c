@@ -24,6 +24,7 @@
 #include <unistd.h>
 
 #include "access/transam.h"
+#include "access/twophase.h"
 #include "access/visibilitymap.h"
 #include "access/xact.h"
 #include "access/xlog.h"
@@ -31,6 +32,7 @@
 #include "access/xlogutils.h"
 #include "catalog/storage.h"
 #include "catalog/storage_xlog.h"
+#include "funcapi.h"
 #include "miscadmin.h"
 #include "storage/bulk_write.h"
 #include "storage/freespace.h"
@@ -38,10 +40,13 @@
 #include "port/pg_crc32c.h"
 #include "utils/injection_point.h"
 #include "storage/proc.h"
+#include "storage/procarray.h"
 #include "storage/smgr.h"
+#include "utils/builtins.h"
 #include "utils/hsearch.h"
 #include "utils/memutils.h"
 #include "utils/rel.h"
+#include "utils/xid8.h"
 
 #define REWRITE_OWNERSHIP_DIR "pg_lsm"
 
@@ -135,30 +140,36 @@ write_rewrite_ownership(const RewriteOwnership *record, bool redo, const char *s
 	fsync_fname(REWRITE_OWNERSHIP_DIR, true);
 }
 
-static bool
-read_rewrite_ownership(RelFileLocator locator, FullTransactionId next,
-					   TransactionId xid, int nchildren,
-					   const TransactionId *children, RewriteOwnership *record)
+typedef enum RewriteRecordState
+{
+	REWRITE_RECORD_MISSING,
+	REWRITE_RECORD_INVALID,
+	REWRITE_RECORD_VALID
+} RewriteRecordState;
+
+static RewriteRecordState
+read_rewrite_record(RelFileLocator locator, const char *suffix,
+					RewriteOwnership *record)
 {
 	char		path[MAXPGPATH];
-	TransactionId creator;
 	pg_crc32c	crc;
 	ssize_t		nread;
+	char		data[sizeof(*record) + 1];
 	int			fd;
 
-	snprintf(path, sizeof(path), REWRITE_OWNERSHIP_DIR "/%u.%u.%u",
-			 locator.spcOid, locator.dbOid, locator.relNumber);
+	snprintf(path, sizeof(path), REWRITE_OWNERSHIP_DIR "/%u.%u.%u%s",
+			 locator.spcOid, locator.dbOid, locator.relNumber, suffix);
 	fd = OpenTransientFile(path, O_RDONLY | PG_BINARY);
 	if (fd < 0)
 	{
 		if (errno == ENOENT)
-			return false;
+			return REWRITE_RECORD_MISSING;
 		ereport(ERROR,
 				(errcode_for_file_access(),
 				 errmsg("could not open rewrite ownership file \"%s\": %m", path)));
 	}
 
-	nread = pg_pread(fd, record, sizeof(*record), 0);
+	nread = pg_pread(fd, data, sizeof(data), 0);
 	if (nread < 0)
 		ereport(ERROR,
 				(errcode_for_file_access(),
@@ -167,14 +178,30 @@ read_rewrite_ownership(RelFileLocator locator, FullTransactionId next,
 		ereport(ERROR,
 				(errcode_for_file_access(),
 				 errmsg("could not close rewrite ownership file \"%s\": %m", path)));
-	if (nread != sizeof(*record) || record->version != REWRITE_OWNERSHIP_VERSION ||
+	if (nread != sizeof(*record))
+		return REWRITE_RECORD_INVALID;
+	memcpy(record, data, sizeof(*record));
+	if (record->version != REWRITE_OWNERSHIP_VERSION ||
 		!RelFileLocatorEquals(record->replacement, locator))
-		return false;
+		return REWRITE_RECORD_INVALID;
 
 	INIT_CRC32C(crc);
 	COMP_CRC32C(crc, record, offsetof(RewriteOwnership, crc));
 	FIN_CRC32C(crc);
 	if (!EQ_CRC32C(crc, record->crc))
+		return REWRITE_RECORD_INVALID;
+
+	return REWRITE_RECORD_VALID;
+}
+
+static bool
+read_rewrite_ownership(RelFileLocator locator, FullTransactionId next,
+					   TransactionId xid, int nchildren,
+					   const TransactionId *children, RewriteOwnership *record)
+{
+	TransactionId creator;
+
+	if (read_rewrite_record(locator, "", record) != REWRITE_RECORD_VALID)
 		return false;
 
 	creator = XidFromFullTransactionId(record->creator);
@@ -257,13 +284,15 @@ RelationRecordRewritePublications(int count, const char *records, XLogRecPtr lsn
 }
 
 /*
- * An abort WAL record lists the physical files this transaction may drop.
- * Match both the locator and its creating XID before persisting evidence.
+ * Completion WAL lists physical files the transaction may drop. A commit
+ * deletion proves obsolescence only for a replacement created by this same
+ * transaction tree. A later DROP cannot change the original outcome.
  */
 void
-RelationRecordRewriteAborts(int nrels, const RelFileLocator *rels,
-							TransactionId xid, int nchildren,
-							const TransactionId *children, XLogRecPtr lsn)
+RelationRecordRewriteDeletes(int nrels, const RelFileLocator *rels,
+							 TransactionId xid, int nchildren,
+							 const TransactionId *children, XLogRecPtr lsn,
+							 bool isCommit)
 {
 	FullTransactionId next = ReadNextFullTransactionId();
 	bool		flushed = false;
@@ -276,13 +305,161 @@ RelationRecordRewriteAborts(int nrels, const RelFileLocator *rels,
 									children, &record))
 			continue;
 
+		if (isCommit &&
+			!FullTransactionIdEquals(record.top_creator,
+									 FullTransactionIdFromAllowableAt(next, xid)))
+			continue;
+
 		if (!flushed)
 		{
 			XLogFlush(lsn);
 			flushed = true;
 		}
-		write_rewrite_ownership(&record, true, ".aborted");
+		write_rewrite_ownership(&record, true, isCommit ? ".obsolete" : ".aborted");
 	}
+}
+
+/*
+ * Diagnostic evidence only. Transaction and file state may change during
+ * inspection, so none of these labels grants permission to remove storage.
+ */
+static const char *
+rewrite_reservation_status(const RewriteOwnership *ownership)
+{
+	RewriteOwnership aborted;
+	RewriteOwnership published;
+	RewriteOwnership obsolete;
+	RewriteRecordState abort_state;
+	RewriteRecordState publish_state;
+	RewriteRecordState obsolete_state;
+	int			matches;
+	TransactionId topxid = XidFromFullTransactionId(ownership->top_creator);
+	FullTransactionId next;
+	FullTransactionId oldest;
+	const char *status = "unresolved";
+
+	if (RecoveryInProgress())
+		return "recovery";
+
+	abort_state = read_rewrite_record(ownership->replacement, ".aborted", &aborted);
+	publish_state = read_rewrite_record(ownership->replacement, ".published", &published);
+	obsolete_state = read_rewrite_record(ownership->replacement, ".obsolete", &obsolete);
+	matches = (abort_state == REWRITE_RECORD_VALID) +
+		(publish_state == REWRITE_RECORD_VALID) +
+		(obsolete_state == REWRITE_RECORD_VALID);
+	if (abort_state == REWRITE_RECORD_INVALID ||
+		publish_state == REWRITE_RECORD_INVALID ||
+		obsolete_state == REWRITE_RECORD_INVALID ||
+		(abort_state == REWRITE_RECORD_VALID &&
+		 memcmp(&aborted, ownership, sizeof(aborted)) != 0) ||
+		(publish_state == REWRITE_RECORD_VALID &&
+		 memcmp(&published, ownership, sizeof(published)) != 0) ||
+		(obsolete_state == REWRITE_RECORD_VALID &&
+		 memcmp(&obsolete, ownership, sizeof(obsolete)) != 0) ||
+		matches > 1)
+		return "ambiguous";
+	if (abort_state == REWRITE_RECORD_VALID)
+		return "aborted";
+	if (publish_state == REWRITE_RECORD_VALID)
+		return "published";
+	if (obsolete_state == REWRITE_RECORD_VALID)
+		return "obsolete";
+
+	if (!TransactionIdIsNormal(topxid))
+		return "ambiguous";
+	if (TwoPhaseHasPreparedXid(ownership->top_creator, ownership->replacement.dbOid))
+		return "prepared";
+
+	LWLockAcquire(XactTruncationLock, LW_SHARED);
+	next = ReadNextFullTransactionId();
+	oldest = FullTransactionIdFromAllowableAt(next, TransamVariables->oldestClogXid);
+	if (FullTransactionIdPrecedes(ownership->top_creator, next) &&
+		!FullTransactionIdPrecedes(ownership->top_creator, oldest))
+	{
+		if (TransactionIdIsInProgress(topxid))
+			status = "active";
+		else if (TransactionIdDidCommit(topxid))
+			status = "unresolved_committed";
+		else if (TransactionIdDidAbort(topxid))
+			status = "unresolved_aborted";
+		else
+			status = "unresolved_inactive";
+	}
+	LWLockRelease(XactTruncationLock);
+	return status;
+}
+
+Datum
+lsm_rewrite_reservations(PG_FUNCTION_ARGS)
+{
+	ReturnSetInfo *rsinfo = (ReturnSetInfo *) fcinfo->resultinfo;
+	DIR		   *dir;
+	struct dirent *entry;
+
+	if (!superuser())
+		ereport(ERROR,
+				(errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+				 errmsg("must be superuser to inspect LSM rewrite reservations")));
+
+	InitMaterializedSRF(fcinfo, MAT_SRF_USE_EXPECTED_DESC | MAT_SRF_BLESS);
+	dir = AllocateDir(REWRITE_OWNERSHIP_DIR);
+	if (dir == NULL && errno == ENOENT)
+		return (Datum) 0;
+
+	while ((entry = ReadDir(dir, REWRITE_OWNERSHIP_DIR)) != NULL)
+	{
+		RelFileLocator locator;
+		RewriteOwnership ownership;
+		RewriteRecordState state;
+		char	   *canonical;
+		Datum		values[5];
+		bool		nulls[5] = {false};
+		unsigned int spc;
+		unsigned int db;
+		unsigned int number;
+		char		trailing;
+
+		CHECK_FOR_INTERRUPTS();
+		if (sscanf(entry->d_name, "%u.%u.%u%c", &spc, &db, &number, &trailing) != 3 ||
+			db != MyDatabaseId)
+			continue;
+		locator.spcOid = spc;
+		locator.dbOid = db;
+		locator.relNumber = number;
+		canonical = rewrite_ownership_path(locator);
+		if (strcmp(strrchr(canonical, '/') + 1, entry->d_name) != 0)
+		{
+			pfree(canonical);
+			continue;
+		}
+		pfree(canonical);
+
+		state = read_rewrite_record(locator, "", &ownership);
+		if (state == REWRITE_RECORD_MISSING)
+			continue;
+		values[0] = ObjectIdGetDatum(locator.spcOid);
+		values[1] = ObjectIdGetDatum(locator.relNumber);
+		values[2] = values[3] = (Datum) 0;
+		if (state == REWRITE_RECORD_VALID)
+		{
+			values[2] = ObjectIdGetDatum(ownership.relation);
+			values[3] = FullTransactionIdGetDatum(ownership.creator);
+			values[4] = CStringGetTextDatum(rewrite_reservation_status(&ownership));
+		}
+		else
+		{
+			nulls[2] = nulls[3] = true;
+			values[4] = CStringGetTextDatum("ambiguous");
+		}
+		tuplestore_putvalues(rsinfo->setResult, rsinfo->setDesc, values, nulls);
+		pfree(DatumGetPointer(values[4]));
+#ifndef USE_FLOAT8_BYVAL
+		if (!nulls[3])
+			pfree(DatumGetPointer(values[3]));
+#endif
+	}
+	FreeDir(dir);
+	return (Datum) 0;
 }
 
 /* GUC variables */

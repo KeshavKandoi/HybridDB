@@ -132,6 +132,28 @@ tests. Recompiling those consumers and rebuilding from the complete
 working tree resolved the failures. The validation command above
 reproduces the build and suite.
 
+### Rewrite ownership inspection and obsolete replacements
+
+Starting from `9f81295b51`, transaction completion and redo persist
+obsolescence evidence from native commit-delete lists for a replacement
+created and superseded or dropped within the same transaction tree.
+`lsm_rewrite_reservations()` provides superuser-only inspection scoped
+to the current database. It uses full transaction identities, prepared
+state, checksum-validated sidecars, and the retained transaction-status
+horizon. The new built-in updates the catalog version and needs a
+compatible initialized cluster.
+
+The assertion build passed all 14 HybridDB scripts, including prepared
+multi-rewrite commit replay, active ownership, unresolved immediate
+shutdown, both TRUNCATE paths, and malformed sidecar retention.
+Physical backup and archived-WAL PITR passed. Recovery TAP 013 and 021
+passed 28 assertions. The final catalog build passed `check-world`,
+including 229 core SQL and 131 isolation tests. The initial catalog
+sanity failure was resolved by adding the set-returning function's
+row estimate. Run the validation command above to reproduce the
+build and suite. Reclamation and retirement remain gated, so no cleanup
+performance numbers were collected.
+
 ## Single-node implementation checklist
 
 - [x] Native LSM rows, stable logical TIDs, native B-tree CRUD, snapshot
@@ -152,9 +174,11 @@ reproduces the build and suite.
 - [x] Locator-specific successful-publication evidence in COMMIT and
   COMMIT PREPARED, including subtransaction filtering, crash replay,
   WAL recycling, physical backup and PITR across rewrite commit.
-- [ ] Reconcile reservations whose creator crashed before writing
-  transaction completion and classify superseded or dropped replacements
-  for reclamation.
+- [x] Describe active, prepared, published, aborted, obsolete, unresolved
+  and ambiguous reservations through a read-only administrative function.
+- [x] Durable evidence for same-transaction superseded or dropped replacements.
+- [ ] Resolve reservations whose creator crashed without transaction
+  completion WAL. Diagnostic transaction status does not authorize unlink.
 - [ ] Physical orphan reclamation and durable reservation retirement.
   Reclaim only after outcome and unlink are durable and replay cannot
   recreate the replacement.
@@ -227,6 +251,12 @@ same Docker limits as the test command above.
   transaction and locator identity, but the replacement may still belong
   to a prepared transaction. Distinguish pending and abandoned ownership
   using durable transaction evidence, and retain ambiguous records.
+  To retire a resolved locator, add an SMGR retirement WAL record bound to
+  its exact ownership record. Implement replay and a checkpoint interlock
+  with durable fork and segment cleanup in `storage/smgr`, then release the
+  allocator reservation only after the replay boundary is accounted for.
+  Validate crashes between unlink, retirement WAL, and sidecar removal,
+  including database and tablespace lifecycle changes.
 - Asynchronous LSM. Separate active and frozen batches from the reusable
   arenas in `lsm_stage.c`. Add ownership and pin lifetime to the persistent
   publication path in `lsm_run.c` and `lsm_directory.c`. The current cache

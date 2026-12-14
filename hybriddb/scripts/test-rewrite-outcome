@@ -27,6 +27,11 @@ check_evidence() {
     cmp "$reservation" "$reservation.aborted"
 }
 
+check_status() {
+    test "$(sql -c "SELECT status FROM lsm_rewrite_reservations()
+        WHERE relfilenumber = $1")" = "$2"
+}
+
 initdb --no-sync --wal-segsize=1 --data-checksums --locale=C -A trust >/dev/null
 start
 sql -c 'CREATE TABLE rows (id int PRIMARY KEY) USING lsm'
@@ -42,7 +47,9 @@ savepoint=$(sql -c "BEGIN; SAVEPOINT outer_savepoint; SAVEPOINT inner_savepoint;
 prepared=$(sql -c "BEGIN; SELECT lsm_compact('rows');
     SELECT pg_relation_filenode('rows'); PREPARE TRANSACTION 'rewrite'" | replacement)
 test -z "$(find "$PGDATA/pg_lsm" -name "*.$prepared.aborted")"
+check_status "$prepared" prepared
 sql -c "ROLLBACK PREPARED 'rewrite'"
+check_status "$prepared" aborted
 
 for locator in "$rolled_back" "$savepoint" "$prepared"; do
     test "$locator" != "$original"
@@ -110,20 +117,32 @@ mapfile -t chain < <(sql -c "BEGIN; SELECT lsm_compact('rows');
 test "${#chain[@]}" = 2
 test -z "$(find "$PGDATA/pg_lsm" -name "*.${chain[0]}.published")"
 check_publication "${chain[1]}"
+check_status "${chain[0]}" obsolete
+check_status "${chain[1]}" published
 
-prepared_commit=$(sql -c "BEGIN; SELECT lsm_compact('rows');
-    SELECT pg_relation_filenode('rows'); PREPARE TRANSACTION 'publish'" | replacement)
+mapfile -t prepared_chain < <(sql -c "BEGIN; SELECT lsm_compact('rows');
+    SELECT 'locator:' || pg_relation_filenode('rows'); SELECT lsm_compact('rows');
+    SELECT 'locator:' || pg_relation_filenode('rows'); PREPARE TRANSACTION 'publish'" |
+    sed -n 's/^locator://p')
+test "${#prepared_chain[@]}" = 2
+prepared_commit=${prepared_chain[1]}
+check_status "${prepared_chain[0]}" prepared
+check_status "$prepared_commit" prepared
 test -z "$(find "$PGDATA/pg_lsm" -name "*.$prepared_commit.published")"
 pg_ctl -w -m immediate stop >/dev/null
 start
 test "$(sql -c "SELECT count(*) FROM pg_prepared_xacts WHERE gid='publish'")" = 1
+check_status "$prepared_commit" prepared
 sql -c "COMMIT PREPARED 'publish'"
+check_status "${prepared_chain[0]}" obsolete
 check_publication "$prepared_commit"
 
 pg_ctl -w -m immediate stop >/dev/null
-rm -- "$PGDATA"/pg_lsm/*."$prepared_commit".published
+rm -- "$PGDATA"/pg_lsm/*."$prepared_commit".published \
+    "$PGDATA"/pg_lsm/*."${prepared_chain[0]}".obsolete
 start
 check_publication "$prepared_commit"
+check_status "${prepared_chain[0]}" obsolete
 test "$(sql -c "SELECT pg_relation_filenode('rows')")" = "$prepared_commit"
 test "$(sql -c 'SELECT count(*) FROM rows')" = 10000
 test "$(sql -c 'SELECT id FROM rows WHERE id=42')" = 42
@@ -131,4 +150,42 @@ recycle_completion_wal
 pg_ctl -w -m immediate stop >/dev/null
 start
 check_publication "$prepared_commit"
+check_status "${prepared_chain[0]}" obsolete
 echo 'Rewrite publication evidence survived savepoints, prepared recovery and commit replay'
+
+dropped=$(sql -c "CREATE TABLE disposable (id int) USING lsm;
+    BEGIN; SELECT lsm_compact('disposable');
+    SELECT pg_relation_filenode('disposable'); DROP TABLE disposable; COMMIT" | replacement)
+check_status "$dropped" obsolete
+sql -c 'CREATE ROLE observer; SET ROLE observer'
+if sql -c 'SET ROLE observer; SELECT * FROM lsm_rewrite_reservations()' >"$scratch/nonadmin.log" 2>&1; then
+    echo 'Expected inspection to require a superuser' >&2
+    exit 1
+fi
+grep -q 'must be superuser' "$scratch/nonadmin.log"
+
+# A malformed outcome is visible as ambiguous, and the reservation is retained.
+bad_outcome=$(find "$PGDATA/pg_lsm" -name "*.$dropped.obsolete")
+test -n "$bad_outcome"
+truncate -s 5 "$bad_outcome"
+check_status "$dropped" ambiguous
+test -f "${bad_outcome%.obsolete}"
+echo 'Rewrite diagnostics distinguished prepared, published, obsolete and ambiguous ownership'
+
+in_place=$(sql -c "CREATE TABLE emptied (id int) USING lsm;
+    BEGIN; SELECT lsm_compact('emptied');
+    SELECT pg_relation_filenode('emptied'); TRUNCATE emptied; COMMIT" | replacement)
+check_status "$in_place" published
+test "$(sql -c "SELECT pg_relation_filenode('emptied')")" = "$in_place"
+
+truncated=$(sql -c "BEGIN; SELECT lsm_compact('emptied');
+    SELECT pg_relation_filenode('emptied'); SAVEPOINT before_truncate;
+    TRUNCATE emptied; RELEASE before_truncate; COMMIT" | replacement)
+check_status "$truncated" obsolete
+test "$(sql -c 'SELECT count(*) FROM emptied')" = 0
+
+bad_reservation=$(find "$PGDATA/pg_lsm" -name "*.$truncated")
+test -n "$bad_reservation"
+truncate -s 5 "$bad_reservation"
+check_status "$truncated" ambiguous
+test -f "$bad_reservation"

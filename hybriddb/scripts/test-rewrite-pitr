@@ -31,8 +31,15 @@ pg_basebackup -D "$scratch/before" -X stream --checkpoint=fast
 cp -a "$scratch/before" "$scratch/after"
 
 sql -c "SELECT pg_create_restore_point('before_rewrite')"
-sql -c "SELECT lsm_compact('rows')"
-published=$(sql -c "SELECT pg_relation_filenode('rows')")
+mapfile -t rewrites < <(sql -c "BEGIN; SELECT lsm_compact('rows');
+    SELECT 'locator:' || pg_relation_filenode('rows'); SELECT lsm_compact('rows');
+    SELECT 'locator:' || pg_relation_filenode('rows'); COMMIT" |
+    sed -n 's/^locator://p')
+test "${#rewrites[@]}" = 2
+obsolete=${rewrites[0]}
+published=${rewrites[1]}
+obsolete_owner=$(find "$PGDATA/pg_lsm" -name "*.$obsolete")
+cmp "$obsolete_owner" "$obsolete_owner.obsolete"
 test "$original" != "$published"
 owner=$(find "$PGDATA/pg_lsm" -name "*.$published")
 cmp "$owner" "$owner.published"
@@ -74,7 +81,11 @@ CONFIG
 restore before 55473 "$original"
 test ! -e "$scratch/before/pg_lsm/${owner##*/}"
 test ! -e "$scratch/before/pg_lsm/${owner##*/}.published"
+test ! -e "$scratch/before/pg_lsm/${obsolete_owner##*/}.obsolete"
 restore after 55474 "$published"
 cmp "$owner" "$scratch/after/pg_lsm/${owner##*/}"
 cmp "$owner" "$scratch/after/pg_lsm/${owner##*/}.published"
+cmp "$obsolete_owner" "$scratch/after/pg_lsm/${obsolete_owner##*/}.obsolete"
+test "$(PGPORT=55474 sql -c "SELECT status FROM lsm_rewrite_reservations()
+    WHERE relfilenumber = $obsolete")" = obsolete
 echo 'PITR selected the correct source and replacement before and after rewrite commit'

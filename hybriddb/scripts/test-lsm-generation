@@ -154,6 +154,8 @@ if pg_config --configure | grep -q -- '--enable-injection-points'; then
         sql -Atc "SELECT name FROM pg_ls_dir('pg_lsm') name ORDER BY name COLLATE \"C\"" >"$scratch/cancel-during"
         owner=$(comm -13 "$scratch/cancel-before" "$scratch/cancel-during")
         [[ "$owner" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+        check active "SELECT status FROM lsm_rewrite_reservations()
+            WHERE relfilenumber = ${owner##*.}"
         if [ "$point" = lsm-rewrite-after-ownership ]; then
             test ! -e "$PGDATA/${old_path%/*}/${owner##*.}"
         fi
@@ -222,6 +224,8 @@ if pg_config --configure | grep -q -- '--enable-injection-points'; then
         start
         if [ -n "$owner" ]; then
             check "$owner_digest" "SELECT md5(pg_read_binary_file('pg_lsm/$owner'))"
+            check unresolved_inactive "SELECT status FROM lsm_rewrite_reservations()
+                WHERE relfilenumber = ${owner##*.}"
         fi
         test "$stable" = "$(file_number)"
         while read -r orphan; do

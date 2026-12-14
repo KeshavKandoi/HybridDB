@@ -46,9 +46,27 @@ Redo reconstructs missing or partial publication files from commit WAL.
 cover transaction completion, crash replay, WAL recycling, physical
 backup and recovery targets on both sides of the commit.
 
-Reconciliation and retirement remain open. Reservations without
-completion evidence can include prepared transactions or backends lost
-during a rewrite. All reservations are retained. Retirement needs
+The commit-delete list also supplies exact obsolescence evidence for
+replacements created by the same committing transaction tree. When the
+locator, creator and top-level full transaction ID match, commit and
+commit redo persist an `.obsolete` copy before native file deletion.
+This covers superseded replacements and replacements dropped in the same
+transaction. Later drops preserve the historical publication outcome.
+
+Superusers can inspect reservations in the current database with
+`SELECT status, count(*) FROM lsm_rewrite_reservations() GROUP BY status`.
+Matching sidecars yield `published`, `aborted`, or `obsolete`. A
+validated two-phase entry yields `prepared` and an in-progress
+transaction yields `active`. A truncated, malformed, or conflicting
+record yields `ambiguous`. Completion status derived only from recent
+transaction state is reported with an `unresolved_` prefix. Old
+transaction IDs outside the retained status horizon remain unresolved.
+Recovery observations are reported as `recovery` until promotion.
+The results are diagnostic observations and may change during a scan.
+
+All reservations are retained. Reconciliation still needs durable
+evidence for crashes without completion WAL before it can authorize
+any cleanup. Retirement needs
 durable unlink, database and tablespace lifecycle coordination, and a
 replay boundary that prevents locator reuse while WAL can recreate the
 abandoned file.
