@@ -31,10 +31,12 @@ smgr_desc(StringInfo buf, XLogReaderState *record)
 		appendStringInfoString(buf, path);
 		pfree(path);
 	}
-	else if (info == XLOG_SMGR_REWRITE_RESERVE)
+	else if (info == XLOG_SMGR_REWRITE_RESERVE || info == XLOG_SMGR_REWRITE_ABANDON)
 	{
 		RewriteOwnership ownership;
 
+		if (XLogRecGetDataLen(record) != sizeof(ownership))
+			return;
 		memcpy(&ownership, rec, sizeof(ownership));
 		appendStringInfo(buf, "relation %u replacement %u/%u/%u generation " UINT64_FORMAT,
 						 ownership.relation, ownership.replacement.spcOid,
@@ -64,6 +66,9 @@ smgr_identify(uint8 info)
 			break;
 		case XLOG_SMGR_REWRITE_RESERVE:
 			id = "REWRITE_RESERVE";
+			break;
+		case XLOG_SMGR_REWRITE_ABANDON:
+			id = "REWRITE_ABANDON";
 			break;
 		case XLOG_SMGR_TRUNCATE:
 			id = "TRUNCATE";

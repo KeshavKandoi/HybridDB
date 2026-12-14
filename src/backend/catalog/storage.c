@@ -23,6 +23,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "access/relation.h"
 #include "access/transam.h"
 #include "access/twophase.h"
 #include "access/visibilitymap.h"
@@ -37,6 +38,7 @@
 #include "storage/bulk_write.h"
 #include "storage/freespace.h"
 #include "storage/fd.h"
+#include "storage/lmgr.h"
 #include "port/pg_crc32c.h"
 #include "utils/injection_point.h"
 #include "storage/proc.h"
@@ -46,6 +48,7 @@
 #include "utils/hsearch.h"
 #include "utils/memutils.h"
 #include "utils/rel.h"
+#include "utils/relfilenumbermap.h"
 #include "utils/xid8.h"
 
 #define REWRITE_OWNERSHIP_DIR "pg_lsm"
@@ -329,9 +332,11 @@ rewrite_reservation_status(const RewriteOwnership *ownership)
 	RewriteOwnership aborted;
 	RewriteOwnership published;
 	RewriteOwnership obsolete;
+	RewriteOwnership abandoned;
 	RewriteRecordState abort_state;
 	RewriteRecordState publish_state;
 	RewriteRecordState obsolete_state;
+	RewriteRecordState abandoned_state;
 	int			matches;
 	TransactionId topxid = XidFromFullTransactionId(ownership->top_creator);
 	FullTransactionId next;
@@ -344,18 +349,23 @@ rewrite_reservation_status(const RewriteOwnership *ownership)
 	abort_state = read_rewrite_record(ownership->replacement, ".aborted", &aborted);
 	publish_state = read_rewrite_record(ownership->replacement, ".published", &published);
 	obsolete_state = read_rewrite_record(ownership->replacement, ".obsolete", &obsolete);
+	abandoned_state = read_rewrite_record(ownership->replacement, ".abandoned", &abandoned);
 	matches = (abort_state == REWRITE_RECORD_VALID) +
 		(publish_state == REWRITE_RECORD_VALID) +
-		(obsolete_state == REWRITE_RECORD_VALID);
+		(obsolete_state == REWRITE_RECORD_VALID) +
+		(abandoned_state == REWRITE_RECORD_VALID);
 	if (abort_state == REWRITE_RECORD_INVALID ||
 		publish_state == REWRITE_RECORD_INVALID ||
 		obsolete_state == REWRITE_RECORD_INVALID ||
+		abandoned_state == REWRITE_RECORD_INVALID ||
 		(abort_state == REWRITE_RECORD_VALID &&
 		 memcmp(&aborted, ownership, sizeof(aborted)) != 0) ||
 		(publish_state == REWRITE_RECORD_VALID &&
 		 memcmp(&published, ownership, sizeof(published)) != 0) ||
 		(obsolete_state == REWRITE_RECORD_VALID &&
 		 memcmp(&obsolete, ownership, sizeof(obsolete)) != 0) ||
+		(abandoned_state == REWRITE_RECORD_VALID &&
+		 memcmp(&abandoned, ownership, sizeof(abandoned)) != 0) ||
 		matches > 1)
 		return "ambiguous";
 	if (abort_state == REWRITE_RECORD_VALID)
@@ -364,6 +374,8 @@ rewrite_reservation_status(const RewriteOwnership *ownership)
 		return "published";
 	if (obsolete_state == REWRITE_RECORD_VALID)
 		return "obsolete";
+	if (abandoned_state == REWRITE_RECORD_VALID)
+		return "abandoned";
 
 	if (!TransactionIdIsNormal(topxid))
 		return "ambiguous";
@@ -387,6 +399,91 @@ rewrite_reservation_status(const RewriteOwnership *ownership)
 	}
 	LWLockRelease(XactTruncationLock);
 	return status;
+}
+
+/*
+ * This proof is deliberately limited to a surviving source relation. The
+ * allocator continues to reserve the replacement even after reconciliation.
+ */
+Datum
+lsm_rewrite_reconcile(PG_FUNCTION_ARGS)
+{
+	RelFileLocator locator;
+	RewriteOwnership ownership;
+	Relation	source;
+	const char *status;
+	FullTransactionId next;
+	FullTransactionId oldest;
+	TransactionId creator;
+	bool		eligible;
+	XLogRecPtr	lsn;
+
+	if (!superuser())
+		ereport(ERROR,
+				(errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+				 errmsg("must be superuser to reconcile LSM rewrite reservations")));
+	if (RecoveryInProgress() || XactReadOnly || IsInParallelMode())
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("LSM rewrite reconciliation requires a writable primary")));
+
+	locator.spcOid = PG_GETARG_OID(0);
+	locator.dbOid = MyDatabaseId;
+	locator.relNumber = PG_GETARG_OID(1);
+	if (read_rewrite_record(locator, "", &ownership) != REWRITE_RECORD_VALID ||
+		ownership.source.dbOid != MyDatabaseId ||
+		!OidIsValid(ownership.relation) ||
+		!ConditionalLockRelationOid(ownership.relation, AccessExclusiveLock))
+		PG_RETURN_BOOL(false);
+
+	source = try_relation_open(ownership.relation, NoLock);
+	if (source == NULL)
+	{
+		UnlockRelationOid(ownership.relation, AccessExclusiveLock);
+		PG_RETURN_BOOL(false);
+	}
+
+	/*
+	 * The exclusive relation lock excludes any active or prepared rewrite of
+	 * the source. Recheck the sidecars, retained XID range and creator status
+	 * because completing transactions may have changed them before the lock.
+	 */
+	status = rewrite_reservation_status(&ownership);
+	creator = XidFromFullTransactionId(ownership.creator);
+	eligible = (strcmp(status, "unresolved_inactive") == 0 ||
+				strcmp(status, "unresolved_aborted") == 0) &&
+		RelFileLocatorEquals(source->rd_locator, ownership.source) &&
+		!RelFileLocatorEquals(source->rd_locator, locator) &&
+		!OidIsValid(RelidByRelfilenumber(locator.spcOid, locator.relNumber));
+
+	if (eligible)
+	{
+		LWLockAcquire(XactTruncationLock, LW_SHARED);
+		next = ReadNextFullTransactionId();
+		oldest = FullTransactionIdFromAllowableAt(next, TransamVariables->oldestClogXid);
+		eligible = TransactionIdIsNormal(creator) &&
+			!FullTransactionIdPrecedes(ownership.creator, ownership.top_creator) &&
+			!FullTransactionIdPrecedes(ownership.top_creator, oldest) &&
+			FullTransactionIdPrecedes(ownership.creator, next) &&
+			!TransactionIdDidCommit(creator);
+		LWLockRelease(XactTruncationLock);
+	}
+
+	if (eligible)
+	{
+		START_CRIT_SECTION();
+		Assert(!(MyProc->delayChkptFlags & DELAY_CHKPT_START));
+		MyProc->delayChkptFlags |= DELAY_CHKPT_START;
+		XLogBeginInsert();
+		XLogRegisterData((char *) &ownership, sizeof(ownership));
+		lsn = XLogInsert(RM_SMGR_ID, XLOG_SMGR_REWRITE_ABANDON);
+		XLogFlush(lsn);
+		write_rewrite_ownership(&ownership, true, ".abandoned");
+		MyProc->delayChkptFlags &= ~DELAY_CHKPT_START;
+		END_CRIT_SECTION();
+	}
+	relation_close(source, AccessExclusiveLock);
+	PG_RETURN_BOOL(eligible);
 }
 
 Datum
@@ -1452,7 +1549,7 @@ smgr_redo(XLogReaderState *record)
 		reln = smgropen(xlrec->rlocator, INVALID_PROC_NUMBER);
 		smgrcreate(reln, xlrec->forkNum, true);
 	}
-	else if (info == XLOG_SMGR_REWRITE_RESERVE)
+	else if (info == XLOG_SMGR_REWRITE_RESERVE || info == XLOG_SMGR_REWRITE_ABANDON)
 	{
 		RewriteOwnership ownership;
 		pg_crc32c	crc;
@@ -1466,7 +1563,11 @@ smgr_redo(XLogReaderState *record)
 		if (ownership.version != REWRITE_OWNERSHIP_VERSION ||
 			!EQ_CRC32C(ownership.crc, crc))
 			elog(PANIC, "invalid rewrite ownership WAL record");
+		if (info == XLOG_SMGR_REWRITE_ABANDON)
+			XLogFlush(record->EndRecPtr);
 		write_rewrite_ownership(&ownership, true, "");
+		if (info == XLOG_SMGR_REWRITE_ABANDON)
+			write_rewrite_ownership(&ownership, true, ".abandoned");
 	}
 	else if (info == XLOG_SMGR_TRUNCATE)
 	{
