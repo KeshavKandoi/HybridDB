@@ -1437,6 +1437,15 @@ register_forget_request(RelFileLocatorBackend rlocator, ForkNumber forknum,
 	RegisterSyncRequest(&tag, SYNC_FORGET_REQUEST, true /* retryOnError */ );
 }
 
+void
+ForgetRelationSegmentSyncRequests(RelFileLocator locator, ForkNumber forknum,
+								  BlockNumber segno)
+{
+	RelFileLocatorBackend backend = {locator, INVALID_PROC_NUMBER};
+
+	register_forget_request(backend, forknum, segno);
+}
+
 /*
  * ForgetDatabaseSyncRequests -- forget any fsyncs and unlinks for a DB
  */
