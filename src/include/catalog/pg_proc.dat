@@ -929,6 +929,14 @@
   proname => 'lsm_bloom_stats', provolatile => 'v', proparallel => 'u',
   prorettype => 'text', proargtypes => '', prosrc => 'lsm_bloom_stats' },
 
+{ oid => '8795', descr => 'inspect durable LSM rewrite reservations',
+  proname => 'lsm_rewrite_reservations', prorows => '100', proretset => 't',
+  provolatile => 'v',
+  proparallel => 'u', prorettype => 'record', proargtypes => '',
+  proallargtypes => '{oid,oid,oid,xid8,text}', proargmodes => '{o,o,o,o,o}',
+  proargnames => '{tablespace,relfilenumber,relation,creator,status}',
+  prosrc => 'lsm_rewrite_reservations' },
+
 # Index access method handlers
 { oid => '330', descr => 'btree index access method handler',
   proname => 'bthandler', provolatile => 'v', prorettype => 'index_am_handler',

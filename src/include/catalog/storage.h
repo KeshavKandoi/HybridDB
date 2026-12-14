@@ -36,9 +36,10 @@ extern int RelationGetRewritePublications(TransactionId xid, int nchildren,
 										   struct RewriteOwnership **records);
 extern void RelationRecordRewritePublications(int count, const char *records,
 											  XLogRecPtr lsn);
-extern void RelationRecordRewriteAborts(int nrels, const RelFileLocator *rels,
+extern void RelationRecordRewriteDeletes(int nrels, const RelFileLocator *rels,
 										TransactionId xid, int nchildren,
-										const TransactionId *children, XLogRecPtr lsn);
+										const TransactionId *children, XLogRecPtr lsn,
+										 bool isCommit);
 extern void RelationDropStorage(Relation rel);
 extern void RelationPreserveStorage(RelFileLocator rlocator, bool atCommit);
 extern void RelationPreTruncate(Relation rel);
