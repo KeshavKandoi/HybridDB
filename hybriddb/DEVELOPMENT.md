@@ -214,6 +214,31 @@ isolation tests), and 28 recovery TAP assertions (013 and 021).
 Reproduce with the validation command above and freshly initialized
 clusters. No locator reuse or cleanup benchmarks were run.
 
+### Owner-qualified rewrite history
+
+Exact checksummed ownership bytes key immutable records in
+`pg_lsm_history`. Metadata replay preserves the canonical locator
+sidecar when exact retired-owner and current-owner history establish
+different owners. Native transaction completion can resolve a retired
+owner from its full creator XID and qualifying transaction tree.
+Reclamation still requires an exact match to the canonical reservation.
+Allocator release and automatic history pruning remain disabled.
+
+The PITR fixture synthesizes a later metadata copy using two real
+reservations, then exercises earlier metadata replay on a new timeline.
+It separately tests that reclamation redo rejects a conflicting locator
+and preserves a gapped segment. The fixture does not allocate a reused
+locator through production code.
+
+The clean assertion build passed all 14 HybridDB scripts, PostgreSQL
+`check-world` (229 core SQL and 131 isolation tests), and both recovery
+TAP tests (28 assertions). Physical backup and PITR across reclamation
+and retirement passed. The successive-owner fixture passed after polling
+for the actual redo error rather than treating pg_ctl startup completion
+as the recovery result. Use the validation command above with its
+read-only repository mount so the PITR script can compile the test
+fixture. No benchmarks were run.
+
 ## Single-node implementation checklist
 
 - [x] Native LSM rows, stable logical TIDs, native B-tree CRUD, snapshot
@@ -309,13 +334,13 @@ same Docker limits as the test command above.
 
 ### Next code changes
 
-- Storage lifecycle. Add incarnation-aware reservation release before
-  permitting locator reuse. Encode enough WAL identity to distinguish
-  the retired owner from newer ownership sidecars copied by a physical
-  backup. Rework reserve and outcome redo to handle that order, then
-  test a reused locator under backup and PITR before changing the
-  allocator. Cover non-default tablespaces and automatic bounded cleanup
-  after their additional lifecycle interlocks are in place.
+- Storage lifecycle. Track the replay-time physical incarnation for
+  native SMGR create and truncate, relation page WAL, and transaction
+  deletes, including ordinary heap allocation. Teach reclamation redo to
+  consume that state alongside the immutable ownership history before
+  changing the allocator. Verify actual reuse across a physical backup
+  and PITR, then define a history pruning horizon. Non-default tablespace
+  reclamation and bounded automatic cleanup remain pending.
 - Asynchronous LSM. Separate active and frozen batches from the reusable
   arenas in `lsm_stage.c`. Add ownership and pin lifetime to the persistent
   publication path in `lsm_run.c` and `lsm_directory.c`. The current cache

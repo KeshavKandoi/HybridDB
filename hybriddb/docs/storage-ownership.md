@@ -144,11 +144,36 @@ under the checkpoint-start interlock. Redo validates the original
 ownership and reclamation evidence before rebuilding the marker.
 Retirement is idempotent and continues to reserve the locator.
 
-The WAL actions still require the locator's exact reservation. If a
-different reservation is present, replay fails without unlinking it.
+Destructive reclamation WAL still requires the locator's exact reservation.
+If a different reservation is present, reclamation replay halts before its unlink.
 Before reuse can be enabled, redo needs an owner-specific history and
 a rule for replaying the old owner's physical actions against the
 correct incarnation, including when a backup carries newer metadata.
+
+## Owner-qualified metadata replay
+
+`pg_lsm_history` stores immutable metadata under the locator and the
+hex encoding of the complete checksummed ownership record. Full creator
+identity, source and replacement, and generation fields all participate
+in the key. Reads compare the complete record, so replay does not rank
+owners by numeric XID, LSN, or generation across timelines.
+
+Metadata replay diverts a conflicting older reservation, publication,
+abandonment, or retirement to history only if exact retirement history
+exists for the older owner and exact reservation history exists for the
+locator's current sidecar. Native completion WAL can find that historical
+owner by the completing full XID tree and write its abort or obsolete
+evidence to history. Other conflicts fail closed through the existing
+ownership checks. The allocator still exclusively uses the canonical
+locator reservation under `pg_lsm`.
+
+These rules do not authorize destructive redo across conflicting owners.
+Reclamation still requires the canonical reservation to match exactly.
+Native create and transaction-delete WAL still operate on physical
+locators. A release protocol must account for their ordered physical
+effects, including ordinary PostgreSQL allocation and newer files
+copied into a physical backup. History remains durable without automatic
+pruning until that protocol establishes a replay and backup horizon.
 
 ## Reservation WAL
 

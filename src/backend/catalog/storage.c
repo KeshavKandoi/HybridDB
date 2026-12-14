@@ -54,6 +54,7 @@
 #include "utils/xid8.h"
 
 #define REWRITE_OWNERSHIP_DIR "pg_lsm"
+#define REWRITE_HISTORY_DIR "pg_lsm_history"
 
 static char *
 rewrite_ownership_path(RelFileLocator locator)
@@ -90,19 +91,20 @@ RelationRewriteLocatorReserved(RelFileLocator locator)
  * including a prefix of a file copied while it was being written.
  */
 static void
-write_rewrite_ownership(const RewriteOwnership *record, bool redo, const char *suffix)
+write_rewrite_record(const char *directory, const RewriteOwnership *record,
+					 bool redo, const char *suffix)
 {
 	char		path[MAXPGPATH];
 	int			fd;
 
-	snprintf(path, sizeof(path), REWRITE_OWNERSHIP_DIR "/%u.%u.%u%s",
+	snprintf(path, sizeof(path), "%s/%u.%u.%u%s", directory,
 			 record->replacement.spcOid, record->replacement.dbOid,
 			 record->replacement.relNumber, suffix);
 
-	if (MakePGDirectory(REWRITE_OWNERSHIP_DIR) < 0 && errno != EEXIST)
+	if (MakePGDirectory(directory) < 0 && errno != EEXIST)
 		ereport(ERROR,
 				(errcode_for_file_access(),
-				 errmsg("could not create directory \"%s\": %m", REWRITE_OWNERSHIP_DIR)));
+				 errmsg("could not create directory \"%s\": %m", directory)));
 	fsync_fname(".", true);
 
 	fd = OpenTransientFile(path, O_RDWR | O_CREAT | PG_BINARY |
@@ -142,7 +144,13 @@ write_rewrite_ownership(const RewriteOwnership *record, bool redo, const char *s
 		ereport(ERROR,
 				(errcode_for_file_access(),
 				 errmsg("could not close rewrite ownership file \"%s\": %m", path)));
-	fsync_fname(REWRITE_OWNERSHIP_DIR, true);
+	fsync_fname(directory, true);
+}
+
+static void
+write_rewrite_ownership(const RewriteOwnership *record, bool redo, const char *suffix)
+{
+	write_rewrite_record(REWRITE_OWNERSHIP_DIR, record, redo, suffix);
 }
 
 typedef enum RewriteRecordState
@@ -153,7 +161,7 @@ typedef enum RewriteRecordState
 } RewriteRecordState;
 
 static RewriteRecordState
-read_rewrite_record(RelFileLocator locator, const char *suffix,
+read_rewrite_file(const char *directory, RelFileLocator locator, const char *suffix,
 					RewriteOwnership *record)
 {
 	char		path[MAXPGPATH];
@@ -162,7 +170,7 @@ read_rewrite_record(RelFileLocator locator, const char *suffix,
 	char		data[sizeof(*record) + 1];
 	int			fd;
 
-	snprintf(path, sizeof(path), REWRITE_OWNERSHIP_DIR "/%u.%u.%u%s",
+	snprintf(path, sizeof(path), "%s/%u.%u.%u%s", directory,
 			 locator.spcOid, locator.dbOid, locator.relNumber, suffix);
 	fd = OpenTransientFile(path, O_RDONLY | PG_BINARY);
 	if (fd < 0)
@@ -199,15 +207,79 @@ read_rewrite_record(RelFileLocator locator, const char *suffix,
 	return REWRITE_RECORD_VALID;
 }
 
+static RewriteRecordState
+read_rewrite_record(RelFileLocator locator, const char *suffix, RewriteOwnership *record)
+{
+	return read_rewrite_file(REWRITE_OWNERSHIP_DIR, locator, suffix, record);
+}
+
+/*
+ * Encode the complete persisted identity. An XID, generation or checksum
+ * alone could alias. Include exact bytes, and still validate the record on
+ * read. These names are deliberately outside the allocator's locator key.
+ */
+#define REWRITE_HISTORY_SUFFIX_SIZE (2 * sizeof(RewriteOwnership) + 32)
+
+static void
+rewrite_history_suffix(const RewriteOwnership *ownership, const char *event,
+					   char suffix[REWRITE_HISTORY_SUFFIX_SIZE])
+{
+	static const char hex[] = "0123456789abcdef";
+	const unsigned char *bytes = (const unsigned char *) ownership;
+	char	   *out = suffix;
+
+	memcpy(out, ".owner-", 7);
+	out += 7;
+	for (Size i = 0; i < sizeof(*ownership); i++)
+	{
+		*out++ = hex[bytes[i] >> 4];
+		*out++ = hex[bytes[i] & 15];
+	}
+	strlcpy(out, event, REWRITE_HISTORY_SUFFIX_SIZE - (out - suffix));
+}
+
+static void
+write_rewrite_history(const RewriteOwnership *ownership, const char *event)
+{
+	char		suffix[REWRITE_HISTORY_SUFFIX_SIZE];
+
+	rewrite_history_suffix(ownership, event, suffix);
+	write_rewrite_record(REWRITE_HISTORY_DIR, ownership, true, suffix);
+}
+
 static bool
-read_rewrite_ownership(RelFileLocator locator, FullTransactionId next,
-					   TransactionId xid, int nchildren,
-					   const TransactionId *children, RewriteOwnership *record)
+rewrite_history_matches(const RewriteOwnership *ownership, const char *event)
+{
+	char		suffix[REWRITE_HISTORY_SUFFIX_SIZE];
+	RewriteOwnership stored;
+
+	rewrite_history_suffix(ownership, event, suffix);
+	return read_rewrite_file(REWRITE_HISTORY_DIR, ownership->replacement, suffix, &stored) ==
+		REWRITE_RECORD_VALID && memcmp(&stored, ownership, sizeof(stored)) == 0;
+}
+
+/*
+ * Metadata from a proven retired owner may be archived during replay
+ * without replacing another owner's locator sidecars. Destructive redo
+ * must continue to match the locator reservation itself.
+ */
+static bool
+rewrite_replay_is_historical(const RewriteOwnership *ownership)
+{
+	RewriteOwnership current;
+
+	return RecoveryInProgress() &&
+		read_rewrite_record(ownership->replacement, "", &current) == REWRITE_RECORD_VALID &&
+		memcmp(&current, ownership, sizeof(current)) != 0 &&
+		rewrite_history_matches(ownership, ".retired") &&
+		rewrite_history_matches(&current, ".reserved");
+}
+
+static bool
+rewrite_creator_matches(const RewriteOwnership *record, FullTransactionId next,
+						TransactionId xid, int nchildren, const TransactionId *children)
 {
 	TransactionId creator;
-
-	if (read_rewrite_record(locator, "", record) != REWRITE_RECORD_VALID)
-		return false;
 
 	creator = XidFromFullTransactionId(record->creator);
 	if (creator != xid)
@@ -224,6 +296,68 @@ read_rewrite_ownership(RelFileLocator locator, FullTransactionId next,
 								 FullTransactionIdFromAllowableAt(next, creator)))
 		return false;
 	return true;
+}
+
+static bool
+read_rewrite_ownership(RelFileLocator locator, FullTransactionId next,
+					   TransactionId xid, int nchildren,
+					   const TransactionId *children, RewriteOwnership *record)
+{
+	return read_rewrite_record(locator, "", record) == REWRITE_RECORD_VALID &&
+		rewrite_creator_matches(record, next, xid, nchildren, children);
+}
+
+/* Native completion records carry locators and the completing XID tree.
+ * Look for an exact retired reservation when a backup copied another owner. */
+static bool
+read_historical_rewrite(RelFileLocator locator, FullTransactionId next,
+						TransactionId xid, int nchildren,
+						const TransactionId *children, RewriteOwnership *record)
+{
+	char		prefix[64];
+	int			len;
+	DIR		   *dir;
+	struct dirent *entry;
+	bool		found = false;
+	RewriteOwnership current;
+
+	if (!RecoveryInProgress() ||
+		read_rewrite_record(locator, "", &current) != REWRITE_RECORD_VALID ||
+		!rewrite_history_matches(&current, ".reserved"))
+		return false;
+	len = snprintf(prefix, sizeof(prefix), "%u.%u.%u", locator.spcOid,
+				   locator.dbOid, locator.relNumber);
+	dir = AllocateDir(REWRITE_HISTORY_DIR);
+	if (dir == NULL && errno == ENOENT)
+		return false;
+
+	while ((entry = ReadDir(dir, REWRITE_HISTORY_DIR)) != NULL)
+	{
+		RewriteOwnership candidate;
+		char		suffix[REWRITE_HISTORY_SUFFIX_SIZE];
+		int			namelen = strlen(entry->d_name);
+
+		if (namelen <= len + 8 || strncmp(entry->d_name, prefix, len) != 0 ||
+			strncmp(entry->d_name + len, ".owner-", 7) != 0 ||
+			strcmp(entry->d_name + namelen - 8, ".retired") != 0)
+			continue;
+		if (read_rewrite_file(REWRITE_HISTORY_DIR, locator, entry->d_name + len,
+							  &candidate) != REWRITE_RECORD_VALID)
+			elog(PANIC, "invalid retired rewrite ownership history");
+		rewrite_history_suffix(&candidate, ".retired", suffix);
+		if (strcmp(entry->d_name + len, suffix) != 0)
+			elog(PANIC, "inconsistent retired rewrite ownership identity");
+		if (!rewrite_creator_matches(&candidate, next, xid, nchildren, children) ||
+			!rewrite_replay_is_historical(&candidate))
+			continue;
+
+		if (found && memcmp(record, &candidate, sizeof(candidate)) != 0)
+			elog(PANIC, "ambiguous retired rewrite ownership history");
+		*record = candidate;
+		found = true;
+	}
+	FreeDir(dir);
+	return found;
 }
 
 static bool
@@ -284,7 +418,16 @@ RelationRecordRewritePublications(int count, const char *records, XLogRecPtr lsn
 
 		/* Commit WAL can place the array at an unaligned offset. */
 		memcpy(&record, records + i * sizeof(record), sizeof(record));
-		write_rewrite_ownership(&record, true, ".published");
+		if (!rewrite_replay_is_historical(&record))
+		{
+			RewriteOwnership current;
+
+			if (read_rewrite_record(record.replacement, "", &current) == REWRITE_RECORD_VALID &&
+				memcmp(&current, &record, sizeof(record)) != 0)
+				elog(PANIC, "conflicting rewrite publication owner");
+			write_rewrite_ownership(&record, true, ".published");
+		}
+		write_rewrite_history(&record, ".published");
 	}
 }
 
@@ -305,10 +448,17 @@ RelationRecordRewriteDeletes(int nrels, const RelFileLocator *rels,
 	for (int i = 0; i < nrels; i++)
 	{
 		RewriteOwnership record;
+		bool historical = false;
+		const char *event = isCommit ? ".obsolete" : ".aborted";
 
 		if (!read_rewrite_ownership(rels[i], next, xid, nchildren,
 									children, &record))
-			continue;
+		{
+			historical = read_historical_rewrite(rels[i], next, xid, nchildren,
+												 children, &record);
+			if (!historical)
+				continue;
+		}
 
 		if (isCommit &&
 			!FullTransactionIdEquals(record.top_creator,
@@ -320,7 +470,9 @@ RelationRecordRewriteDeletes(int nrels, const RelFileLocator *rels,
 			XLogFlush(lsn);
 			flushed = true;
 		}
-		write_rewrite_ownership(&record, true, isCommit ? ".obsolete" : ".aborted");
+		if (!historical)
+			write_rewrite_ownership(&record, true, event);
+		write_rewrite_history(&record, event);
 	}
 }
 
@@ -796,6 +948,7 @@ lsm_rewrite_retire(PG_FUNCTION_ARGS)
 		lsn = XLogInsert(RM_SMGR_ID, XLOG_SMGR_REWRITE_RETIRE);
 		XLogFlush(lsn);
 		write_rewrite_ownership(&ownership, true, ".retired");
+		write_rewrite_history(&ownership, ".retired");
 		MyProc->delayChkptFlags &= ~DELAY_CHKPT_START;
 		END_CRIT_SECTION();
 	}
@@ -956,6 +1109,7 @@ RelationReserveRewrite(Relation relation, RelFileLocator replacement,
 	pending = allocate_abort_delete(TopTransactionContext, replacement,
 									INVALID_PROC_NUMBER);
 	write_rewrite_ownership(&record, false, "");
+	write_rewrite_history(&record, ".reserved");
 	pending->next = pendingDeletes;
 	pendingDeletes = pending;
 	XLogBeginInsert();
@@ -1888,9 +2042,26 @@ smgr_redo(XLogReaderState *record)
 			elog(PANIC, "invalid rewrite ownership WAL record");
 		if (info != XLOG_SMGR_REWRITE_RESERVE)
 			XLogFlush(record->EndRecPtr);
+		if (info == XLOG_SMGR_REWRITE_RESERVE ||
+			info == XLOG_SMGR_REWRITE_ABANDON || info == XLOG_SMGR_REWRITE_RETIRE)
+		{
+			const char *event = info == XLOG_SMGR_REWRITE_RESERVE ? ".reserved" :
+				info == XLOG_SMGR_REWRITE_ABANDON ? ".abandoned" : ".retired";
+
+			if (rewrite_replay_is_historical(&ownership))
+			{
+				write_rewrite_history(&ownership, event);
+				return;
+			}
+		}
 		write_rewrite_ownership(&ownership, true, "");
+		if (info == XLOG_SMGR_REWRITE_RESERVE)
+			write_rewrite_history(&ownership, ".reserved");
 		if (info == XLOG_SMGR_REWRITE_ABANDON)
+		{
 			write_rewrite_ownership(&ownership, true, ".abandoned");
+			write_rewrite_history(&ownership, ".abandoned");
+		}
 		if (info == XLOG_SMGR_REWRITE_RECLAIM_PROVEN)
 		{
 			memcpy(&code, XLogRecGetData(record) + sizeof(ownership), sizeof(code));
@@ -1914,6 +2085,7 @@ smgr_redo(XLogReaderState *record)
 				!rewrite_reclaim_evidence(&ownership, 0))
 				elog(PANIC, "invalid rewrite retirement evidence");
 			write_rewrite_ownership(&ownership, true, ".retired");
+			write_rewrite_history(&ownership, ".retired");
 		}
 	}
 	else if (info == XLOG_SMGR_TRUNCATE)

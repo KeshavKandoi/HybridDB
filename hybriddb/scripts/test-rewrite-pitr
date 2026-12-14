@@ -4,7 +4,7 @@ scratch=$(mktemp -d)
 export PGDATA="$scratch/primary" PGHOST="$scratch"
 cleanup() {
     local status=$?
-    for dir in "$scratch/before" "$scratch/after" "$scratch/reclaimed" "$scratch/retired" "$PGDATA"; do
+    for dir in "$scratch/history-reclaim" "$scratch/history" "$scratch/before" "$scratch/after" "$scratch/reclaimed" "$scratch/retired" "$PGDATA"; do
         pg_ctl -D "$dir" -w -m immediate stop >/dev/null 2>&1 || true
     done
     if [ "$status" -ne 0 ]; then
@@ -31,6 +31,7 @@ pg_basebackup -D "$scratch/before" -X stream --checkpoint=fast
 cp -a "$scratch/before" "$scratch/after"
 cp -a "$scratch/before" "$scratch/reclaimed"
 cp -a "$scratch/before" "$scratch/retired"
+cp -a "$scratch/before" "$scratch/history"
 
 sql -c "SELECT pg_create_restore_point('before_rewrite')"
 mapfile -t rewrites < <(sql -c "BEGIN; SELECT lsm_compact('rows');
@@ -51,7 +52,12 @@ test "$(sql -c "SELECT lsm_rewrite_reclaim(tablespace, relfilenumber)
 sql -c "SELECT pg_create_restore_point('reclaimed_rewrite')"
 test "$(sql -c "SELECT lsm_rewrite_retire(tablespace, relfilenumber)
     FROM lsm_rewrite_reservations() WHERE relfilenumber = $obsolete")" = t
-archive_segment=$(sql -c "SELECT pg_walfile_name(pg_create_restore_point('retired_rewrite'))")
+sql -c "SELECT pg_create_restore_point('retired_rewrite')"
+sql -c 'CREATE TABLE later_fixture (id int) USING lsm'
+sql -c "SELECT lsm_compact('later_fixture')"
+later=$(sql -c "SELECT pg_relation_filenode('later_fixture')")
+later_owner=$(find "$PGDATA/pg_lsm" -name "*.$later")
+archive_segment=$(sql -c "SELECT pg_walfile_name(pg_current_wal_insert_lsn())")
 sql -c 'SELECT pg_switch_wal()'
 for attempt in {1..200}; do
     if [ -f "$scratch/archive/$archive_segment" ] &&
@@ -63,10 +69,10 @@ done
 test "$attempt" -lt 200
 
 restore() {
-    local when=$1 port=$2 expected=$3 dir="$scratch/$1" attempt
+    local when=$1 port=$2 expected=$3 target=${4:-$1} dir="$scratch/$1" attempt
     cat >> "$dir/postgresql.auto.conf" <<CONFIG
 restore_command = 'cp $scratch/archive/%f %p'
-recovery_target_name = '${when}_rewrite'
+recovery_target_name = '${target}_rewrite'
 recovery_target_action = 'promote'
 archive_mode = off
 hot_standby = off
@@ -111,3 +117,56 @@ cmp "$obsolete_owner" "$scratch/retired/pg_lsm/${obsolete_owner##*/}.retired"
 test "$(PGPORT=55476 sql -c "SELECT status FROM lsm_rewrite_reservations()
     WHERE relfilenumber = $obsolete")" = retired
 echo 'PITR replayed the retirement marker and retained its allocator tombstone'
+
+# A synthetic later owner tests only metadata replay. Production allocation
+# still reserves retired locators, so this fixture never allocates its storage.
+project=$(cd "$(dirname "$0")/.." && pwd)
+fixture="$project/tests/rewrite-history-fixture.c"
+if [ ! -f "$fixture" ]; then
+    fixture=/repo/hybriddb/tests/rewrite-history-fixture.c
+fi
+cc -I"$(pg_config --includedir-server)" "$fixture" -o "$scratch/make-later-owner"
+mkdir -p "$scratch/history/pg_lsm" "$scratch/history/pg_lsm_history"
+current="$scratch/history/pg_lsm/${obsolete_owner##*/}"
+"$scratch/make-later-owner" "$obsolete_owner" "$later_owner" "$current"
+cp "$current" "$scratch/later-owner"
+owner_key() { od -An -v -tx1 "$1" | tr -d ' \n'; }
+old_key=$(owner_key "$obsolete_owner")
+later_key=$(owner_key "$current")
+test "$old_key" != "$later_key"
+history="$scratch/history/pg_lsm_history/${obsolete_owner##*/}.owner"
+cp "$obsolete_owner" "$history-$old_key.retired"
+cp "$current" "$history-$later_key.reserved"
+cp -a "$scratch/history" "$scratch/history-reclaim"
+old_db=${obsolete_owner##*/}
+old_db=${old_db#*.}
+old_db=${old_db%%.*}
+sentinel="$scratch/history-reclaim/base/$old_db/$obsolete.9"
+echo 'later owner storage sentinel' >"$sentinel"
+cat >> "$scratch/history-reclaim/postgresql.auto.conf" <<CONFIG
+restore_command = 'cp $scratch/archive/%f %p'
+recovery_target_name = 'reclaimed_rewrite'
+recovery_target_action = 'promote'
+archive_mode = off
+hot_standby = off
+CONFIG
+touch "$scratch/history-reclaim/recovery.signal"
+pg_ctl -D "$scratch/history-reclaim" -W -l "$scratch/history-reclaim.log" \
+    -o "-k $PGHOST -p 55478 -c listen_addresses=''" start >/dev/null
+for attempt in {1..200}; do
+    if grep -q 'conflicting rewrite ownership file' "$scratch/history-reclaim.log" 2>/dev/null; then
+        break
+    fi
+    sleep 0.05
+done
+test "$attempt" -lt 200
+grep -q 'conflicting rewrite ownership file' "$scratch/history-reclaim.log"
+test "$(cat "$sentinel")" = 'later owner storage sentinel'
+cmp "$scratch/later-owner" "$scratch/history-reclaim/pg_lsm/${obsolete_owner##*/}"
+
+restore history 55477 "$published" after
+cmp "$scratch/later-owner" "$current"
+cmp "$obsolete_owner" "$history-$old_key.reserved"
+cmp "$obsolete_owner" "$history-$old_key.obsolete"
+test ! -e "$current.obsolete"
+echo 'Historical reservation and completion WAL preserved the later sidecar'
