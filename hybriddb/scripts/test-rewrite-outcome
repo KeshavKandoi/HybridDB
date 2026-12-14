@@ -42,6 +42,11 @@ check_reclaim() {
         FROM lsm_rewrite_reservations() WHERE relfilenumber = $1")" = "$2"
 }
 
+check_retire() {
+    test "$(sql -c "SELECT lsm_rewrite_retire(tablespace, relfilenumber)
+        FROM lsm_rewrite_reservations() WHERE relfilenumber = $1")" = "$2"
+}
+
 initdb --no-sync --wal-segsize=1 --data-checksums --locale=C -A trust >/dev/null
 start
 sql -c 'CREATE TABLE rows (id int PRIMARY KEY) USING lsm'
@@ -60,6 +65,7 @@ test -z "$(find "$PGDATA/pg_lsm" -name "*.$prepared.aborted")"
 check_status "$prepared" prepared
 check_unreconciled "$prepared"
 check_reclaim "$prepared" f
+check_retire "$prepared" f
 sql -c "ROLLBACK PREPARED 'rewrite'"
 check_status "$prepared" aborted
 
@@ -184,6 +190,7 @@ check_reclaim "$rolled_back" f
 check_reclaim "${prepared_chain[0]}" t
 check_status "${prepared_chain[0]}" reclaimed
 check_reclaim "$prepared_commit" f
+check_retire "$prepared_commit" f
 test "$(sql -c 'SELECT id FROM rows WHERE id=42')" = 42
 sql -c 'CREATE ROLE observer; SET ROLE observer'
 if sql -c 'SET ROLE observer; SELECT * FROM lsm_rewrite_reservations()' >"$scratch/nonadmin.log" 2>&1; then
@@ -198,6 +205,7 @@ test -n "$bad_outcome"
 truncate -s 5 "$bad_outcome"
 check_status "$dropped" ambiguous
 check_reclaim "$dropped" f
+check_retire "$dropped" f
 check_unreconciled "$dropped"
 test -f "${bad_outcome%.obsolete}"
 echo 'Rewrite diagnostics distinguished prepared, published, obsolete and ambiguous ownership'

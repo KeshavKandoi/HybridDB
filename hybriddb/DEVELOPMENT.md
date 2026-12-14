@@ -194,6 +194,26 @@ coordination. Backup and PITR fixtures replayed reclamation and checked
 live rows and indexed reads. Use the assertion validation command above
 with freshly initialized clusters. No performance benchmarks were run.
 
+### Retirement evidence and self-contained reclamation WAL
+
+New reclamation WAL includes the exact ownership record and the
+authorizing outcome code, allowing redo to restore a missing proof
+sidecar. Older records retain their existing replay path.
+`lsm_rewrite_retire()` logs and persists a matching retirement marker
+for a reclaimed owner, while keeping allocator exclusion. The built-in
+changes the catalog version and requires a compatible initialized cluster.
+
+The generation fixture checkpoints the abandonment record, removes its
+sidecar after interrupting reclamation, and verifies reconstruction from
+the new reclamation record. It also removes retirement markers after
+immediate shutdown and verifies redo and WAL recycling. Physical backup
+and PITR fixtures recover retirement while preserving live rows and
+allocator tombstones. The clean assertion build passed all 14
+HybridDB scripts, PostgreSQL `check-world` (229 core SQL and 131
+isolation tests), and 28 recovery TAP assertions (013 and 021).
+Reproduce with the validation command above and freshly initialized
+clusters. No locator reuse or cleanup benchmarks were run.
+
 ## Single-node implementation checklist
 
 - [x] Native LSM rows, stable logical TIDs, native B-tree CRUD, snapshot
@@ -222,7 +242,8 @@ with freshly initialized clusters. No performance benchmarks were run.
 - [ ] Resolve aged-out ownership and cases without an unchanged source
   where independent durable evidence can prove abandonment.
 - [x] WAL-backed administrative physical reclamation in `pg_default`.
-- [ ] Reservation retirement and allocator release across reuse.
+- [x] Durable retirement marker following physical reclamation.
+- [ ] Allocator release and successive ownership across reuse.
   Reclaim only after outcome and unlink are durable and replay cannot
   recreate the replacement.
 - [x] Optional cross-backend cache of the latest frozen, already-published

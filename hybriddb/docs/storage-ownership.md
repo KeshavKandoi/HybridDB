@@ -126,6 +126,30 @@ release requires distinguishing those incarnations through backup,
 redo and checkpoint horizons. Automatic reclamation and allocator
 release remain disabled.
 
+## Durable retirement evidence
+
+New reclamation records use `SMGR/REWRITE_RECLAIM_PROVEN`, with the
+exact checksummed ownership record and a one-based outcome code for
+abort, obsolescence, or abandonment. Redo can restore missing matching
+outcome evidence. A conflicting record or publication marker prevents
+unlink. Legacy `REWRITE_RECLAIM` records still use their sidecar for
+authorization.
+
+`lsm_rewrite_retire(tablespace, relfilenumber)` records completion for
+an exact reclaimed owner in `pg_default`. The operation conditionally
+locks the relation OID, checks the reclamation markers, and verifies
+that the locator has no catalog mapping. It flushes
+`SMGR/REWRITE_RETIRE` and synchronizes the matching `.retired` marker
+under the checkpoint-start interlock. Redo validates the original
+ownership and reclamation evidence before rebuilding the marker.
+Retirement is idempotent and continues to reserve the locator.
+
+The WAL actions still require the locator's exact reservation. If a
+different reservation is present, replay fails without unlinking it.
+Before reuse can be enabled, redo needs an owner-specific history and
+a rule for replaying the old owner's physical actions against the
+correct incarnation, including when a backup carries newer metadata.
+
 ## Reservation WAL
 
 After syncing the local sidecar, the backend logs a

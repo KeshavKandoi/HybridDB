@@ -244,6 +244,9 @@ if pg_config --configure | grep -q -- '--enable-injection-points'; then
                     orphan_path="$PGDATA/${old_path%/*}/${owner##*.}"
                     test -s "$orphan_path"
                     checkpoint_reclaimed=$owner
+                    # Put abandonment WAL before redo. The reclaim record must
+                    # reconstruct its proof if the copied sidecar is absent.
+                    sql -c 'CHECKPOINT' >/dev/null
                     # Simulate a gap left by a partially unlinked auxiliary fork.
                     cp "$orphan_path" "$orphan_path"_vm.2
                     cp "$orphan_path" "$orphan_path"_vm.4294967296
@@ -277,7 +280,11 @@ if pg_config --configure | grep -q -- '--enable-injection-points'; then
                         echo 'Checkpoint completed before reclamation became durable' >&2
                         exit 1
                     fi
+                    if [ "$point" = lsm-generation-after-run ]; then
+                        rm -- "$PGDATA/pg_lsm/$owner.abandoned"
+                    fi
                     start
+                    cmp "$PGDATA/pg_lsm/$owner" "$PGDATA/pg_lsm/$owner.abandoned"
                     test ! -e "$orphan_path"
                     test ! -e "$orphan_path"_vm.2
                     test -s "$orphan_path"_vm.4294967296
@@ -286,6 +293,15 @@ if pg_config --configure | grep -q -- '--enable-injection-points'; then
                     check reclaimed "SELECT status FROM lsm_rewrite_reservations()
                         WHERE relfilenumber = ${owner##*.}"
                     check f "SELECT lsm_rewrite_reclaim(${owner%%.*}, ${owner##*.})"
+                    check t "SELECT lsm_rewrite_retire(${owner%%.*}, ${owner##*.})"
+                    check retired "SELECT status FROM lsm_rewrite_reservations()
+                        WHERE relfilenumber = ${owner##*.}"
+                    check f "SELECT lsm_rewrite_retire(${owner%%.*}, ${owner##*.})"
+                    pg_ctl -w -m immediate stop >/dev/null
+                    rm -- "$PGDATA/pg_lsm/$owner.retired"
+                    start
+                    cmp "$PGDATA/pg_lsm/$owner" "$PGDATA/pg_lsm/$owner.retired"
+
                     ;;
             esac
 
@@ -330,6 +346,7 @@ if [ -n "${reservation:-}" ]; then
 fi
 if [ -n "${checkpoint_reclaimed:-}" ]; then
     cmp "$PGDATA/pg_lsm/$checkpoint_reclaimed" "$PGDATA/pg_lsm/$checkpoint_reclaimed.reclaimed"
+    cmp "$PGDATA/pg_lsm/$checkpoint_reclaimed" "$PGDATA/pg_lsm/$checkpoint_reclaimed.retired"
 fi
 pg_ctl -w -m immediate stop >/dev/null
 start
