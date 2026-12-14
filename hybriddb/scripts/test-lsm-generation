@@ -144,20 +144,30 @@ check_rows
 
 if pg_config --configure | grep -q -- '--enable-injection-points'; then
     sql -c 'CREATE EXTENSION injection_points'
-    sql -c "SELECT injection_points_attach('lsm-generation-before-root', 'wait')" >/dev/null
-    PGAPPNAME=lsm_cancel_compactor sql -c "SELECT lsm_compact('generation_rows')" >"$scratch/cancel.log" 2>&1 &
-    worker=$!
-    wait_until "SELECT EXISTS (SELECT FROM pg_stat_activity
-        WHERE application_name = 'lsm_cancel_compactor' AND wait_event = 'lsm-generation-before-root')"
-    check t "SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE application_name = 'lsm_cancel_compactor'"
-    if wait "$worker"; then
-        echo 'Expected compaction cancellation before publishing the root' >&2
-        exit 1
-    fi
-    grep -q 'canceling statement' "$scratch/cancel.log"
-    sql -c "SELECT injection_points_detach('lsm-generation-before-root')" >/dev/null
-    test "$stable" = "$(file_number)"
-    check_rows
+    for point in lsm-rewrite-after-ownership lsm-generation-before-root; do
+        sql -Atc "SELECT name FROM pg_ls_dir('pg_lsm') name ORDER BY name COLLATE \"C\"" >"$scratch/cancel-before"
+        sql -c "SELECT injection_points_attach('$point', 'wait')" >/dev/null
+        PGAPPNAME=lsm_cancel_compactor sql -c "SELECT lsm_compact('generation_rows')" >"$scratch/cancel.log" 2>&1 &
+        worker=$!
+        wait_until "SELECT EXISTS (SELECT FROM pg_stat_activity
+            WHERE application_name = 'lsm_cancel_compactor' AND wait_event = '$point')"
+        sql -Atc "SELECT name FROM pg_ls_dir('pg_lsm') name ORDER BY name COLLATE \"C\"" >"$scratch/cancel-during"
+        owner=$(comm -13 "$scratch/cancel-before" "$scratch/cancel-during")
+        [[ "$owner" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+        if [ "$point" = lsm-rewrite-after-ownership ]; then
+            test ! -e "$PGDATA/${old_path%/*}/${owner##*.}"
+        fi
+        check t "SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE application_name = 'lsm_cancel_compactor'"
+        if wait "$worker"; then
+            echo "Expected compaction cancellation at $point" >&2
+            exit 1
+        fi
+        grep -q 'canceling statement' "$scratch/cancel.log"
+        sql -c "SELECT injection_points_detach('$point')" >/dev/null
+        cmp "$PGDATA/pg_lsm/$owner" "$PGDATA/pg_lsm/$owner.aborted"
+        test "$stable" = "$(file_number)"
+        check_rows
+    done
 
     for point in lsm-rewrite-before-ownership lsm-rewrite-after-ownership lsm-rewrite-after-create \
         lsm-generation-after-reserve lsm-generation-after-run lsm-generation-before-root lsm-generation-after-root; do

@@ -20,7 +20,7 @@ HYBRIDDB_ASSERTIONS=1 hybriddb/scripts/build modified
 docker run --rm --network none --platform linux/arm64 --cpus 4 --memory 4g \
   --shm-size 512m -v "$PWD:/repo:ro" hybriddb-modified:assert bash -ec '
     make -s -C src/test/modules/injection_points install
-    for test in test-storage test-rewrite-backup test-lsm-upsert test-lsm-merge test-lsm-bloom test-lsm-shared-tail test-run-recovery test-lsm-sql test-lsm-btree test-lsm-tail test-lsm-generation test-lsm-crud; do
+    for test in test-storage test-rewrite-backup test-rewrite-outcome test-lsm-upsert test-lsm-merge test-lsm-bloom test-lsm-shared-tail test-run-recovery test-lsm-sql test-lsm-btree test-lsm-tail test-lsm-generation test-lsm-crud; do
         /repo/hybriddb/scripts/"$test"
     done
     make -s -j4 check-world
@@ -95,6 +95,23 @@ transaction outcomes. Until it
 can authorize unlink and retire ownership safely, reservations and
 unreachable files remain in place.
 
+### Early rewrite abort enrollment
+
+Starting from `3546737f2c`, `catalog/storage.c` enrolls a checksummed
+reservation in the native abort-delete list before storage creation.
+`test-lsm-generation` cancels at the reservation and run publication
+injection points, compares the abort sidecar with its reservation, and
+checks the original locator and rows. A postmaster crash before native
+completion WAL can still leave a reservation without outcome evidence.
+
+The ARM64 assertion build passed all 13 HybridDB scripts listed above
+and PostgreSQL `check-world` (229 core SQL and 131 isolation tests).
+Upstream recovery TAP 013 and 021 passed all 28 assertions after
+installing `libipc-run-perl` in the disposable container. The pinned PostgreSQL build passed all 229 core SQL tests. Validation
+containers used four CPUs, 4 GiB of memory, and 512 MiB of shared memory.
+Use the validation command above to reproduce the build and test runs.
+This milestone did not run a new performance matrix.
+
 ## Single-node implementation checklist
 
 - [x] Native LSM rows, stable logical TIDs, native B-tree CRUD, snapshot
@@ -109,8 +126,11 @@ unreachable files remain in place.
   matches the replacement locator and full creator XID, then reconstructs
   the evidence before native file removal. `test-rewrite-outcome` tests
   byte-for-byte reconstruction and persistence after WAL recycling.
-- [ ] Complete per-rewrite transaction outcomes for successful publication
-  and reservations created before native storage registers its abort delete.
+- [x] Native abort enrollment before replacement storage creation. The
+  generation test cancels immediately after reservation WAL and verifies
+  the abort evidence while the source remains readable.
+- [ ] Complete per-rewrite outcomes for successful publication and recovery
+  of reservations whose creator crashed before writing transaction completion.
 - [ ] Physical orphan reclamation and durable reservation retirement.
   Reclaim only after outcome and unlink are durable and replay cannot
   recreate the replacement.
@@ -177,13 +197,12 @@ same Docker limits as the test command above.
 
 ### Next code changes
 
-- Storage lifecycle. Add explicit rewrite enrollment in `catalog/storage.c`
-  before replacement creation, including the cancellation window before
-  native abort-delete registration. Carry that enrollment across subcommit
-  and serialize it in `access/transam/twophase.c`. Add locator-specific
-  success and abort evidence to the native completion records in
-  `access/transam/xact.c` and parse it in `xactdesc.c`. Reconcile in
-  `catalog/storage.c` before enabling physical unlink or locator release.
+- Storage lifecycle. Add locator-specific publication evidence to commit WAL
+  in `access/transam/xact.c`, including COMMIT PREPARED in `twophase.c`.
+  Parse it in `xactdesc.c` and persist it in `catalog/storage.c`. A
+  replacement that was rolled back, superseded, or dropped must not be
+  classified as the surviving publication. Reconcile reservations without
+  completion evidence before allowing physical unlink or locator release.
 - Asynchronous LSM. Separate active and frozen batches from the reusable
   arenas in `lsm_stage.c`. Add ownership and pin lifetime to the persistent
   publication path in `lsm_run.c` and `lsm_directory.c`. The current cache
@@ -243,10 +262,9 @@ measurement. The reported runs used COPY in fresh clusters.
 
 - Native abort delete lists supply exact evidence for registered replacement
   files. Commit delete lists contain sources and cannot identify each
-  successfully published replacement. Reservations created before abort
-  registration are also outside the current evidence path. Publication
-  outcomes and this reservation-to-registration window still need explicit
-  transaction payload coverage. Cleanup must retain ambiguous ownership and
+  successfully published replacement. A server crash without completion WAL
+  still requires reconciliation, including the interval before the storage
+  file exists. Cleanup must retain ambiguous ownership and
   make retirement durable after unlink and a safe WAL replay horizon.
   Targeted PITR and interrupted cleanup remain unvalidated.
 - `lsm_stage.c`, `lsm_run.c` and checkpoint processing still lack

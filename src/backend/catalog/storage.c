@@ -211,34 +211,6 @@ RelationRecordRewriteAborts(int nrels, const RelFileLocator *rels,
 	}
 }
 
-void
-RelationReserveRewrite(Relation relation, RelFileLocator replacement,
-					   uint64 previous_generation)
-{
-	RewriteOwnership record;
-
-	INJECTION_POINT("lsm-rewrite-before-ownership");
-	MemSet(&record, 0, sizeof(record));
-	record.version = REWRITE_OWNERSHIP_VERSION;
-	record.relation = RelationGetRelid(relation);
-	record.source = relation->rd_locator;
-	record.replacement = replacement;
-	record.source_generation = previous_generation;
-	record.replacement_generation = previous_generation + 1;
-	record.creator = GetCurrentFullTransactionId();
-	record.top_creator = GetTopFullTransactionId();
-	INIT_CRC32C(record.crc);
-	COMP_CRC32C(record.crc, &record, offsetof(RewriteOwnership, crc));
-	FIN_CRC32C(record.crc);
-
-	/* Be durable locally before a checkpoint can pass the WAL record. */
-	write_rewrite_ownership(&record, false, false);
-	XLogBeginInsert();
-	XLogRegisterData((char *) &record, sizeof(record));
-	XLogInsert(RM_SMGR_ID, XLOG_SMGR_REWRITE_RESERVE);
-	INJECTION_POINT("lsm-rewrite-after-ownership");
-}
-
 /* GUC variables */
 int			wal_skip_threshold = 2048;	/* in kilobytes */
 
@@ -280,6 +252,52 @@ typedef struct PendingRelSync
 static PendingRelDelete *pendingDeletes = NULL; /* head of linked list */
 static HTAB *pendingSyncHash = NULL;
 
+
+static PendingRelDelete *
+allocate_abort_delete(MemoryContext context, RelFileLocator locator,
+					  ProcNumber procNumber)
+{
+	PendingRelDelete *pending = MemoryContextAlloc(context, sizeof(*pending));
+
+	pending->rlocator = locator;
+	pending->procNumber = procNumber;
+	pending->atCommit = false;
+	pending->nestLevel = GetCurrentTransactionNestLevel();
+	return pending;
+}
+
+void
+RelationReserveRewrite(Relation relation, RelFileLocator replacement,
+					   uint64 previous_generation)
+{
+	RewriteOwnership record;
+	PendingRelDelete *pending;
+
+	INJECTION_POINT("lsm-rewrite-before-ownership");
+	MemSet(&record, 0, sizeof(record));
+	record.version = REWRITE_OWNERSHIP_VERSION;
+	record.relation = RelationGetRelid(relation);
+	record.source = relation->rd_locator;
+	record.replacement = replacement;
+	record.source_generation = previous_generation;
+	record.replacement_generation = previous_generation + 1;
+	record.creator = GetCurrentFullTransactionId();
+	record.top_creator = GetTopFullTransactionId();
+	INIT_CRC32C(record.crc);
+	COMP_CRC32C(record.crc, &record, offsetof(RewriteOwnership, crc));
+	FIN_CRC32C(record.crc);
+
+	/* Allocate before writing ownership, then enroll before creating storage. */
+	pending = allocate_abort_delete(TopTransactionContext, replacement,
+									INVALID_PROC_NUMBER);
+	write_rewrite_ownership(&record, false, false);
+	pending->next = pendingDeletes;
+	pendingDeletes = pending;
+	XLogBeginInsert();
+	XLogRegisterData((char *) &record, sizeof(record));
+	XLogInsert(RM_SMGR_ID, XLOG_SMGR_REWRITE_RESERVE);
+	INJECTION_POINT("lsm-rewrite-after-ownership");
+}
 
 /*
  * AddPendingSync
@@ -360,16 +378,17 @@ RelationCreateStorage(RelFileLocator rlocator, char relpersistence,
 	 * Add the relation to the list of stuff to delete at abort, if we are
 	 * asked to do so.
 	 */
-	if (register_delete)
+	/* RelationReserveRewrite enrolls the replacement immediately before creation. */
+	if (register_delete &&
+		!(pendingDeletes != NULL &&
+		  !pendingDeletes->atCommit &&
+		  pendingDeletes->nestLevel == GetCurrentTransactionNestLevel() &&
+		  pendingDeletes->procNumber == procNumber &&
+		  RelFileLocatorEquals(pendingDeletes->rlocator, rlocator)))
 	{
 		PendingRelDelete *pending;
 
-		pending = (PendingRelDelete *)
-			MemoryContextAlloc(TopMemoryContext, sizeof(PendingRelDelete));
-		pending->rlocator = rlocator;
-		pending->procNumber = procNumber;
-		pending->atCommit = false;	/* delete if abort */
-		pending->nestLevel = GetCurrentTransactionNestLevel();
+		pending = allocate_abort_delete(TopMemoryContext, rlocator, procNumber);
 		pending->next = pendingDeletes;
 		pendingDeletes = pending;
 	}

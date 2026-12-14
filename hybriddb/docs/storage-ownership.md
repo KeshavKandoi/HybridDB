@@ -16,22 +16,27 @@ checks for the reservation alongside the main fork. Temporary fork
 names have a separate namespace. The physical copy and transactional
 catalog publication protocols remain unchanged.
 
-The reservation is independent of the pending-delete list and survives
-local checkpoints, crashes and WAL recycling. The existing pending
-delete list is private backend memory. It can remove storage on
-ordinary abort, but an immediate shutdown can discard it before it
-runs. Older orphan files without a reservation remain unidentified.
+The durable reservation survives local checkpoints, crashes and WAL
+recycling. After syncing it, the backend enrolls the replacement in
+PostgreSQL's native abort-delete list before calling the Table AM. This
+lets a WAL-logged abort name the replacement even if cancellation
+arrives before file creation. The list is private backend memory until
+transaction completion or preparation. An immediate shutdown before
+either can leave only the durable reservation. Older orphan files
+without a reservation remain unidentified.
 
 ## Reconciliation contract
 
-The registry currently persists the reservation only. It retains all
-reservations indefinitely, including those from successful compactions
+The registry persists reservations and exact abort evidence. Native abort
+WAL yields an `.aborted` copy of the checksummed reservation when the
+replacement locator and full creating transaction ID match. All
+reservations are retained, including those from successful compactions
 and ordinary rollbacks. There is no startup unlink, record retirement,
 or automatic cleanup. Administrators can inspect the reservation names
 with `SELECT * FROM pg_ls_dir('pg_lsm')` as a superuser.
 
-The next dependency is a recovery-time reconciler that durably records
-the publication outcome before transaction status can age out. It must
+The next dependency is durable per-locator evidence of successful
+publication, followed by a recovery-time reconciler. It must
 validate the reservation checksum, distinguish subtransaction rollback
 from top-level commit, interlock with database and tablespace lifecycle,
 and retain a reservation until unlink is durable and replay can no
@@ -50,7 +55,8 @@ match, or a matching partial prefix. It stops on conflicting ownership
 and never unlinks relation storage. This is a new WAL record type that
 requires the updated binary for replay.
 
-The record establishes ownership only. It does not make transaction
-outcomes durable or authorize reclamation. Interrupted replay and PITR
+The reserve record establishes ownership. Abort evidence comes from
+native transaction completion WAL. Physical reclamation requires a
+separate, validated retirement protocol. Interrupted replay and PITR
 across ownership retirement remain to be validated when a reconciler
 exists.
