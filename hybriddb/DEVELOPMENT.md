@@ -348,8 +348,8 @@ the suite. No performance benchmark was run.
 ### Dedicated bounded pending-batch dispatch
 
 With `lsm.pending_runs` and the superuser-controlled
-`lsm.pending_worker` enabled, writers enqueue closed manifests when a new tail is appended. Each
-hint carries the database, relation, locator, and manifest block in a
+`lsm.pending_worker` enabled, writers enqueue closed manifests when a
+new tail is appended. Each hint carries the database, relation, locator, and manifest block in a
 shared 128-entry queue. The current tail remains appendable. A native
 dynamic worker connects to the selected database and processes up to
 64 entries per launch. It conditionally locks the relation, revalidates
@@ -359,28 +359,34 @@ worker transaction completes. Concurrent readers use the same WAL-managed
 pages and logical TIDs throughout. Duplicate hints are coalesced.
 Queue saturation seals the closed pending manifest inline.
 
-The queue is a bounded hint index and never owns committed bytes. A
-server restart loses its hints, and VACUUM remains the durable fallback.
-A busy relation or a launch without a free worker slot leaves the hint
-for a later dispatch. Only later writes trigger worker launches. A
-startup failure before the worker installs its exit callback can leave
-dispatch disabled until restart, with VACUUM still available. There
-is no durable rediscovery index, adaptive sizing, or per-database
-fairness guarantee. Worker scope is manifest sealing. Foreground code
-still packs data pages, extends relations, emits WAL, and maintains
-native indexes. This is not a throughput claim or a completion of
-asynchronous MemTable flushing.
+The queue holds bounded hints. Durable manifests remain authoritative,
+and VACUUM can seal them after restart. Dispatch tracks a native worker
+registration by slot and generation, so a failed startup can be retried
+after the postmaster marks the registration stopped. Workers rotate
+databases by OID and move contended relations to the back of the queue.
+The batch budget
+is limited to the current database's queued population and capped at 64.
 
-`test-lsm-pending-worker` uses injection points to pause a sealer,
-verify indexed reads, terminate the worker, and verify that a later
-write rolls over the tail and dispatches the remaining hint without
-moving tuples. VACUUM seals the final open tail in the fixture.
-The assertion build passed all 16 HybridDB scripts. The first
-worker test exposed a missing entry in PostgreSQL's built-in worker
-registry. The registered worker passed the termination fixture.
-The assertion build also passed 28 recovery TAP assertions and
-PostgreSQL `check-world` with 229 SQL and 131 isolation tests. Use the validation command above to reproduce
-the tests.
+Starting the postmaster with `lsm.pending_worker=on` registers a launcher
+that retries queued work every second without waiting for a new write.
+It uses one background worker slot. Session-level enablement preserves
+opportunistic dispatch. Queue overflow still seals inline. Scheduling
+after a postmaster restart still requires durable discovery because the
+launcher queue is recreated empty.
+
+The worker seals manifests. Foreground code still packs data pages,
+emits WAL, and maintains native indexes. Run creation uses batched
+buffered relation extension and retains the manifest publication lock
+until the data pages are ready. The change preserves the WAL format and
+the order in which redo restores data pages and then publishes the
+manifest.
+
+The worker fixture covers indexed reads, termination without a trigger
+write, cross-database dispatch, and progress past a locked relation.
+The final open tail stays appendable. The integrated assertion build
+passed all 16 HybridDB scripts, including rewrite backup and PITR, and
+PostgreSQL `check-world` with 229 core SQL and 131 isolation tests.
+The build had upstream TAP disabled.
 
 `benchmark-pending-sealing` is a four-mode smoke probe. Each mode used a
 fresh cluster, 10,000 initial rows, a primary key and unique email
@@ -405,9 +411,15 @@ These single short runs do not establish sustained throughput. Rollover
 dispatch reduced WAL and total elapsed time relative to sealing the open
 tail. Pending mode without a worker had the lowest measured total time.
 The final worker rerun used the same fixture and resource limits.
-Durable queue discovery after restart, fair scheduling, and moving page
-construction out of foreground writes remain open. Batches B–F and the
-one-million-user comparison remain incomplete.
+The table predates the periodic launcher and batched relation extension.
+A follow-up smoke comparison used the same fixture, container limits,
+and durability settings on the integrated assertion build. Session-level
+pending mode measured 6,103 TPS, 1,103 µs P99 and 1,472,952 WAL bytes.
+Session-level worker mode measured 5,183 TPS, 887 µs P99 and 1,473,392
+WAL bytes. Both used 2,596,864 relation bytes. This comparison does not
+isolate the cost of relation extension or measure the startup launcher.
+Durable queue discovery, adaptive sizing, foreground page construction,
+and the integrated one-million-user comparison remain open.
 
 ## Single-node implementation checklist
 
@@ -443,8 +455,12 @@ one-million-user comparison remain incomplete.
   recreate the replacement.
 - [x] Optional cross-backend cache of the latest frozen, already-published
   batch per staging shard. Compact tail append handles multi-insert batches.
+- [x] Bounds on live pending-manifest hints and work per launch, inline
+  sealing on overflow, database rotation, and retry without a triggering
+  write when the launcher is enabled.
+- [ ] Durable discovery of closed pending manifests after restart.
 - [ ] Independent active and frozen generations, durable asynchronous
-  buffering, native background flushing and backpressure.
+  buffering, native background flushing and adaptive backpressure.
 - [ ] Online and leveled compaction, reader-aware reclamation and extent
   reuse.
 - [ ] Durable pending secondary B-tree entries, sorted batch application
@@ -566,15 +582,23 @@ measurement. The reported runs used COPY in fresh clusters.
 
 ### Remaining implementation boundaries
 
-- Native transaction completion WAL supplies durable evidence for explicit
-  aborts and surviving rewrite commits. On a crash without completion WAL,
-  reconcile against prepared ownership and recovery evidence before any
-  reclamation. Add a WAL-backed retirement action tied to durable physical
-  unlink and a safe replay horizon. PITR across rewrite commit passed.
-  PITR across retirement and interrupted cleanup still need coverage.
-- `lsm_stage.c`, `lsm_run.c` and checkpoint processing still lack
-  durable unflushed generation ownership. Add restartable append and
-  flush progress before allowing a commit to depend on shared memory.
+- `catalog/storage.c` retains unresolved rewrite ownership when
+  transaction status has aged out or source identity cannot prove
+  abandonment. Reclamation still requires durable locator-specific
+  evidence. Physical locator reuse remains disabled.
+- `LsmStagePublish` in `lsm_stage.c` only enqueues rollover hints in DSM.
+  A restarted launcher has no way to enumerate closed pending manifests.
+  Persist locator-qualified closed-manifest work in the same publication
+  as rollover in `lsm_run.c`. Recover a bounded dispatch window from
+  checkpointed work, revalidate locators, and retire jobs only after
+  sealing is durable. Add a restart test that seals queued work without a
+  subsequent write or VACUUM.
+- Checkpoint processing and `lsm_stage.c` still lack durable unflushed
+  generation ownership. Add restartable append and flush progress
+  before a commit can depend on asynchronously materialized tuples.
+- `lsm_compact` in `lsmam.c` still requires an exclusive physical rewrite.
+  Online publication needs a durable run-set switch in `lsm_directory.c`
+  and a reader lifetime contract before obsolete runs can be reclaimed.
 - `lsm_bloom_scan.c` still relies on a writer-excluding lock. Moving
   coverage into shared memory requires B-tree insert publication before
   index visibility and an invalidation handoff during DDL and rebuild.

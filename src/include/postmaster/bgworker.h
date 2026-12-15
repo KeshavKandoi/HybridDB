@@ -108,8 +108,12 @@ typedef enum BgwHandleStatus
 	BGWH_POSTMASTER_DIED,		/* postmaster died; worker status unclear */
 } BgwHandleStatus;
 
-struct BackgroundWorkerHandle;
-typedef struct BackgroundWorkerHandle BackgroundWorkerHandle;
+/* A slot and generation identify a registration across backends. */
+typedef struct BackgroundWorkerHandle
+{
+	int			slot;
+	uint64		generation;
+} BackgroundWorkerHandle;
 
 /* Register a new bgworker during shared_preload_libraries */
 extern void RegisterBackgroundWorker(BackgroundWorker *worker);

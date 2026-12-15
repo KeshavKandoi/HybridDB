@@ -21,6 +21,8 @@ extern PGDLLIMPORT bool lsm_compact_inserts;
 extern PGDLLIMPORT bool lsm_pending_runs;
 extern PGDLLIMPORT bool lsm_pending_worker;
 extern void LsmStageLaunchPendingWorker(void);
+extern void LsmPendingLauncherRegister(void);
+extern PGDLLEXPORT void LsmPendingLauncherMain(Datum arg);
 extern void LsmPendingWorkerMain(Datum arg);
 extern PGDLLIMPORT bool lsm_shared_tail_cache;
 extern void LsmStageInvalidate(RelFileLocator locator);

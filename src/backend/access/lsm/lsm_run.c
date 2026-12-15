@@ -154,9 +154,17 @@ LsmRunAppend(Relation rel, const char *const *blocks, uint32 nblocks, bool pendi
 	GetCurrentTransactionId();
 	state = GenericXLogStart(rel);
 	LockRelationForExtension(rel, ExclusiveLock);
-	for (uint32 i = 0; i <= nblocks; i++)
-		buffers[i] = ExtendBufferedRel(BMR_REL(rel), MAIN_FORKNUM, NULL,
-									   EB_SKIP_EXTENSION_LOCK | EB_LOCK_FIRST);
+	for (uint32 done = 0; done <= nblocks;)
+	{
+		uint32		extended;
+
+		ExtendBufferedRelBy(BMR_REL(rel), MAIN_FORKNUM, NULL,
+							EB_SKIP_EXTENSION_LOCK | EB_LOCK_FIRST,
+							nblocks + 1 - done, buffers + done, &extended);
+		for (uint32 i = 1; i < extended; i++)
+			LockBuffer(buffers[done + i], BUFFER_LOCK_EXCLUSIVE);
+		done += extended;
+	}
 	UnlockRelationForExtension(rel, ExclusiveLock);
 
 	first = BufferGetBlockNumber(buffers[0]);

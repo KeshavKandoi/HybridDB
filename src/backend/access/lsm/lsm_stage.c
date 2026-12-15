@@ -17,6 +17,7 @@
 #include "catalog/pg_am_d.h"
 #include "postmaster/bgworker.h"
 #include "storage/ipc.h"
+#include "storage/latch.h"
 #include "storage/lmgr.h"
 #include "storage/procsignal.h"
 #include "tcop/tcopprot.h"
@@ -29,6 +30,7 @@
 #include "utils/guc.h"
 #include "utils/injection_point.h"
 #include "utils/rel.h"
+#include "utils/wait_event.h"
 
 #define LSM_STAGE_SHARDS 16
 #define LSM_STAGE_KB 256
@@ -121,6 +123,8 @@ typedef struct LsmPendingQueue
 {
 	LWLockPadded mutex;
 	Oid			worker_db;
+	Oid			last_db;
+	BackgroundWorkerHandle worker;
 	int			count;
 	LsmPendingJob jobs[LSM_PENDING_QUEUE_CAPACITY];
 } LsmPendingQueue;
@@ -139,7 +143,7 @@ lsm_pending_queue(void)
 	bool		found;
 	LsmPendingQueue *queue;
 
-	queue = GetNamedDSMSegment("HybridDB pending batch queue", sizeof(*queue),
+	queue = GetNamedDSMSegment("HybridDB pending batch dispatch", sizeof(*queue),
 							   lsm_pending_init, &found);
 	LWLockRegisterTranche(queue->mutex.lock.tranche, "HybridDB pending batches");
 	return queue;
@@ -177,44 +181,98 @@ lsm_pending_enqueue(Relation rel, BlockNumber manifest)
 	return queued;
 }
 
+/* Caller holds the queue lock. Cycle through database OIDs. */
+static void
+lsm_pending_dispatch(LsmPendingQueue *queue)
+{
+	BackgroundWorker worker = {0};
+	BackgroundWorkerHandle *handle;
+	Oid			dbid = InvalidOid;
+	Oid			first_db = InvalidOid;
+	pid_t		pid;
+
+	if (OidIsValid(queue->worker_db) &&
+		GetBackgroundWorkerPid(&queue->worker, &pid) != BGWH_STOPPED)
+		return;
+
+	queue->worker_db = InvalidOid;
+	for (int i = 0; i < queue->count; i++)
+	{
+		Oid			candidate = queue->jobs[i].locator.dbOid;
+
+		if (!OidIsValid(first_db) || candidate < first_db)
+			first_db = candidate;
+		if (candidate > queue->last_db &&
+			(!OidIsValid(dbid) || candidate < dbid))
+			dbid = candidate;
+	}
+	if (!OidIsValid(dbid))
+		dbid = first_db;
+	if (!OidIsValid(dbid))
+		return;
+
+	worker.bgw_flags = BGWORKER_SHMEM_ACCESS | BGWORKER_BACKEND_DATABASE_CONNECTION;
+	worker.bgw_start_time = BgWorkerStart_RecoveryFinished;
+	worker.bgw_restart_time = BGW_NEVER_RESTART;
+	worker.bgw_main_arg = ObjectIdGetDatum(dbid);
+	strlcpy(worker.bgw_library_name, "postgres", BGW_MAXLEN);
+	strlcpy(worker.bgw_function_name, "LsmPendingWorkerMain", BGW_MAXLEN);
+	strlcpy(worker.bgw_name, "HybridDB pending batch worker", BGW_MAXLEN);
+	strlcpy(worker.bgw_type, worker.bgw_name, BGW_MAXLEN);
+	if (RegisterDynamicBackgroundWorker(&worker, &handle))
+	{
+		queue->worker = *handle;
+		queue->worker_db = dbid;
+		queue->last_db = dbid;
+		pfree(handle);
+	}
+}
+
 void
 LsmStageLaunchPendingWorker(void)
 {
 	LsmPendingQueue *queue = lsm_pending_queue();
-	BackgroundWorker worker = {0};
 
 	LWLockAcquire(&queue->mutex.lock, LW_EXCLUSIVE);
-	if (!OidIsValid(queue->worker_db))
-	{
-		for (int i = 0; i < queue->count; i++)
-		{
-			if (queue->jobs[i].locator.dbOid != MyDatabaseId)
-				continue;
-			worker.bgw_flags = BGWORKER_SHMEM_ACCESS |
-				BGWORKER_BACKEND_DATABASE_CONNECTION;
-			worker.bgw_start_time = BgWorkerStart_RecoveryFinished;
-			worker.bgw_restart_time = BGW_NEVER_RESTART;
-			worker.bgw_main_arg = ObjectIdGetDatum(MyDatabaseId);
-			strlcpy(worker.bgw_library_name, "postgres", BGW_MAXLEN);
-			strlcpy(worker.bgw_function_name, "LsmPendingWorkerMain", BGW_MAXLEN);
-			strlcpy(worker.bgw_name, "HybridDB pending batch worker", BGW_MAXLEN);
-			strlcpy(worker.bgw_type, worker.bgw_name, BGW_MAXLEN);
-			if (RegisterDynamicBackgroundWorker(&worker, NULL))
-				queue->worker_db = MyDatabaseId;
-			break;
-		}
-	}
+	lsm_pending_dispatch(queue);
 	LWLockRelease(&queue->mutex.lock);
 }
 
-static void
-lsm_pending_worker_exit(int code, Datum arg)
+void
+LsmPendingLauncherRegister(void)
 {
-	LsmPendingQueue *queue = (LsmPendingQueue *) DatumGetPointer(arg);
+	BackgroundWorker worker = {0};
 
-	LWLockAcquire(&queue->mutex.lock, LW_EXCLUSIVE);
-	queue->worker_db = InvalidOid;
-	LWLockRelease(&queue->mutex.lock);
+	if (!lsm_pending_worker || IsBinaryUpgrade)
+		return;
+
+	worker.bgw_flags = BGWORKER_SHMEM_ACCESS;
+	worker.bgw_start_time = BgWorkerStart_RecoveryFinished;
+	worker.bgw_restart_time = 5;
+	strlcpy(worker.bgw_library_name, "postgres", BGW_MAXLEN);
+	strlcpy(worker.bgw_function_name, "LsmPendingLauncherMain", BGW_MAXLEN);
+	strlcpy(worker.bgw_name, "HybridDB pending batch launcher", BGW_MAXLEN);
+	strlcpy(worker.bgw_type, worker.bgw_name, BGW_MAXLEN);
+	RegisterBackgroundWorker(&worker);
+}
+
+void
+LsmPendingLauncherMain(Datum arg)
+{
+	uint32		wait_event;
+
+	pqsignal(SIGTERM, die);
+	BackgroundWorkerUnblockSignals();
+	wait_event = WaitEventExtensionNew("HybridDBPendingDispatch");
+
+	for (;;)
+	{
+		CHECK_FOR_INTERRUPTS();
+		LsmStageLaunchPendingWorker();
+		WaitLatch(MyLatch, WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH,
+				  1000L, wait_event);
+		ResetLatch(MyLatch);
+	}
 }
 
 void
@@ -222,14 +280,23 @@ LsmPendingWorkerMain(Datum arg)
 {
 	Oid			dbid = DatumGetObjectId(arg);
 	LsmPendingQueue *queue;
+	int			budget;
+	bool		progress = false;
 
 	pqsignal(SIGTERM, die);
 	BackgroundWorkerUnblockSignals();
 	queue = lsm_pending_queue();
-	before_shmem_exit(lsm_pending_worker_exit, PointerGetDatum(queue));
 	BackgroundWorkerInitializeConnectionByOid(dbid, InvalidOid, 0);
 
-	for (int work = 0; work < LSM_PENDING_WORKER_BATCH; work++)
+	LWLockAcquire(&queue->mutex.lock, LW_SHARED);
+	budget = 0;
+	for (int i = 0; i < queue->count; i++)
+		if (queue->jobs[i].locator.dbOid == dbid)
+			budget++;
+	budget = Min(budget, LSM_PENDING_WORKER_BATCH);
+	LWLockRelease(&queue->mutex.lock);
+
+	for (int work = 0; work < budget; work++)
 	{
 		LsmPendingJob job;
 		Relation	rel;
@@ -252,7 +319,13 @@ LsmPendingWorkerMain(Datum arg)
 		if (!ConditionalLockRelationOid(job.relid, ShareUpdateExclusiveLock))
 		{
 			AbortCurrentTransaction();
-			break;
+			/* Keep the hint, but let later relations make progress. */
+			LWLockAcquire(&queue->mutex.lock, LW_EXCLUSIVE);
+			memmove(&queue->jobs[index], &queue->jobs[index + 1],
+					(queue->count - index - 1) * sizeof(job));
+			queue->jobs[queue->count - 1] = job;
+			LWLockRelease(&queue->mutex.lock);
+			continue;
 		}
 		rel = try_relation_open(job.relid, NoLock);
 		if (rel != NULL)
@@ -270,6 +343,7 @@ LsmPendingWorkerMain(Datum arg)
 			relation_close(rel, NoLock);
 		}
 		CommitTransactionCommand();
+		progress = true;
 
 		LWLockAcquire(&queue->mutex.lock, LW_EXCLUSIVE);
 		/* Only the registered worker removes entries. Writers append. */
@@ -278,6 +352,11 @@ LsmPendingWorkerMain(Datum arg)
 		queue->count--;
 		LWLockRelease(&queue->mutex.lock);
 	}
+	LWLockAcquire(&queue->mutex.lock, LW_EXCLUSIVE);
+	queue->worker_db = InvalidOid;
+	if (progress)
+		lsm_pending_dispatch(queue);
+	LWLockRelease(&queue->mutex.lock);
 	proc_exit(0);
 }
 

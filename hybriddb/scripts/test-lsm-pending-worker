@@ -15,19 +15,25 @@ wait_until() {
         if [ "$(sql -c "$1")" = t ]; then return; fi
         sleep 0.025
     done
+    sql -c "SELECT pid, datname, backend_type, wait_event FROM pg_stat_activity" >&2
     echo "Timed out: $1" >&2
     return 1
 }
 initdb --no-sync --data-checksums --locale=C -A trust >/dev/null
-pg_ctl -w -l "$scratch/server.log" -o "-k $PGHOST -c listen_addresses='' -c autovacuum=off" start >/dev/null
+pg_ctl -w -l "$scratch/server.log" -o "-k $PGHOST -c listen_addresses='' -c autovacuum=off -c lsm.pending_worker=on" start >/dev/null
 sql -c 'CREATE TABLE queued (id int PRIMARY KEY, payload text) USING lsm'
 sql -c 'CREATE EXTENSION injection_points'
+sql -c 'CREATE DATABASE other'
+sql -c 'CREATE TABLE blocked (LIKE queued INCLUDING ALL) USING lsm'
+sql -c 'CREATE TABLE available (LIKE queued INCLUDING ALL) USING lsm'
+psql -X -v ON_ERROR_STOP=1 -d other -c \
+    'CREATE TABLE queued (id int PRIMARY KEY, payload text) USING lsm'
 write_rows() {
     awk -v first="$1" -v last="$2" 'BEGIN {
         for (i=0; i<6000; i++) payload=payload "x"
         for (i=first; i<=last; i++) print i "\t" payload
     }' | PGOPTIONS='-c lsm.pending_runs=on -c lsm.pending_worker=on' \
-        sql -c 'COPY queued FROM STDIN'
+        psql -X -v ON_ERROR_STOP=1 -d "${3:-postgres}" -c "COPY ${4:-queued} FROM STDIN"
 }
 write_rows 1 3
 for id in 4 7; do
@@ -42,15 +48,42 @@ for id in 4 7; do
         AND wait_event = 'lsm-pending-after-seal')"
     test "$(PGOPTIONS='-c enable_seqscan=off' sql -c "SELECT length(payload) FROM queued WHERE id = $id")" = 6000
     if [ "$id" = 4 ]; then
+        write_rows 1 3 other
+        write_rows 4 4 other
         test "$(sql -c "SELECT pg_terminate_backend(pid) FROM pg_stat_activity
             WHERE backend_type = 'HybridDB pending batch worker'")" = t
+        sql -c "SELECT injection_points_wakeup('lsm-pending-after-seal')"
+        wait_until "SELECT EXISTS (SELECT FROM pg_stat_activity
+            WHERE backend_type = 'HybridDB pending batch worker'
+            AND datname = 'other' AND wait_event = 'lsm-pending-after-seal')"
+    fi
+    if [ "$id" = 7 ]; then
+        write_rows 1 3 postgres blocked
+        write_rows 4 4 postgres blocked
+        write_rows 1 3 postgres available
+        write_rows 4 4 postgres available
+        PGAPPNAME=lsm_test_blocker sql -c 'BEGIN; LOCK blocked IN ACCESS EXCLUSIVE MODE; SELECT pg_sleep(30)' &
+        blocker=$!
+        wait_until "SELECT EXISTS (SELECT FROM pg_stat_activity
+            WHERE application_name = 'lsm_test_blocker' AND wait_event = 'PgSleep')"
+        sql -c "SELECT injection_points_wakeup('lsm-pending-after-seal')"
+        wait_until "SELECT EXISTS (SELECT FROM pg_stat_activity a JOIN pg_locks l USING (pid)
+            WHERE a.backend_type = 'HybridDB pending batch worker'
+            AND a.wait_event = 'lsm-pending-after-seal'
+            AND l.relation = 'available'::regclass AND l.mode = 'ShareUpdateExclusiveLock')"
     fi
     sql -c "SELECT injection_points_detach('lsm-pending-after-seal')"
     sql -c "SELECT injection_points_wakeup('lsm-pending-after-seal')"
     wait_until "SELECT NOT EXISTS (SELECT FROM pg_stat_activity
         WHERE backend_type = 'HybridDB pending batch worker')"
 done
+sql -c 'VACUUM (VERBOSE) available' >"$scratch/available-vacuum" 2>&1
+grep -q 'sealed 1 pending LSM batches' "$scratch/available-vacuum"
+sql -c "SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE application_name = 'lsm_test_blocker'"
+wait "$blocker" || true
+psql -X -v ON_ERROR_STOP=1 -d other -c 'VACUUM (VERBOSE) queued' >"$scratch/other-vacuum" 2>&1
+grep -q 'sealed 1 pending LSM batches' "$scratch/other-vacuum"
 sql -c 'VACUUM (VERBOSE) queued' >"$scratch/vacuum" 2>&1
 grep -q 'sealed 1 pending LSM batches' "$scratch/vacuum"
 test "$(sql -c 'SELECT count(*) FROM queued')" = 7
-echo 'Background sealing preserved indexed reads, resumed after termination, and left the open tail appendable'
+echo 'Background sealing preserved indexed reads, resumed after termination without new writes, dispatched another database, and left the open tail appendable'

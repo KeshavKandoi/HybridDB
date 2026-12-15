@@ -89,6 +89,7 @@
 #include <pthread.h>
 #endif
 
+#include "access/lsm_stage.h"
 #include "access/xlog.h"
 #include "access/xlogrecovery.h"
 #include "common/file_perm.h"
@@ -907,6 +908,7 @@ PostmasterMain(int argc, char *argv[])
 	 * before any modules had a chance to take the background worker slots.
 	 */
 	ApplyLauncherRegister();
+	LsmPendingLauncherRegister();
 
 	/*
 	 * process any libraries that should be preloaded at postmaster start
