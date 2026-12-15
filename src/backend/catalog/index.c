@@ -25,6 +25,7 @@
 
 #include "access/amapi.h"
 #include "access/heapam.h"
+#include "access/lsm_bloom_scan.h"
 #include "access/multixact.h"
 #include "access/relscan.h"
 #include "access/tableam.h"
@@ -2184,6 +2185,8 @@ index_drop(Oid indexId, bool concurrent, bool concurrent_lock_mode)
 	 * above locking won't prevent, so test explicitly.
 	 */
 	CheckTableNotInUse(userIndexRelation, "DROP INDEX");
+	if (userHeapRelation->rd_rel->relam == LSM_TABLE_AM_OID)
+		LsmBloomInvalidateIndex(userIndexRelation);
 
 	/*
 	 * Drop Index Concurrently is more or less the reverse process of Create
@@ -3789,6 +3792,8 @@ reindex_index(const ReindexStmt *stmt, Oid indexId,
 	SetReindexProcessing(heapId, indexId);
 
 	/* Create a new physical relation for the index */
+	if (heapRelation->rd_rel->relam == LSM_TABLE_AM_OID)
+		LsmBloomInvalidateIndex(iRel);
 	RelationSetNewRelfilenumber(iRel, persistence);
 
 	/* Initialize the index and rebuild */
