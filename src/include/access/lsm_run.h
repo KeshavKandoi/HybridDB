@@ -47,7 +47,9 @@ LsmRunDataBlock(const LsmRun *run, uint32 ordinal)
 extern const LsmMemTableEntry *LsmRunAppendStaged(Relation rel,
 												const LsmMemTable *table,
 												const LsmMemTableEntry *entry,
-												BlockNumber *block);
+												BlockNumber candidate,
+												BlockNumber *block, bool *active);
+extern bool LsmRunFreezeStaged(Relation rel, BlockNumber block);
 extern bool LsmRunTryMaterialize(Relation rel, BlockNumber block);
 
 /*

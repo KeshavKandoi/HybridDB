@@ -17,6 +17,7 @@
 #include "access/table.h"
 #include "access/relation.h"
 #include "access/xact.h"
+#include "access/xlog.h"
 #include "catalog/pg_am_d.h"
 #include "catalog/pg_class.h"
 #include "catalog/pg_database.h"
@@ -30,11 +31,14 @@
 #include "access/lsm_stage.h"
 #include "common/hashfn.h"
 #include "miscadmin.h"
+#include "storage/bufmgr.h"
 #include "storage/dsm_registry.h"
 #include "storage/lwlock.h"
 #include "utils/guc.h"
 #include "utils/injection_point.h"
 #include "utils/rel.h"
+#include "utils/snapmgr.h"
+#include "portability/instr_time.h"
 #include "utils/wait_event.h"
 
 #define LSM_STAGE_SHARDS 16
@@ -43,7 +47,10 @@
 bool		lsm_compact_inserts = false;
 bool		lsm_pending_runs = false;
 bool		lsm_async_runs = false;
+bool		lsm_stage_batching = true;
+int			lsm_stage_flush_delay = 100;
 bool		lsm_pending_worker = false;
+bool		lsm_background_compaction = false;
 bool		lsm_shared_tail_cache = false;
 
 typedef enum LsmStageState
@@ -124,6 +131,7 @@ typedef struct LsmPendingJob
 	Oid			relid;
 	BlockNumber manifest;
 	bool		materialize;
+	uint64		ready_at;
 } LsmPendingJob;
 
 typedef struct LsmPendingQueue
@@ -152,10 +160,19 @@ lsm_pending_queue(void)
 	bool		found;
 	LsmPendingQueue *queue;
 
-	queue = GetNamedDSMSegment("HybridDB pending run dispatch", sizeof(*queue),
+	queue = GetNamedDSMSegment("HybridDB run dispatch deadlines", sizeof(*queue),
 							   lsm_pending_init, &found);
 	LWLockRegisterTranche(queue->mutex.lock.tranche, "HybridDB pending batches");
 	return queue;
+}
+
+static uint64
+lsm_stage_time_us(void)
+{
+	instr_time	now;
+
+	INSTR_TIME_SET_CURRENT(now);
+	return INSTR_TIME_GET_MICROSEC(now);
 }
 
 static bool
@@ -172,7 +189,7 @@ lsm_pending_has_capacity(void)
 
 /* Queue entries are hints. Durable manifests remain readable if a hint is lost. */
 static bool
-lsm_pending_enqueue(Relation rel, BlockNumber manifest, bool materialize)
+lsm_pending_enqueue(Relation rel, BlockNumber manifest, bool materialize, bool active)
 {
 	LsmPendingQueue *queue = lsm_pending_queue();
 	bool		queued = false;
@@ -184,6 +201,8 @@ lsm_pending_enqueue(Relation rel, BlockNumber manifest, bool materialize)
 			queue->jobs[i].relid == RelationGetRelid(rel) &&
 			RelFileLocatorEquals(queue->jobs[i].locator, rel->rd_locator))
 		{
+			if (!active)
+				queue->jobs[i].ready_at = 0;
 			LWLockRelease(&queue->mutex.lock);
 			return true;
 		}
@@ -197,6 +216,8 @@ lsm_pending_enqueue(Relation rel, BlockNumber manifest, bool materialize)
 		job->relid = RelationGetRelid(rel);
 		job->manifest = manifest;
 		job->materialize = materialize;
+		job->ready_at = active && queue->count < LSM_PENDING_QUEUE_CAPACITY / 2 ?
+			lsm_stage_time_us() + (uint64) lsm_stage_flush_delay * 1000 : 0;
 		queued = true;
 	}
 	LWLockRelease(&queue->mutex.lock);
@@ -260,6 +281,13 @@ LsmStageLaunchPendingWorker(void)
 	LWLockRelease(&queue->mutex.lock);
 }
 
+void
+LsmStageScheduleCompaction(Relation rel)
+{
+	if (lsm_pending_enqueue(rel, InvalidBlockNumber, false, false))
+		LsmStageLaunchPendingWorker();
+}
+
 /* Read only manifest pages in the ordinary append suffix. */
 static void
 lsm_pending_discover_relation(Relation rel)
@@ -285,12 +313,18 @@ lsm_pending_discover_relation(Relation rel)
 		if (!LsmRunNextLive(rel, tail.manifest, &next, &run, &pending))
 			break;
 		if (LsmRunIsInline(&run))
+		{
+			LsmRunFreezeStaged(rel, run.manifest);
 			LsmRunTryMaterialize(rel, run.manifest);
+		}
 		else if (pending)
 			LsmRunTrySealPending(rel, run.manifest);
 	}
 	if (LsmRunIsInline(&tail))
+	{
+		LsmRunFreezeStaged(rel, tail.manifest);
 		LsmRunTryMaterialize(rel, tail.manifest);
+	}
 }
 
 void
@@ -486,12 +520,14 @@ LsmPendingWorkerMain(Datum arg)
 	Oid			dbid = DatumGetObjectId(arg);
 	LsmPendingQueue *queue;
 	int			budget;
+	uint32		wait_event;
 	bool		progress = false;
 
 	pqsignal(SIGTERM, die);
 	BackgroundWorkerUnblockSignals();
 	queue = lsm_pending_queue();
 	BackgroundWorkerInitializeConnectionByOid(dbid, InvalidOid, 0);
+	wait_event = WaitEventExtensionNew("HybridDBStageDeadline");
 
 	LWLockAcquire(&queue->mutex.lock, LW_SHARED);
 	budget = 0;
@@ -501,27 +537,48 @@ LsmPendingWorkerMain(Datum arg)
 	budget = Min(budget, LSM_PENDING_WORKER_BATCH);
 	LWLockRelease(&queue->mutex.lock);
 
-	for (int work = 0; work < budget; work++)
+	for (int work = 0; work < budget;)
 	{
 		LsmPendingJob job;
 		Relation	rel;
-		int			index;
+		uint64		now = lsm_stage_time_us();
+		int			index = -1;
 
 		CHECK_FOR_INTERRUPTS();
 		LWLockAcquire(&queue->mutex.lock, LW_SHARED);
-		for (index = 0; index < queue->count; index++)
-			if (queue->jobs[index].locator.dbOid == dbid)
-				break;
-		if (index == queue->count)
+		for (int i = 0; i < queue->count; i++)
 		{
-			LWLockRelease(&queue->mutex.lock);
-			break;
+			if (queue->jobs[i].locator.dbOid != dbid)
+				continue;
+			if (index < 0 || queue->jobs[i].ready_at < queue->jobs[index].ready_at)
+				index = i;
+			if (queue->jobs[index].ready_at <= now)
+				break;
 		}
-		job = queue->jobs[index];
+		if (index >= 0)
+		{
+			job = queue->jobs[index];
+			if (queue->count >= LSM_PENDING_QUEUE_CAPACITY / 2)
+				job.ready_at = 0;
+		}
 		LWLockRelease(&queue->mutex.lock);
+		if (index < 0)
+			break;
+		if (job.ready_at > now)
+		{
+			long		timeout = (long) ((job.ready_at - now + 999) / 1000);
+
+			WaitLatch(MyLatch, WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH,
+					  Max(1L, Min(1000L, timeout)), wait_event);
+			ResetLatch(MyLatch);
+			continue;
+		}
+		work++;
 
 		StartTransactionCommand();
-		if (!ConditionalLockRelationOid(job.relid, ShareUpdateExclusiveLock))
+		if (!ConditionalLockRelationOid(job.relid,
+										BlockNumberIsValid(job.manifest) ?
+										ShareUpdateExclusiveLock : AccessExclusiveLock))
 		{
 			AbortCurrentTransaction();
 			/* Keep the hint, but let later relations make progress. */
@@ -538,8 +595,23 @@ LsmPendingWorkerMain(Datum arg)
 			if (rel->rd_rel->relam == LSM_TABLE_AM_OID &&
 				RelFileLocatorEquals(job.locator, rel->rd_locator))
 			{
-				if (job.materialize)
+				if (!BlockNumberIsValid(job.manifest))
+				{
+					if (wal_level == WAL_LEVEL_REPLICA && !IsBinaryUpgrade &&
+						rel->rd_rel->relkind == RELKIND_RELATION &&
+						RelationIsPermanent(rel) &&
+						RelationGetNumberOfBlocks(rel) <= LSM_BACKGROUND_COMPACT_MAX_BLOCKS)
+					{
+						PushActiveSnapshot(GetTransactionSnapshot());
+						LsmCompactRelation(rel);
+						PopActiveSnapshot();
+					}
+				}
+				else if (job.materialize)
+				{
+					LsmRunFreezeStaged(rel, job.manifest);
 					LsmRunTryMaterialize(rel, job.manifest);
+				}
 				else
 				{
 					uint32		seed;
@@ -671,6 +743,16 @@ LsmStageInsert(LsmStage *stage, uint64 key, const void *data, uint32 len)
 	return LsmMemTableInsert((LsmMemTable *) active->arena, key, data, len);
 }
 
+static void
+lsm_schedule_materialization(Relation rel, BlockNumber block, bool active)
+{
+	if (lsm_pending_worker && !lsm_pending_enqueue(rel, block, true, active))
+	{
+		LsmRunFreezeStaged(rel, block);
+		LsmRunTryMaterialize(rel, block);
+	}
+}
+
 void
 LsmStagePublish(LsmStage *stage, Relation rel, const LsmRun *tail)
 {
@@ -686,18 +768,34 @@ LsmStagePublish(LsmStage *stage, Relation rel, const LsmRun *tail)
 	active->state = LSM_STAGE_FROZEN;
 	INJECTION_POINT("lsm-stage-frozen");
 	entry = LsmMemTableLowerBound(table, 0);
+	if (lsm_async_runs && lsm_stage_batching && entry && LsmRunIsInline(tail))
+	{
+		BlockNumber block;
+		bool		open;
+		const LsmMemTableEntry *next;
+
+		next = LsmRunAppendStaged(rel, table, entry, tail->manifest, &block, &open);
+		if (next != entry)
+		{
+			lsm_schedule_materialization(rel, block, open);
+			entry = next;
+		}
+	}
+	if (entry && LsmRunIsInline(tail) && LsmRunFreezeStaged(rel, tail->manifest))
+		lsm_schedule_materialization(rel, tail->manifest, false);
+
 	if (lsm_async_runs)
 	{
 		while (entry && (!lsm_pending_worker || lsm_pending_has_capacity()))
 		{
 			BlockNumber block;
+			bool		open;
 			const LsmMemTableEntry *next;
 
-			next = LsmRunAppendStaged(rel, table, entry, &block);
+			next = LsmRunAppendStaged(rel, table, entry, InvalidBlockNumber, &block, &open);
 			if (next == entry)
 				break;
-			if (lsm_pending_worker && !lsm_pending_enqueue(rel, block, true))
-				LsmRunTryMaterialize(rel, block);
+			lsm_schedule_materialization(rel, block, open);
 			entry = next;
 		}
 	}
@@ -735,7 +833,7 @@ LsmStagePublish(LsmStage *stage, Relation rel, const LsmRun *tail)
 			BlockNumber manifest = LsmRunAppend(rel, blocks, nblocks, true);
 
 			/* The new manifest closes the previous append window. */
-			if (BlockNumberIsValid(previous) && !lsm_pending_enqueue(rel, previous, false))
+			if (BlockNumberIsValid(previous) && !lsm_pending_enqueue(rel, previous, false, false))
 				LsmRunTrySealPending(rel, previous);
 			previous = manifest;
 		}

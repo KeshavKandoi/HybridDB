@@ -15,6 +15,7 @@
 #include "access/lsm_block.h"
 #include "access/lsm_directory.h"
 #include "access/lsm_run.h"
+#include "access/lsm_stage.h"
 #include "access/xact.h"
 #include "miscadmin.h"
 #include "port/pg_crc32c.h"
@@ -25,6 +26,7 @@
 #define LSM_RUN_VERSION 1
 #define LSM_RUN_STAGED_VERSION 2
 #define LSM_RUN_INLINE_VERSION 3
+#define LSM_RUN_ACTIVE_VERSION 4
 #define LSM_RUN_PENDING 1
 #define LSM_RUN_SEALED 2
 
@@ -71,7 +73,15 @@ static bool
 lsm_run_is_inline(const LsmRunPageHeader *header)
 {
 	return header->version == LSM_RUN_STAGED_VERSION ||
+		header->version == LSM_RUN_ACTIVE_VERSION ||
 		header->version == LSM_RUN_INLINE_VERSION;
+}
+
+static bool
+lsm_run_is_raw(const LsmRunPageHeader *header)
+{
+	return header->version == LSM_RUN_STAGED_VERSION ||
+		header->version == LSM_RUN_ACTIVE_VERSION;
 }
 
 static pg_crc32c
@@ -81,7 +91,7 @@ lsm_run_crc(const LsmRunPageHeader *header)
 
 	INIT_CRC32C(crc);
 	COMP_CRC32C(crc, header, offsetof(LsmRunPageHeader, crc));
-	if (header->version == LSM_RUN_STAGED_VERSION)
+	if (lsm_run_is_raw(header))
 	{
 		const LsmInlineRun *inline_run = (const LsmInlineRun *) (header + 1);
 
@@ -140,7 +150,7 @@ lsm_run_check_page(Relation rel, Buffer buffer, BlockNumber manifest,
 		header->manifest != manifest || header->ordinal != ordinal)
 		lsm_run_corrupt(rel, BufferGetBlockNumber(buffer));
 
-	if (header->version == LSM_RUN_STAGED_VERSION)
+	if (lsm_run_is_raw(header))
 	{
 		const LsmInlineRun *inline_run = (const LsmInlineRun *) (header + 1);
 
@@ -159,11 +169,12 @@ lsm_run_check_page(Relation rel, Buffer buffer, BlockNumber manifest,
 	return header;
 }
 
-/* A staging page owns a fixed TID interval and can be replaced in place. */
 const LsmMemTableEntry *
 LsmRunAppendStaged(Relation rel, const LsmMemTable *table,
-				   const LsmMemTableEntry *entry, BlockNumber *block)
+				   const LsmMemTableEntry *entry, BlockNumber candidate,
+				   BlockNumber *block, bool *active)
 {
+	const LsmMemTableEntry *first = entry;
 	GenericXLogState *state;
 	Buffer		buffer;
 	Page		page;
@@ -173,6 +184,7 @@ LsmRunAppendStaged(Relation rel, const LsmMemTable *table,
 	uint64		key;
 	uint32		len;
 	const void *data;
+	bool		extending = !BlockNumberIsValid(candidate);
 
 	data = LsmMemTableEntryData(entry, &key, &len);
 	if (len > LSM_STAGED_CAPACITY - LSM_STAGED_OVERHEAD)
@@ -181,24 +193,45 @@ LsmRunAppendStaged(Relation rel, const LsmMemTable *table,
 		elog(ERROR, "LSM staging requires a permanent relation");
 
 	GetCurrentTransactionId();
-	buffer = ExtendBufferedRel(BMR_REL(rel), MAIN_FORKNUM, NULL, EB_LOCK_FIRST);
+	if (extending)
+		buffer = ExtendBufferedRel(BMR_REL(rel), MAIN_FORKNUM, NULL, EB_LOCK_FIRST);
+	else
+	{
+		const LsmRunPageHeader *existing;
+
+		buffer = ReadBuffer(rel, candidate);
+		LockBuffer(buffer, BUFFER_LOCK_EXCLUSIVE);
+		existing = lsm_run_check_page(rel, buffer, candidate, 0);
+		if (existing->version != LSM_RUN_ACTIVE_VERSION)
+		{
+			UnlockReleaseBuffer(buffer);
+			return entry;
+		}
+	}
+
 	state = GenericXLogStart(rel);
-	page = GenericXLogRegisterBuffer(state, buffer, GENERIC_XLOG_FULL_IMAGE);
-	PageInit(page, BLCKSZ, 0);
+	page = GenericXLogRegisterBuffer(state, buffer, extending ? GENERIC_XLOG_FULL_IMAGE : 0);
 	*block = BufferGetBlockNumber(buffer);
+	if (extending)
+		PageInit(page, BLCKSZ, 0);
 	header = lsm_run_header(page);
-	header->magic = LSM_RUN_MAGIC;
-	header->version = LSM_RUN_STAGED_VERSION;
-	header->relid = RelationGetRelid(rel);
-	header->manifest = *block;
 	inline_run = (LsmInlineRun *) (header + 1);
-	inline_run->fence.first = key;
-	cursor = (char *) (inline_run + 1);
+	if (extending)
+	{
+		header->magic = LSM_RUN_MAGIC;
+		header->version = LSM_RUN_ACTIVE_VERSION;
+		header->relid = RelationGetRelid(rel);
+		header->manifest = *block;
+		inline_run->fence.first = key;
+	}
+	cursor = (char *) (inline_run + 1) + inline_run->used;
 
 	for (;;)
 	{
 		if (len + LSM_STAGED_OVERHEAD > LSM_STAGED_CAPACITY - inline_run->used)
 			break;
+		if (inline_run->count && key <= inline_run->fence.last)
+			elog(ERROR, "invalid LSM staging append order");
 		memcpy(cursor, &key, sizeof(key));
 		memcpy(cursor + sizeof(key), &len, sizeof(len));
 		memcpy(cursor + LSM_STAGED_OVERHEAD, data, len);
@@ -211,12 +244,53 @@ LsmRunAppendStaged(Relation rel, const LsmMemTable *table,
 			break;
 		data = LsmMemTableEntryData(entry, &key, &len);
 	}
+	if (entry == first)
+	{
+		Assert(!extending);
+		GenericXLogAbort(state);
+		UnlockReleaseBuffer(buffer);
+		return entry;
+	}
+	*active = lsm_stage_batching && !entry &&
+		LSM_STAGED_CAPACITY - inline_run->used > LSM_STAGED_OVERHEAD;
+	if (!*active)
+		header->version = LSM_RUN_STAGED_VERSION;
 	((PageHeader) page)->pd_lower = cursor - (char *) page;
 	header->crc = lsm_run_crc(header);
 	GenericXLogFinish(state);
 	UnlockReleaseBuffer(buffer);
 	INJECTION_POINT("lsm-staged-after-wal");
 	return entry;
+}
+
+bool
+LsmRunFreezeStaged(Relation rel, BlockNumber block)
+{
+	Buffer		buffer;
+	const LsmRunPageHeader *header;
+	LsmRunPageHeader *image;
+	GenericXLogState *state;
+
+	if (block >= RelationGetNumberOfBlocks(rel))
+		return false;
+	GetCurrentTransactionId();
+	buffer = ReadBuffer(rel, block);
+	LockBuffer(buffer, BUFFER_LOCK_EXCLUSIVE);
+	header = lsm_run_header(BufferGetPage(buffer));
+	if (PageIsNew(BufferGetPage(buffer)) || header->magic != LSM_RUN_MAGIC ||
+		header->version != LSM_RUN_ACTIVE_VERSION)
+	{
+		UnlockReleaseBuffer(buffer);
+		return false;
+	}
+	lsm_run_check_page(rel, buffer, block, 0);
+	state = GenericXLogStart(rel);
+	image = lsm_run_header(GenericXLogRegisterBuffer(state, buffer, 0));
+	image->version = LSM_RUN_STAGED_VERSION;
+	image->crc = lsm_run_crc(image);
+	GenericXLogFinish(state);
+	UnlockReleaseBuffer(buffer);
+	return true;
 }
 
 static void
@@ -555,7 +629,7 @@ lsm_run_read_payload(Relation rel, Buffer buffer, const LsmRunPageHeader *header
 	{
 		const LsmInlineRun *inline_run = (const LsmInlineRun *) (header + 1);
 
-		if (header->version == LSM_RUN_STAGED_VERSION)
+		if (lsm_run_is_raw(header))
 			lsm_run_pack_staging(rel, BufferGetBlockNumber(buffer), inline_run, bytes);
 		else
 			memcpy(bytes, inline_run + 1, LSM_INLINE_BYTES);
@@ -840,7 +914,7 @@ LsmRunRewriteBlock(Relation rel, const LsmRun *run, uint32 ordinal,
 	header = lsm_run_check_page(rel, buffer, run->manifest,
 								inline_run ? 0 : ordinal + 1);
 	image = GenericXLogRegisterBuffer(state, buffer,
-									header->version == LSM_RUN_STAGED_VERSION ?
+									lsm_run_is_raw(header) ?
 									GENERIC_XLOG_FULL_IMAGE : 0);
 	if (inline_run)
 		lsm_run_store_inline(image, bytes);

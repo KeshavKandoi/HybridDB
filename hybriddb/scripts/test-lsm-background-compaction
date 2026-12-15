@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+set -euo pipefail
+scratch=$(mktemp -d)
+export PGDATA="$scratch/data" PGHOST="$scratch"
+cleanup() {
+    local status=$?
+    pg_ctl -w -m immediate stop >/dev/null 2>&1 || true
+    if [ "$status" -ne 0 ]; then tail -60 "$scratch/server.log" >&2 || true; fi
+    rm -rf -- "$scratch"
+}
+trap cleanup EXIT
+sql() { psql -X -v ON_ERROR_STOP=1 -At -d postgres "$@"; }
+start() {
+    pg_ctl -w -l "$scratch/server.log" -o "-k $PGHOST -c listen_addresses='' -c autovacuum=off -c lsm.pending_worker=on" start >/dev/null
+}
+initdb --no-sync --data-checksums --locale=C -A trust >/dev/null
+start
+sql -c 'CREATE TABLE compact_rows (id int PRIMARY KEY, tag int) USING lsm' \
+    -c 'CREATE INDEX compact_tag ON compact_rows(tag)'
+sql <<'SQL'
+SELECT format('INSERT INTO compact_rows VALUES (%s,%s)', i, i%4)
+FROM generate_series(1,128) i
+\gexec
+SQL
+sql -c 'DELETE FROM compact_rows WHERE id <= 96'
+old=$(sql -c "SELECT pg_relation_filenode('compact_rows')")
+PGOPTIONS='-c enable_seqscan=off -c enable_bitmapscan=off' sql -c     'SELECT id, ctid FROM compact_rows WHERE tag=2 ORDER BY id' >"$scratch/tids"
+sql -c 'VACUUM compact_rows'
+test "$(sql -c "SELECT pg_relation_filenode('compact_rows')")" = "$old"
+pg_ctl -w -m immediate stop >/dev/null
+start
+if pg_config --configure | grep -q -- '--enable-injection-points'; then
+    sql -c 'CREATE EXTENSION injection_points' \
+        -c "SELECT injection_points_attach('lsm-generation-after-run', 'wait')"
+    PGOPTIONS='-c lsm.background_compaction=on' sql -c 'VACUUM compact_rows'
+    for attempt in {1..240}; do
+        if [ "$(sql -c "SELECT EXISTS (SELECT FROM pg_stat_activity
+            WHERE backend_type = 'HybridDB pending batch worker'
+              AND wait_event = 'lsm-generation-after-run')")" = t ]; then break; fi
+        sleep .05
+    done
+    test "$attempt" -lt 240
+    pg_ctl -w -m immediate stop >/dev/null
+    start
+    test "$(sql -c "SELECT pg_relation_filenode('compact_rows')")" = "$old"
+    test "$(sql -c 'SELECT count(*) FROM compact_rows')" = 32
+fi
+PGOPTIONS='-c lsm.background_compaction=on' sql -c 'VACUUM compact_rows'
+for attempt in {1..240}; do
+    new=$(sql -c "SELECT pg_relation_filenode('compact_rows')")
+    if [ "$old" != "$new" ]; then break; fi
+    sleep .05
+done
+test "$old" != "$new"
+test "$(sql -c 'SELECT count(*) FROM compact_rows')" = 32
+pg_ctl -w -m immediate stop >/dev/null
+start
+test "$(sql -c "SELECT pg_relation_filenode('compact_rows')")" = "$new"
+PGOPTIONS='-c enable_seqscan=off -c enable_bitmapscan=off' sql -c     'SELECT id, ctid FROM compact_rows WHERE tag=2 ORDER BY id' | diff "$scratch/tids" -
+echo 'Background compaction rediscovered vacuum debt after restart and preserved indexed TIDs across crash recovery'

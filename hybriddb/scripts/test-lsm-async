@@ -35,6 +35,35 @@ max_wal_size = '8MB'
 autovacuum = off
 CONFIG
 start
+sql -c 'CREATE TABLE batched_rows (id int PRIMARY KEY, tag int) USING lsm' \
+    -c 'CREATE INDEX batched_tag ON batched_rows(tag)' \
+    -c 'CREATE SEQUENCE batch_ids'
+PGOPTIONS='-c lsm.async_runs=on' sql -c 'INSERT INTO batched_rows VALUES (-1, 1)' \
+    -c 'BEGIN; SAVEPOINT s; INSERT INTO batched_rows VALUES (-2, 1); ROLLBACK TO s; COMMIT'
+sql -c CHECKPOINT
+batched_path=$(sql -c "SELECT pg_relation_filepath('batched_rows')")
+test "$(relpath=$batched_path page_version "$PGDATA")" = 4
+
+cat >"$scratch/batches.sql" <<'SQL'
+INSERT INTO batched_rows SELECT nextval('batch_ids'), 1;
+SQL
+PGOPTIONS='-c lsm.async_runs=on' pgbench -n -c 4 -j 4 -t 16 -f "$scratch/batches.sql" postgres >"$scratch/batches.log"
+test "$(sql -c "SELECT pg_relation_size('batched_rows') = current_setting('block_size')::int")" = t
+PGOPTIONS='-c enable_seqscan=off -c enable_bitmapscan=off' sql -c \
+    'SELECT id, ctid FROM batched_rows WHERE tag=1 ORDER BY id' >"$scratch/batched-tids"
+test "$(wc -l <"$scratch/batched-tids" | tr -d '[:space:]')" = 65
+test "$(sql -c 'SELECT count(*) FROM batched_rows WHERE id=-2')" = 0
+pg_ctl -w -m immediate stop >/dev/null
+start
+PGOPTIONS='-c enable_seqscan=off -c enable_bitmapscan=off' sql -c \
+    'SELECT id, ctid FROM batched_rows WHERE tag=1 ORDER BY id' | diff "$scratch/batched-tids" -
+sql -c 'DELETE FROM batched_rows WHERE id=1' -c CHECKPOINT
+test "$(relpath=$batched_path page_version "$PGDATA")" = 3
+sql -c 'UPDATE batched_rows SET tag=2 WHERE id=-1'
+test "$(PGOPTIONS='-c enable_seqscan=off -c enable_bitmapscan=off' \
+    sql -c 'SELECT count(*) FROM batched_rows WHERE tag=2')" = 1
+echo 'Concurrent single-row transactions shared an active page across WAL replay and mutation'
+
 sql -c 'CREATE TABLE async_rows (id int PRIMARY KEY, tag int, name text) USING lsm'     -c 'CREATE INDEX async_rows_tag ON async_rows(tag)'     -c 'CREATE TABLE heap_rows (LIKE async_rows INCLUDING ALL) USING heap'     -c "INSERT INTO heap_rows SELECT i, i%13, repeat(md5(i::text),16) FROM generate_series(1,400) i"
 sql -c 'COPY heap_rows TO STDOUT' |
     PGOPTIONS='-c lsm.async_runs=on' sql -c 'COPY async_rows FROM STDIN'
@@ -113,20 +142,22 @@ check_rows
 
 if pg_config --configure | grep -q -- '--enable-injection-points'; then
     sql -c 'CREATE EXTENSION injection_points'         -c 'CREATE TABLE interrupted_rows (id int PRIMARY KEY) USING lsm'         -c "SELECT injection_points_attach('lsm-materialize-after-wal', 'wait')"
-    PGOPTIONS='-c lsm.async_runs=on -c lsm.pending_worker=on'         sql -c 'INSERT INTO interrupted_rows VALUES (1)'
+    PGOPTIONS='-c lsm.async_runs=on -c lsm.pending_worker=on -c lsm.stage_flush_delay=800' \
+        sql -c 'INSERT INTO interrupted_rows VALUES (1)' -c 'INSERT INTO interrupted_rows VALUES (2)'
+    test "$(sql -c "SELECT pg_relation_size('interrupted_rows') = current_setting('block_size')::int")" = t
     for attempt in {1..240}; do
         if [ "$(sql -c "SELECT EXISTS (SELECT FROM pg_stat_activity
             WHERE wait_event='lsm-materialize-after-wal')")" = t ]; then break; fi
         sleep .025
     done
     test "$attempt" -lt 240
-    test "$(PGOPTIONS='-c enable_seqscan=off' sql -c 'SELECT id FROM interrupted_rows WHERE id=1')" = 1
+    test "$(PGOPTIONS='-c enable_seqscan=off' sql -c 'SELECT count(*) FROM interrupted_rows WHERE id IN (1,2)')" = 2
     sql -c "SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity
         WHERE wait_event='lsm-materialize-after-wal'" | grep -qx t
     sql -c "SELECT injection_points_detach('lsm-materialize-after-wal')" -c CHECKPOINT
     pg_ctl -w -m immediate stop >/dev/null
     start
-    test "$(PGOPTIONS='-c enable_seqscan=off' sql -c 'SELECT id FROM interrupted_rows WHERE id=1')" = 1
+    test "$(PGOPTIONS='-c enable_seqscan=off' sql -c 'SELECT count(*) FROM interrupted_rows WHERE id IN (1,2)')" = 2
     relpath_worker=$(sql -c "SELECT pg_relation_filepath('interrupted_rows')")
     test "$(relpath=$relpath_worker page_version "$PGDATA")" = 3
 
@@ -145,7 +176,10 @@ if pg_config --configure | grep -q -- '--enable-injection-points'; then
     relpath_retained=$(sql -c "SELECT pg_relation_filepath('retained_staging')")
     test "$(PGOPTIONS='-c enable_seqscan=off' sql -c 'SELECT id FROM retained_staging WHERE id=2')" = 2
     sql -c CHECKPOINT
-    test "$(relpath=$relpath_retained page_version "$PGDATA")" = 2
+    case "$(relpath=$relpath_retained page_version "$PGDATA")" in
+        2|4) ;;
+        *) exit 1 ;;
+    esac
     pg_ctl -w -m immediate stop >/dev/null
     startup_worker=on
     start

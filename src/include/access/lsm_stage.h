@@ -20,7 +20,13 @@ extern LsmMemTableInsertResult LsmStageInsert(LsmStage *stage, uint64 key,
 extern PGDLLIMPORT bool lsm_compact_inserts;
 extern PGDLLIMPORT bool lsm_pending_runs;
 extern PGDLLIMPORT bool lsm_async_runs;
+extern PGDLLIMPORT bool lsm_stage_batching;
+extern PGDLLIMPORT int lsm_stage_flush_delay;
 extern PGDLLIMPORT bool lsm_pending_worker;
+extern PGDLLIMPORT bool lsm_background_compaction;
+#define LSM_BACKGROUND_COMPACT_MAX_BLOCKS 4096
+extern void LsmStageScheduleCompaction(Relation rel);
+extern uint64 LsmCompactRelation(Relation rel);
 extern void LsmStageLaunchPendingWorker(void);
 extern void LsmPendingLauncherRegister(void);
 extern PGDLLEXPORT void LsmPendingLauncherMain(Datum arg);

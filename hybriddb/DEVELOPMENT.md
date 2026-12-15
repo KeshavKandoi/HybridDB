@@ -20,7 +20,7 @@ HYBRIDDB_ASSERTIONS=1 hybriddb/scripts/build modified
 docker run --rm --network none --platform linux/arm64 --cpus 4 --memory 4g \
   --shm-size 512m -v "$PWD:/repo:ro" hybriddb-modified:assert bash -ec '
     make -s -C src/test/modules/injection_points install
-    for test in test-storage test-lsm-async test-lsm-pending-worker test-lsm-pending test-rewrite-backup test-rewrite-outcome test-rewrite-pitr test-lsm-upsert test-lsm-merge test-lsm-bloom test-lsm-shared-tail test-run-recovery test-lsm-sql test-lsm-btree test-lsm-tail test-lsm-generation test-lsm-crud; do
+    for test in test-storage test-lsm-async test-lsm-background-compaction test-lsm-pending-worker test-lsm-pending test-rewrite-backup test-rewrite-outcome test-rewrite-pitr test-lsm-upsert test-lsm-merge test-lsm-bloom test-lsm-shared-tail test-run-recovery test-lsm-sql test-lsm-btree test-lsm-tail test-lsm-generation test-lsm-crud; do
         /repo/hybriddb/scripts/"$test"
     done
     make -s -j4 check-world
@@ -372,7 +372,7 @@ the suite. No performance benchmark was run.
 ### Durable asynchronous run materialization
 
 `lsm.async_runs=on` opts inserts into compact staging pages. Each
-page belongs to the relation's MAIN fork and stores an immutable
+page belongs to the relation's MAIN fork and stores an ordered
 interval of logical TIDs with their serialized MVCC records. Foreground
 insertion WAL-logs the raw records, without constructing a sorted data
 block. The staging page has a standard WAL hole after the last record
@@ -400,11 +400,23 @@ batch when the launcher is disabled. The raw page format remains
 readable across checkpoints with no retained WAL or shared queue state.
 Older binaries cannot read relations written with the opt-in format.
 
-This implementation freezes durable batches page by page. It still
-writes relation buffers and WAL in the foreground, and singleton
-inserts can allocate one staging page each. Adaptive sizing across
-relations, cross-transaction batch coalescing, and background
-compaction are separate remaining work.
+With `lsm.stage_batching=on` (the default for asynchronous inserts), a
+relation keeps its last staging page active across transactions. A
+writer checks the durable page state under the buffer lock and appends
+records with Generic WAL deltas. Appending a successor page or reaching
+capacity closes the old page. Mutations can also publish its packed
+form. A worker freezes an active page with a separate WAL update before
+materialization, and a racing append observes the closed state before
+allocating the next page.
+
+The first queue hint sets a monotonic coalescing deadline using
+`lsm.stage_flush_delay` (100 ms by default). Later appends preserve the
+deadline. At half queue capacity, workers bypass the coalescing delay.
+A full queue routes new writes to synchronous storage. The server-wide
+`lsm.pending_worker=on` configuration starts a launcher that retries work
+if a worker slot or lock is unavailable. `lsm.stage_batching=off` retains
+the prior one-page-per-publish mode for comparison. Foreground WAL and
+buffer writes remain required for durability.
 
 `test-lsm-async` verifies native index TIDs and heap-equivalent results
 before and after materialization, including savepoints and rollback.
@@ -416,6 +428,42 @@ tuple too large for the staging page. The clean assertion build passed
 with staged inserts enabled. PostgreSQL `check-world` passed 229 core
 SQL and 131 isolation tests. Upstream recovery TAP 013 and 021 passed
 28 assertions.
+
+### Cross-transaction staging measurements
+
+`benchmark-lsm-batching` compares compact synchronous inserts,
+unbatched asynchronous staging, and active-page batching in the same
+assertion build. Each case starts a fresh database with the same
+indexes, durability settings and container limits. Three rounds
+rotated mode order. Singleton runs committed 500 rows on one client,
+concurrent runs committed 2,000 rows across four clients, and COPY
+loaded 10,000 rows in one transaction. Maintenance time includes
+draining work, VACUUM and checkpoint.
+
+| Workload | Mode | Write rows/s | Inclusive rows/s | Total WAL bytes | Main fork bytes | Maintenance ms |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Singleton | Synchronous | 3,812 | 3,189 | 361,616 | 147,456 | 25.66 |
+| Singleton | Unbatched staging | 2,816 | 2,207 | 4,431,776 | 4,096,000 | 49.06 |
+| Singleton | Active batching | 4,842 | 2,335 | 307,400 | 73,728 | 100.89 |
+| Concurrent | Synchronous | 9,619 | 8,564 | 1,333,024 | 540,672 | 25.62 |
+| Concurrent | Unbatched staging | 7,919 | 4,922 | 27,382,032 | 26,419,200 | 157.04 |
+| Concurrent | Active batching | 10,265 | 6,051 | 1,106,000 | 270,336 | 135.67 |
+| COPY | Synchronous | 308,594 | 150,544 | 3,269,232 | 1,785,856 | 34.02 |
+| COPY | Unbatched staging | 318,546 | 93,773 | 4,122,120 | 1,343,488 | 76.74 |
+| COPY | Active batching | 286,687 | 77,811 | 4,105,512 | 1,327,104 | 97.59 |
+
+Active batching reduced WAL and main-fork bytes for singleton and
+concurrent inserts. The synchronous path led on maintenance-inclusive
+throughput in all three workloads. COPY paid for raw staging and
+subsequent materialization, with little additional coalescing
+opportunity. These are focused assertion-build measurements. The
+integrated PostgreSQL comparison remains outstanding.
+
+The active-tail fixture verifies that 64 concurrent commits share the
+same page, preserves indexed TIDs through replay and mutation, and
+tests idle publication without another write. Focused worker and
+recovery tests passed, including 28 assertions in upstream TAP 013
+and 021.
 
 ### Dedicated bounded pending-batch dispatch
 
@@ -553,8 +601,11 @@ one-million-user comparison remain open.
 - [x] Startup discovery and sealing of closed pending manifests after restart.
 - [x] WAL-managed immutable staging pages, MVCC reads and mutations,
   background materialization in place and synchronous queue backpressure.
-- [ ] Cross-transaction active generations, batch coalescing and adaptive
-  memory and backpressure policies.
+- [x] Durable per-relation active staging tails with cross-transaction
+  appends, WAL-backed freezing, queue-pressure backpressure and a
+  timed idle flush.
+- [ ] Workload-derived page targets and per-relation memory budgets.
+- [x] Opt-in background compaction for bounded relations with vacuum debt.
 - [ ] Online and leveled compaction, reader-aware reclamation and extent
   reuse.
 - [ ] Durable pending secondary B-tree entries, sorted batch application
@@ -623,10 +674,10 @@ same Docker limits as the test command above.
   contain newer physical data. Validate real rewrite and ordinary heap
   locator reuse before changing allocator exclusion. Track or prune
   owner history only at a proven backup and replay horizon.
-- Asynchronous LSM. The opt-in path now publishes durable immutable
-  staging pages with in-place conversion. Coalescing small writes across
-  transactions needs a mutable active-page protocol separate from the
-  frozen page that the worker can copy and safely replace.
+- Asynchronous LSM. Durable active tails now coalesce small writes across
+  transactions. The worker waits for a bounded age and freezes the page
+  before conversion. Per-relation memory and flush policies still need
+  measured queue residence time and maintenance debt.
 - Shared Bloom coverage receives native B-tree inserts. Integrating
   buffered secondary indexes requires publishing their pending keys
   before they become searchable and extending exact sampling to the
@@ -738,22 +789,46 @@ rows. Single was faster end-to-end for text keys in this fixture.
 The first setup attempted singleton INSERT and was stopped before
 measurement. The reported runs used COPY in fresh clusters.
 
+### Background compaction scheduling
+
+`lsm.background_compaction=on` lets VACUUM queue a rewrite for permanent
+LSM tables with 32–4,096 blocks and at least 16 runs. The queue considers
+empty blocks and the fraction of versions reclaimed. Empty blocks remain
+observable after restart, so VACUUM can reschedule a lost hint. Start the
+server with `lsm.pending_worker=on` to retry jobs that find a busy table.
+
+The worker revalidates the locator and size and conditionally acquires
+the exclusive relation lock. It uses the same transactional file
+replacement as manual compaction. Indexed TIDs and remaining versions
+survive the rewrite. The copy and publication still hold the exclusive
+lock, and interrupted copies restart from the source. Physical locator
+reuse remains disabled.
+
+The compaction fixture interrupted the worker after it wrote replacement
+runs, then checked that startup retained the original locator and
+indexed rows. A later VACUUM queued a new attempt, which published and
+survived crash recovery with stable indexed TIDs. The generation suite,
+229 core SQL tests, 131 isolation tests, and 28 upstream recovery TAP
+assertions passed.
+
 ### Remaining implementation boundaries
 
 - `catalog/storage.c` retains unresolved rewrite ownership when
   transaction status has aged out or source identity cannot prove
   abandonment. Reclamation still requires durable locator-specific
   evidence. Physical locator reuse remains disabled.
-- `LsmRunAppendStaged` allocates a new immutable page for each staged
-  batch. To reduce small-insert extension and promotion WAL, give
-  `lsm_stage.c` per-relation active-page ownership and a durable close
-  transition. All reads and mutations must handle the active page, and
-  `LsmRunTryMaterialize` must only replace frozen pages. Add adaptive
-  budgets after measuring the distribution of batch sizes and queue
-  residence time.
-- `lsm_compact` in `lsmam.c` still requires an exclusive physical rewrite.
-  Online publication needs a durable run-set switch in `lsm_directory.c`
-  and a reader lifetime contract before obsolete runs can be reclaimed.
+- `LsmStagePublish` uses a one-page per-relation active tail and a
+  cluster-wide queue-pressure threshold. To tune adaptive flushing,
+  collect per-relation append byte rates, time to freeze, and materialize
+  latency. Use those measurements to allocate queue capacity and select
+  coalescing targets within the configured age bound.
+- Both compaction entry points in `lsmam.c` hold the exclusive relation
+  lock during physical copy. To allow online compaction, prepare a
+  replacement while the source stays readable, retain concurrent
+  mutations until publication, and add a durable run-set switch in
+  `lsm_directory.c` with reader generation tracking and conservative
+  reclamation. Worker hints currently restart from durable page debt
+  on a later VACUUM.
 - `LsmBloomPublishIndexKey` currently covers native B-tree insertion.
   Before enabling deferred secondary maintenance, publish the pending
   key under the same coverage contract and sample exact outcomes from

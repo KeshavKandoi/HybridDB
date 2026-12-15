@@ -813,12 +813,34 @@ struct config_bool ConfigureNamesBool[] =
 	},
 
 	{
+		{"lsm.stage_batching", PGC_SUSET, DEVELOPER_OPTIONS,
+			gettext_noop("Coalesces asynchronously staged LSM records across transactions."),
+			NULL,
+			GUC_NOT_IN_SAMPLE
+		},
+		&lsm_stage_batching,
+		true,
+		NULL, NULL, NULL
+	},
+
+	{
 		{"lsm.pending_runs", PGC_USERSET, DEVELOPER_OPTIONS,
 			gettext_noop("Stages LSM inserts in WAL-managed batches sealed by vacuum."),
 			NULL,
 			GUC_NOT_IN_SAMPLE
 		},
 		&lsm_pending_runs,
+		false,
+		NULL, NULL, NULL
+	},
+
+	{
+		{"lsm.background_compaction", PGC_SUSET, DEVELOPER_OPTIONS,
+			gettext_noop("Queues bounded LSM rewrites after vacuum finds compaction debt."),
+			NULL,
+			GUC_NOT_IN_SAMPLE
+		},
+		&lsm_background_compaction,
 		false,
 		NULL, NULL, NULL
 	},
@@ -2121,6 +2143,17 @@ struct config_bool ConfigureNamesBool[] =
 
 struct config_int ConfigureNamesInt[] =
 {
+	{
+		{"lsm.stage_flush_delay", PGC_SUSET, DEVELOPER_OPTIONS,
+			gettext_noop("Maximum coalescing delay for queued active LSM pages."),
+			NULL,
+			GUC_UNIT_MS | GUC_NOT_IN_SAMPLE
+		},
+		&lsm_stage_flush_delay,
+		100, 0, 1000,
+		NULL, NULL, NULL
+	},
+
 	{
 		{"archive_timeout", PGC_SIGHUP, WAL_ARCHIVING,
 			gettext_noop("Sets the amount of time to wait before forcing a "

@@ -1315,6 +1315,8 @@ lsm_relation_vacuum(Relation rel, struct VacuumParams *params,
 	instr_time	index_started;
 	instr_time	finished;
 	int64		reclaimed = 0;
+	uint32		runs = 0;
+	uint32		empty_blocks = 0;
 	bool		verbose = (params->options & VACOPT_VERBOSE) != 0;
 
 	int			sealed = 0;
@@ -1347,13 +1349,18 @@ lsm_relation_vacuum(Relation rel, struct VacuumParams *params,
 	limit = RelationGetNumberOfBlocks(rel);
 	while (LsmRunNextLive(rel, limit, &next, &run, &pending))
 	{
+		runs++;
 		/* Existing autovacuum scheduling also seals a bounded pending prefix. */
 		if (materialized + sealed < 64)
 		{
-			if (LsmRunIsInline(&run) && LsmRunTryMaterialize(rel, run.manifest))
+			if (LsmRunIsInline(&run))
 			{
-				materialized++;
-				rewrote = true;
+				LsmRunFreezeStaged(rel, run.manifest);
+				if (LsmRunTryMaterialize(rel, run.manifest))
+				{
+					materialized++;
+					rewrote = true;
+				}
 			}
 			else if (pending && LsmRunTrySealPending(rel, run.manifest))
 			{
@@ -1435,6 +1442,8 @@ lsm_relation_vacuum(Relation rel, struct VacuumParams *params,
 				if (LsmBlockAppend(&builder, key, data, len) != LSM_BLOCK_APPENDED)
 					elog(ERROR, "could not rebuild LSM data block");
 			}
+			if (builder.count == 0)
+				empty_blocks++;
 			if (changed)
 			{
 				LsmBlockSeal(&builder);
@@ -1475,6 +1484,12 @@ lsm_relation_vacuum(Relation rel, struct VacuumParams *params,
 						cutoffs.OldestXmin, cutoffs.OldestMxact, NULL, NULL, false);
 	list_free(indexes);
 	pgstat_report_vacuum(relid, rel->rd_rel->relisshared, live, dead);
+	if (lsm_background_compaction && lsm_pending_worker &&
+		RelationIsPermanent(rel) && limit >= 32 &&
+		limit <= LSM_BACKGROUND_COMPACT_MAX_BLOCKS && runs >= 16 &&
+		(empty_blocks >= limit / 4 ||
+		 (reclaimed >= 64 && reclaimed >= (live + dead) / 4)))
+		LsmStageScheduleCompaction(rel);
 	UnlockRelationOid(relid, AccessExclusiveLock);
 }
 
@@ -1762,35 +1777,16 @@ lsm_compact_copy(Relation oldrel, Relation newrel)
  * ordinary relfilenumber lifecycle retains the old file until commit and
  * discards the new file on abort. Existing indexes contain logical TIDs.
  */
-Datum
-lsm_compact(PG_FUNCTION_ARGS)
+uint64
+LsmCompactRelation(Relation rel)
 {
-	Oid			relid = PG_GETARG_OID(0);
-	Relation	rel;
+	Oid			relid = RelationGetRelid(rel);
 	Relation	oldrel;
 	RelFileLocator oldlocator;
 	const LsmDirectory *directory;
 	LsmRun		tail;
 	uint64		previous;
 	uint64		highwater;
-
-	lsm_check_isolation();
-	if (XactReadOnly || IsInParallelMode() || IsBinaryUpgrade ||
-		wal_level != WAL_LEVEL_REPLICA)
-		lsm_unsupported("Compaction in this execution mode");
-
-	/* An unauthorized caller must not queue an exclusive relation lock. */
-	if (!object_ownercheck(RelationRelationId, relid, GetUserId()))
-		aclcheck_error(ACLCHECK_NOT_OWNER, OBJECT_TABLE, get_rel_name(relid));
-	rel = relation_open(relid, AccessExclusiveLock);
-	if (rel->rd_rel->relam != LSM_TABLE_AM_OID ||
-		rel->rd_rel->relkind != RELKIND_RELATION)
-		ereport(ERROR,
-				(errcode(ERRCODE_WRONG_OBJECT_TYPE),
-				 errmsg("\"%s\" is not an LSM table", RelationGetRelationName(rel))));
-	if (!object_ownercheck(RelationRelationId, relid, GetUserId()))
-		aclcheck_error(ACLCHECK_NOT_OWNER, OBJECT_TABLE, RelationGetRelationName(rel));
-	CheckTableNotInUse(rel, "lsm_compact");
 
 	oldlocator = rel->rd_locator;
 	directory = LsmDirectoryGet(rel);
@@ -1815,6 +1811,34 @@ lsm_compact(PG_FUNCTION_ARGS)
 		FreeFakeRelcacheEntry(oldrel);
 	}
 	PG_END_TRY();
+	return previous + 1;
+}
+
+Datum
+lsm_compact(PG_FUNCTION_ARGS)
+{
+	Oid			relid = PG_GETARG_OID(0);
+	Relation	rel;
+	uint64		generation;
+
+	lsm_check_isolation();
+	if (XactReadOnly || IsInParallelMode() || IsBinaryUpgrade ||
+		wal_level != WAL_LEVEL_REPLICA)
+		lsm_unsupported("Compaction in this execution mode");
+
+	if (!object_ownercheck(RelationRelationId, relid, GetUserId()))
+		aclcheck_error(ACLCHECK_NOT_OWNER, OBJECT_TABLE, get_rel_name(relid));
+	rel = relation_open(relid, AccessExclusiveLock);
+	if (rel->rd_rel->relam != LSM_TABLE_AM_OID ||
+		rel->rd_rel->relkind != RELKIND_RELATION)
+		ereport(ERROR,
+				(errcode(ERRCODE_WRONG_OBJECT_TYPE),
+				 errmsg("\"%s\" is not an LSM table", RelationGetRelationName(rel))));
+	if (!object_ownercheck(RelationRelationId, relid, GetUserId()))
+		aclcheck_error(ACLCHECK_NOT_OWNER, OBJECT_TABLE, RelationGetRelationName(rel));
+	CheckTableNotInUse(rel, "lsm_compact");
+
+	generation = LsmCompactRelation(rel);
 	relation_close(rel, NoLock);
-	PG_RETURN_INT64(previous + 1);
+	PG_RETURN_INT64(generation);
 }
