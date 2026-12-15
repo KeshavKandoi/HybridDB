@@ -258,6 +258,21 @@ unflushed row needs reconstructible WAL with stable logical TIDs,
 replayable generation publication, and checkpoint coordination. No
 MemTable behavior changes in this build.
 
+The clean assertion build passed all 14 HybridDB scripts and
+`check-world` (229 core SQL and 131 isolation tests), and 28 assertions
+across recovery TAP 013 and 021. The PITR fixture verified both
+historical reclamation after native deletion and refusal to
+unlink a remaining segment. Physical backup recovery passed. Reproduce
+with the validation command above and disposable initialized clusters.
+
+A footprint probe loaded 10,000 rows and ran ten cycles of compaction
+followed by rollback, reclamation, and retirement. The two ownership
+directories retained 80 files totaling 5,760 payload bytes and 327,680
+allocated bytes, excluding directories, in the Linux ARM64 Docker
+fixture. Each cycle retained one relfilenumber. The retained files and
+excluded identifiers grow linearly without pruning or reuse. This is
+a storage-footprint measurement only.
+
 ## Single-node implementation checklist
 
 - [x] Native LSM rows, stable logical TIDs, native B-tree CRUD, snapshot
