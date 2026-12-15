@@ -364,29 +364,44 @@ and VACUUM can seal them after restart. Dispatch tracks a native worker
 registration by slot and generation, so a failed startup can be retried
 after the postmaster marks the registration stopped. Workers rotate
 databases by OID and move contended relations to the back of the queue.
-The batch budget
-is limited to the current database's queued population and capped at 64.
+The batch budget is limited to the current database's queued population and capped at 64.
 
 Starting the postmaster with `lsm.pending_worker=on` registers a launcher
 that retries queued work every second without waiting for a new write.
 It uses one background worker slot. Session-level enablement preserves
-opportunistic dispatch. Queue overflow still seals inline. Scheduling
-after a postmaster restart still requires durable discovery because the
-launcher queue is recreated empty.
+opportunistic dispatch. Queue overflow still seals inline.
+
+At startup the launcher schedules one discovery worker at a time for
+connectable databases. It enumerates live permanent LSM tables from the
+catalog and walks only manifest pages in each ordinary append suffix,
+skipping the compacted prefix. The current tail is captured under the
+writer lock and stays appendable. Older pending manifests already have a
+successor and can be sealed using the existing WAL record. The worker
+holds a relation lock while working against the current locator. A
+failed discovery is retried and a completed pass stays complete for the
+life of the postmaster. No work journal or WAL format change is needed
+for this recovery path.
 
 The worker seals manifests. Foreground code still packs data pages,
 emits WAL, and maintains native indexes. Run creation uses batched
 buffered relation extension and retains the manifest publication lock
 until the data pages are ready. The change preserves the WAL format and
 the order in which redo restores data pages and then publishes the
-manifest.
+manifest. Increasing logical TIDs now insert through per-level skip-list
+tails, avoiding a full predecessor search for ordinary batch inserts.
+Arbitrary-order inserts retain the general predecessor search.
 
 The worker fixture covers indexed reads, termination without a trigger
 write, cross-database dispatch, and progress past a locked relation.
 The final open tail stays appendable. The integrated assertion build
 passed all 16 HybridDB scripts, including rewrite backup and PITR, and
 PostgreSQL `check-world` with 229 core SQL and 131 isolation tests.
-The build had upstream TAP disabled.
+That run had upstream TAP disabled. The startup discovery tests also
+passed immediate restart, indexed reads, DROP, TRUNCATE and a compacted
+replacement. The combined discovery and MemTable build passed six
+targeted HybridDB scripts and PostgreSQL `check-world` with 229 core SQL
+and 131 isolation tests. Upstream recovery TAP 013 and 021 passed 28
+assertions on the startup discovery build.
 
 `benchmark-pending-sealing` is a four-mode smoke probe. Each mode used a
 fresh cluster, 10,000 initial rows, a primary key and unique email
@@ -418,8 +433,12 @@ pending mode measured 6,103 TPS, 1,103 µs P99 and 1,472,952 WAL bytes.
 Session-level worker mode measured 5,183 TPS, 887 µs P99 and 1,473,392
 WAL bytes. Both used 2,596,864 relation bytes. This comparison does not
 isolate the cost of relation extension or measure the startup launcher.
-Durable queue discovery, adaptive sizing, foreground page construction,
-and the integrated one-million-user comparison remain open.
+Three paired MemTable-only runs inserted 12,288,000 monotonic records
+per case with identical arena and record sizes. Median elapsed time was
+832 ms before and 135 ms with the append path. This isolates skip-list
+insertion and does not measure SQL throughput, WAL or buffer contention.
+Adaptive sizing, foreground page construction, and the integrated
+one-million-user comparison remain open.
 
 ## Single-node implementation checklist
 
@@ -458,7 +477,7 @@ and the integrated one-million-user comparison remain open.
 - [x] Bounds on live pending-manifest hints and work per launch, inline
   sealing on overflow, database rotation, and retry without a triggering
   write when the launcher is enabled.
-- [ ] Durable discovery of closed pending manifests after restart.
+- [x] Startup discovery and sealing of closed pending manifests after restart.
 - [ ] Independent active and frozen generations, durable asynchronous
   buffering, native background flushing and adaptive backpressure.
 - [ ] Online and leveled compaction, reader-aware reclamation and extent
@@ -586,16 +605,14 @@ measurement. The reported runs used COPY in fresh clusters.
   transaction status has aged out or source identity cannot prove
   abandonment. Reclamation still requires durable locator-specific
   evidence. Physical locator reuse remains disabled.
-- `LsmStagePublish` in `lsm_stage.c` only enqueues rollover hints in DSM.
-  A restarted launcher has no way to enumerate closed pending manifests.
-  Persist locator-qualified closed-manifest work in the same publication
-  as rollover in `lsm_run.c`. Recover a bounded dispatch window from
-  checkpointed work, revalidate locators, and retire jobs only after
-  sealing is durable. Add a restart test that seals queued work without a
-  subsequent write or VACUUM.
-- Checkpoint processing and `lsm_stage.c` still lack durable unflushed
-  generation ownership. Add restartable append and flush progress
-  before a commit can depend on asynchronously materialized tuples.
+- `LsmStagePublish` still packs and WAL-logs data pages before returning
+  tuples to native index insertion. To defer materialization, add a
+  checkpointed compact record representation keyed by locator and logical
+  TID in `lsm_run.c`, and teach the point and scan paths in `lsmam.c` to
+  resolve it with normal MVCC visibility. Then make a replayable
+  publication record replace those records with a run before retiring
+  the staging representation. Validate indexed reads across each
+  crash boundary before changing the foreground commit path.
 - `lsm_compact` in `lsmam.c` still requires an exclusive physical rewrite.
   Online publication needs a durable run-set switch in `lsm_directory.c`
   and a reader lifetime contract before obsolete runs can be reclaimed.

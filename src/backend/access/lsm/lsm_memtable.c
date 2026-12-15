@@ -22,6 +22,7 @@ struct LsmMemTable
 	Size		used;
 	pg_prng_state random;
 	uint32		head[LSM_MEMTABLE_MAX_LEVEL];
+	uint32		tail[LSM_MEMTABLE_MAX_LEVEL];
 	int			height;
 	bool		frozen;
 };
@@ -108,7 +109,8 @@ LsmMemTableInsertResult
 LsmMemTableInsert(LsmMemTable *table, uint64 key, const void *data, uint32 length)
 {
 	uint32		previous[LSM_MEMTABLE_MAX_LEVEL] = {0};
-	const LsmMemTableEntry *found;
+	const uint32 *predecessors = table->tail;
+	const LsmMemTableEntry *last;
 	LsmMemTableEntry *entry;
 	pg_prng_state random;
 	uint32		bits;
@@ -120,9 +122,16 @@ LsmMemTableInsert(LsmMemTable *table, uint64 key, const void *data, uint32 lengt
 	if (table->frozen)
 		return LSM_MEMTABLE_FROZEN;
 
-	found = lsm_memtable_search(table, key, previous);
-	if (found && found->key == key)
-		return LSM_MEMTABLE_DUPLICATE_KEY;
+	last = lsm_memtable_entry(table, table->tail[0]);
+	if (last && key <= last->key)
+	{
+		const LsmMemTableEntry *found;
+
+		found = lsm_memtable_search(table, key, previous);
+		if (found && found->key == key)
+			return LSM_MEMTABLE_DUPLICATE_KEY;
+		predecessors = previous;
+	}
 
 	random = table->random;
 	bits = pg_prng_uint32(&random);
@@ -150,16 +159,18 @@ LsmMemTableInsert(LsmMemTable *table, uint64 key, const void *data, uint32 lengt
 	{
 		uint32	   *link = &table->head[level];
 
-		if (previous[level] != 0)
+		if (predecessors[level] != 0)
 		{
 			LsmMemTableEntry *predecessor;
 
-			predecessor = (LsmMemTableEntry *) ((char *) table + previous[level]);
+			predecessor = (LsmMemTableEntry *) ((char *) table + predecessors[level]);
 			link = &predecessor->next[level];
 		}
 
 		entry->next[level] = *link;
 		*link = offset;
+		if (entry->next[level] == 0)
+			table->tail[level] = offset;
 	}
 
 	table->used += MAXALIGN(data_offset + length);

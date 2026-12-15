@@ -11,10 +11,15 @@
  */
 #include "postgres.h"
 
+#include "access/heapam.h"
 #include "access/lsm_block.h"
+#include "access/lsm_directory.h"
+#include "access/table.h"
 #include "access/relation.h"
 #include "access/xact.h"
 #include "catalog/pg_am_d.h"
+#include "catalog/pg_class.h"
+#include "catalog/pg_database.h"
 #include "postmaster/bgworker.h"
 #include "storage/ipc.h"
 #include "storage/latch.h"
@@ -124,6 +129,8 @@ typedef struct LsmPendingQueue
 	LWLockPadded mutex;
 	Oid			worker_db;
 	Oid			last_db;
+	Oid			discovered_db;
+	bool		discovery_finished;
 	BackgroundWorkerHandle worker;
 	int			count;
 	LsmPendingJob jobs[LSM_PENDING_QUEUE_CAPACITY];
@@ -143,7 +150,7 @@ lsm_pending_queue(void)
 	bool		found;
 	LsmPendingQueue *queue;
 
-	queue = GetNamedDSMSegment("HybridDB pending batch dispatch", sizeof(*queue),
+	queue = GetNamedDSMSegment("HybridDB pending run dispatch", sizeof(*queue),
 							   lsm_pending_init, &found);
 	LWLockRegisterTranche(queue->mutex.lock.tranche, "HybridDB pending batches");
 	return queue;
@@ -238,6 +245,127 @@ LsmStageLaunchPendingWorker(void)
 	LWLockRelease(&queue->mutex.lock);
 }
 
+/* Read only manifest pages in the ordinary append suffix. */
+static void
+lsm_pending_discover_relation(Relation rel)
+{
+	uint32		seed;
+	LsmStage   *stage = lsm_stage_for_locator(rel->rd_locator, &seed);
+	const LsmDirectory *directory;
+	LsmRun		tail;
+	BlockNumber next;
+
+	LWLockAcquire(&stage->mutex.lock, LW_EXCLUSIVE);
+	LsmRunLastKey(rel, &tail);
+	LWLockRelease(&stage->mutex.lock);
+
+	directory = LsmDirectoryGet(rel);
+	next = directory ? directory->suffix_start : 0;
+	while (tail.nblocks > 0 && next < tail.manifest)
+	{
+		LsmRun		run;
+		bool		pending;
+
+		CHECK_FOR_INTERRUPTS();
+		if (!LsmRunNextLive(rel, tail.manifest, &next, &run, &pending))
+			break;
+		if (pending)
+			LsmRunTrySealPending(rel, run.manifest);
+	}
+}
+
+void
+LsmPendingDiscoveryMain(Datum arg)
+{
+	Oid			dbid = DatumGetObjectId(arg);
+	LsmPendingQueue *queue;
+	Relation	catalog;
+	TableScanDesc scan;
+	HeapTuple	tuple;
+	List	   *relids = NIL;
+	MemoryContext result_context = CurrentMemoryContext;
+
+	pqsignal(SIGTERM, die);
+	BackgroundWorkerUnblockSignals();
+	BackgroundWorkerInitializeConnectionByOid(dbid, InvalidOid, 0);
+	queue = lsm_pending_queue();
+
+	StartTransactionCommand();
+	catalog = table_open(RelationRelationId, AccessShareLock);
+	scan = table_beginscan_catalog(catalog, 0, NULL);
+	while (HeapTupleIsValid(tuple = heap_getnext(scan, ForwardScanDirection)))
+	{
+		Form_pg_class form = (Form_pg_class) GETSTRUCT(tuple);
+
+		if (form->relam == LSM_TABLE_AM_OID &&
+			form->relkind == RELKIND_RELATION &&
+			form->relpersistence == RELPERSISTENCE_PERMANENT)
+		{
+			MemoryContext old = MemoryContextSwitchTo(result_context);
+
+			relids = lappend_oid(relids, form->oid);
+			MemoryContextSwitchTo(old);
+		}
+	}
+	table_endscan(scan);
+	table_close(catalog, AccessShareLock);
+	CommitTransactionCommand();
+
+	foreach_oid(relid, relids)
+	{
+		Relation	rel;
+
+		CHECK_FOR_INTERRUPTS();
+		StartTransactionCommand();
+		rel = try_relation_open(relid, ShareUpdateExclusiveLock);
+		if (rel != NULL)
+		{
+			if (rel->rd_rel->relam == LSM_TABLE_AM_OID &&
+				rel->rd_rel->relkind == RELKIND_RELATION &&
+				RelationIsPermanent(rel))
+				lsm_pending_discover_relation(rel);
+			relation_close(rel, NoLock);
+		}
+		CommitTransactionCommand();
+	}
+
+	LWLockAcquire(&queue->mutex.lock, LW_EXCLUSIVE);
+	queue->discovered_db = dbid;
+	LWLockRelease(&queue->mutex.lock);
+	elog(DEBUG1, "finished HybridDB pending run discovery for database %u", dbid);
+	proc_exit(0);
+}
+
+static List *
+lsm_pending_discovery_databases(void)
+{
+	List	   *databases = NIL;
+	MemoryContext result_context = CurrentMemoryContext;
+	Relation	catalog;
+	TableScanDesc scan;
+	HeapTuple	tuple;
+
+	StartTransactionCommand();
+	catalog = table_open(DatabaseRelationId, AccessShareLock);
+	scan = table_beginscan_catalog(catalog, 0, NULL);
+	while (HeapTupleIsValid(tuple = heap_getnext(scan, ForwardScanDirection)))
+	{
+		Form_pg_database form = (Form_pg_database) GETSTRUCT(tuple);
+
+		if (form->datallowconn && !database_is_invalid_form(form))
+		{
+			MemoryContext old = MemoryContextSwitchTo(result_context);
+
+			databases = lappend_oid(databases, form->oid);
+			MemoryContextSwitchTo(old);
+		}
+	}
+	table_endscan(scan);
+	table_close(catalog, AccessShareLock);
+	CommitTransactionCommand();
+	return databases;
+}
+
 void
 LsmPendingLauncherRegister(void)
 {
@@ -246,7 +374,7 @@ LsmPendingLauncherRegister(void)
 	if (!lsm_pending_worker || IsBinaryUpgrade)
 		return;
 
-	worker.bgw_flags = BGWORKER_SHMEM_ACCESS;
+	worker.bgw_flags = BGWORKER_SHMEM_ACCESS | BGWORKER_BACKEND_DATABASE_CONNECTION;
 	worker.bgw_start_time = BgWorkerStart_RecoveryFinished;
 	worker.bgw_restart_time = 5;
 	strlcpy(worker.bgw_library_name, "postgres", BGW_MAXLEN);
@@ -260,15 +388,73 @@ void
 LsmPendingLauncherMain(Datum arg)
 {
 	uint32		wait_event;
+	LsmPendingQueue *queue;
+	List	   *databases;
+	BackgroundWorkerHandle *handle = NULL;
+	Oid			current = InvalidOid;
+	bool		discovery_finished;
 
 	pqsignal(SIGTERM, die);
 	BackgroundWorkerUnblockSignals();
+	BackgroundWorkerInitializeConnection(NULL, NULL, 0);
+	queue = lsm_pending_queue();
+	LWLockAcquire(&queue->mutex.lock, LW_SHARED);
+	discovery_finished = queue->discovery_finished;
+	LWLockRelease(&queue->mutex.lock);
+	databases = discovery_finished ? NIL : lsm_pending_discovery_databases();
 	wait_event = WaitEventExtensionNew("HybridDBPendingDispatch");
 
 	for (;;)
 	{
+		pid_t		pid;
+
 		CHECK_FOR_INTERRUPTS();
 		LsmStageLaunchPendingWorker();
+		if (handle && GetBackgroundWorkerPid(handle, &pid) == BGWH_STOPPED)
+		{
+			Oid			done;
+
+			LWLockAcquire(&queue->mutex.lock, LW_SHARED);
+			done = queue->discovered_db;
+			LWLockRelease(&queue->mutex.lock);
+			databases = list_delete_first(databases);
+			if (done != current)
+			{
+				List	   *available = lsm_pending_discovery_databases();
+
+				if (list_member_oid(available, current))
+					databases = lappend_oid(databases, current);
+				list_free(available);
+			}
+			pfree(handle);
+			handle = NULL;
+		}
+		if (!handle && databases != NIL)
+		{
+			BackgroundWorker worker = {0};
+
+			current = linitial_oid(databases);
+			worker.bgw_flags = BGWORKER_SHMEM_ACCESS |
+				BGWORKER_BACKEND_DATABASE_CONNECTION;
+			worker.bgw_start_time = BgWorkerStart_RecoveryFinished;
+			worker.bgw_restart_time = BGW_NEVER_RESTART;
+			worker.bgw_main_arg = ObjectIdGetDatum(current);
+			strlcpy(worker.bgw_library_name, "postgres", BGW_MAXLEN);
+			strlcpy(worker.bgw_function_name, "LsmPendingDiscoveryMain", BGW_MAXLEN);
+			strlcpy(worker.bgw_name, "HybridDB pending run discovery", BGW_MAXLEN);
+			strlcpy(worker.bgw_type, worker.bgw_name, BGW_MAXLEN);
+			LWLockAcquire(&queue->mutex.lock, LW_EXCLUSIVE);
+			queue->discovered_db = InvalidOid;
+			LWLockRelease(&queue->mutex.lock);
+			RegisterDynamicBackgroundWorker(&worker, &handle);
+		}
+		if (!discovery_finished && databases == NIL)
+		{
+			LWLockAcquire(&queue->mutex.lock, LW_EXCLUSIVE);
+			queue->discovery_finished = true;
+			LWLockRelease(&queue->mutex.lock);
+			discovery_finished = true;
+		}
 		WaitLatch(MyLatch, WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH,
 				  1000L, wait_event);
 		ResetLatch(MyLatch);

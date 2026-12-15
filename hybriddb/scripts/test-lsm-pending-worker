@@ -87,3 +87,39 @@ sql -c 'VACUUM (VERBOSE) queued' >"$scratch/vacuum" 2>&1
 grep -q 'sealed 1 pending LSM batches' "$scratch/vacuum"
 test "$(sql -c 'SELECT count(*) FROM queued')" = 7
 echo 'Background sealing preserved indexed reads, resumed after termination without new writes, dispatched another database, and left the open tail appendable'
+
+# Create durable pending work without creating shared dispatch hints.
+sql -c 'CREATE TABLE restart_pending (LIKE queued INCLUDING ALL) USING lsm'
+for id in 1 2 3 4; do
+    PGOPTIONS='-c lsm.pending_runs=on -c lsm.pending_worker=off' \
+        sql -c "INSERT INTO restart_pending VALUES ($id, repeat('x', 6000))"
+done
+sql -c 'CREATE TABLE restart_truncated (LIKE queued INCLUDING ALL) USING lsm'
+sql -c 'CREATE TABLE restart_replaced (LIKE queued INCLUDING ALL) USING lsm'
+sql -c 'CREATE TABLE restart_dropped (LIKE queued INCLUDING ALL) USING lsm'
+for rel in restart_truncated restart_replaced restart_dropped; do
+    PGOPTIONS='-c lsm.pending_runs=on -c lsm.pending_worker=off' \
+        sql -c "INSERT INTO $rel SELECT id, payload FROM restart_pending ORDER BY id"
+done
+sql -c 'TRUNCATE restart_truncated' \
+    -c "SELECT lsm_compact('restart_replaced')" \
+    -c 'DROP TABLE restart_dropped'
+dbid=$(sql -c 'SELECT oid FROM pg_database WHERE datname = current_database()')
+sql -c 'CHECKPOINT'
+pg_ctl -w -m immediate stop >/dev/null
+: >"$scratch/server.log"
+pg_ctl -w -l "$scratch/server.log" -o "-k $PGHOST -c listen_addresses='' -c autovacuum=off -c lsm.pending_worker=on -c log_min_messages=debug1" start >/dev/null
+for attempt in {1..240}; do
+    if grep -q "finished HybridDB pending run discovery for database $dbid" "$scratch/server.log"; then
+        break
+    fi
+    sleep 0.05
+done
+grep -q "finished HybridDB pending run discovery for database $dbid" "$scratch/server.log"
+test "$(PGOPTIONS='-c enable_seqscan=off' sql -c 'SELECT count(*) FROM restart_pending WHERE id > 0')" = 4
+sql -c 'VACUUM (VERBOSE) restart_pending' >"$scratch/restart-vacuum" 2>&1
+grep -q 'sealed 1 pending LSM batches' "$scratch/restart-vacuum"
+test "$(sql -c 'SELECT count(*) FROM restart_truncated')" = 0
+test "$(PGOPTIONS='-c enable_seqscan=off' sql -c 'SELECT count(*) FROM restart_replaced WHERE id > 0')" = 4
+test "$(sql -c "SELECT to_regclass('restart_dropped') IS NULL")" = t
+echo 'Startup discovery sealed durable closed manifests and preserved DROP, TRUNCATE and replacement'

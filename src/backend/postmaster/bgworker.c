@@ -117,6 +117,9 @@ static const struct
 		"ParallelWorkerMain", ParallelWorkerMain
 	},
 	{
+		"LsmPendingDiscoveryMain", LsmPendingDiscoveryMain
+	},
+	{
 		"LsmPendingLauncherMain", LsmPendingLauncherMain
 	},
 	{
