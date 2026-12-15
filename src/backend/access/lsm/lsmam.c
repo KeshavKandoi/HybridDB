@@ -432,6 +432,8 @@ lsm_insert_versions(Relation rel, TupleTableSlot **slots, int nslots,
 		 * supplies the configured durability for both rows and indexes.
 		 */
 		LsmStageRelease(stage);
+		if (lsm_pending_runs && lsm_pending_worker)
+			LsmStageLaunchPendingWorker();
 		CHECK_FOR_INTERRUPTS();
 	}
 	if (root == 0)
@@ -1342,9 +1344,8 @@ lsm_relation_vacuum(Relation rel, struct VacuumParams *params,
 	while (LsmRunNextLive(rel, limit, &next, &run, &pending))
 	{
 		/* Existing autovacuum scheduling also seals a bounded pending prefix. */
-		if (pending && sealed < 64)
+		if (pending && sealed < 64 && LsmRunTrySealPending(rel, run.manifest))
 		{
-			LsmRunSealPending(rel, &run);
 			sealed++;
 			rewrote = true;
 		}

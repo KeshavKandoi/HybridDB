@@ -19,6 +19,9 @@ extern LsmMemTableInsertResult LsmStageInsert(LsmStage *stage, uint64 key,
 											 const void *data, uint32 len);
 extern PGDLLIMPORT bool lsm_compact_inserts;
 extern PGDLLIMPORT bool lsm_pending_runs;
+extern PGDLLIMPORT bool lsm_pending_worker;
+extern void LsmStageLaunchPendingWorker(void);
+extern void LsmPendingWorkerMain(Datum arg);
 extern PGDLLIMPORT bool lsm_shared_tail_cache;
 extern void LsmStageInvalidate(RelFileLocator locator);
 extern void LsmStageInvalidateDatabase(Oid dbid);

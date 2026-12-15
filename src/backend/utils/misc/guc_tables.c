@@ -812,6 +812,17 @@ struct config_bool ConfigureNamesBool[] =
 	},
 
 	{
+		{"lsm.pending_worker", PGC_SUSET, DEVELOPER_OPTIONS,
+			gettext_noop("Enables background sealing of newly appended pending LSM batches."),
+			NULL,
+			GUC_NOT_IN_SAMPLE
+		},
+		&lsm_pending_worker,
+		false,
+		NULL, NULL, NULL
+	},
+
+	{
 		{"lsm.shared_tail_cache", PGC_USERSET, DEVELOPER_OPTIONS,
 			gettext_noop("Caches the most recently published LSM batch in each staging shard."),
 			NULL,

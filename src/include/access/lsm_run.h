@@ -37,7 +37,7 @@ typedef struct LsmRun
  */
 extern BlockNumber LsmRunAppend(Relation rel, const char *const *blocks,
 							   uint32 nblocks, bool pending);
-extern void LsmRunSealPending(Relation rel, const LsmRun *run);
+extern bool LsmRunTrySealPending(Relation rel, BlockNumber block);
 extern uint64 LsmRunLastKey(Relation rel, LsmRun *run);
 extern const LsmMemTableEntry *LsmRunAppendTail(Relation rel, const LsmRun *run,
 											   const LsmMemTable *table,
