@@ -273,6 +273,37 @@ fixture. Each cycle retained one relfilenumber. The retained files and
 excluded identifiers grow linearly without pruning or reuse. This is
 a storage-footprint measurement only.
 
+### Shared staging generation ownership
+
+`lsm_stage.c` now has independent writer and published-reader arenas
+per shard. A writer moves its generation from active to frozen and
+publishes only after inserting the run and its WAL into PostgreSQL
+buffers. A separate shared publication lock pins the old arena while
+a reader copies data. An exclusive publication swap retires the old
+arena before it can be reused. Mutations, speculative completion,
+truncation, and database invalidation still invalidate cached records
+under the writer lock. Two 256 KiB arenas per shard give a fixed 8 MiB
+budget for 16 shards, plus lock and ownership metadata.
+
+This is the beginning of shared generation ownership. Write
+acknowledgment and run publication remain synchronous. The next task
+is durable unflushed storage, using a WAL-managed relation-local
+representation with stable logical TIDs and read visibility before
+persistent run publication. Background generation claiming, checkpoint
+coordination, and replay must be implemented before commit can
+acknowledge rows that are available only in a shared generation.
+Locator reuse, automatic orphan cleanup, broader tablespaces, and
+ownership-history pruning remain deferred.
+
+The assertion fixture `test-lsm-shared-tail` pauses a writer after
+freeze, verifies an indexed cache hit on the preceding published
+generation, confirms that the staged row is invisible, and cancels
+the writer. All 14 HybridDB scripts, physical backup, PITR, PostgreSQL
+`check-world` (229 core SQL and 131 isolation tests), and the two
+recovery TAP files (28 assertions) passed. Use the assertion
+validation command above with the injection module installed.
+No performance benchmark was run.
+
 ## Single-node implementation checklist
 
 - [x] Native LSM rows, stable logical TIDs, native B-tree CRUD, snapshot

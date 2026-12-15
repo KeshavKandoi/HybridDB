@@ -367,7 +367,7 @@ lsm_insert_versions(Relation rel, TupleTableSlot **slots, int nslots,
 	xid = GetCurrentTransactionId();
 	while (i < nslots)
 	{
-		LsmStage   *stage = LsmStageAcquire(rel);
+		LsmStage   *stage = LsmStageAcquire(rel, true);
 		LsmRun		tail;
 		uint64		key = LsmRunLastKey(rel, &tail);
 
@@ -813,7 +813,7 @@ lsm_tuple_complete_speculative(Relation rel,
 	const void *data;
 
 	INJECTION_POINT("lsm-before-speculative-completion");
-	stage = LsmStageAcquire(rel);
+	stage = LsmStageAcquire(rel, false);
 	data = lsm_find_record(rel, &slot->tts_tid, &lookup, &key, &record);
 
 	if (!data || record.version != LSM_TUPLE_VERSION ||
@@ -1009,7 +1009,7 @@ lsm_mark_version(Relation rel, ItemPointer tid, ItemPointer successor,
 				 CommandId cid, bool changed_key, LsmLookup *lookup)
 {
 	TransactionId xid = GetCurrentTransactionId();
-	LsmStage *stage = LsmStageAcquire(rel);
+	LsmStage *stage = LsmStageAcquire(rel, false);
 	LsmTupleRecord record;
 	HeapTupleHeaderData header;
 	uint64 key;

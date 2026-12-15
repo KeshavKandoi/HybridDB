@@ -14,7 +14,7 @@
 
 typedef struct LsmStage LsmStage;
 
-extern LsmStage *LsmStageAcquire(Relation rel);
+extern LsmStage *LsmStageAcquire(Relation rel, bool append_only);
 extern LsmMemTableInsertResult LsmStageInsert(LsmStage *stage, uint64 key,
 											 const void *data, uint32 len);
 extern PGDLLIMPORT bool lsm_compact_inserts;

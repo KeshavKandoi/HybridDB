@@ -1,11 +1,11 @@
 /*-------------------------------------------------------------------------
  *
  * lsm_stage.c
- *    Bounded shared staging for synchronous LSM publication.
+ *    Bounded shared MemTable generation ownership.
  *
- * The locator selects a shard. A writer exclusively owns its shard until
- * publication completes. Readers can copy a record from the frozen arena
- * after publication, while holding the shard lock in shared mode.
+ * A shard's writer lock serializes writes to its relations. A separate
+ * publication lock pins the published generation while a reader copies
+ * records. Writer and reader arenas cannot overlap.
  *
  *-------------------------------------------------------------------------
  */
@@ -19,6 +19,7 @@
 #include "storage/dsm_registry.h"
 #include "storage/lwlock.h"
 #include "utils/guc.h"
+#include "utils/injection_point.h"
 #include "utils/rel.h"
 
 #define LSM_STAGE_SHARDS 16
@@ -27,13 +28,28 @@
 bool		lsm_compact_inserts = false;
 bool		lsm_shared_tail_cache = false;
 
+typedef enum LsmStageState
+{
+	LSM_STAGE_EMPTY,
+	LSM_STAGE_ACTIVE,
+	LSM_STAGE_FROZEN,
+	LSM_STAGE_PUBLISHED
+} LsmStageState;
+
+typedef struct LsmStageGeneration
+{
+	RelFileLocator locator;
+	Oid			relid;
+	LsmStageState state;
+	char		arena[LSM_STAGE_KB * 1024] pg_attribute_aligned(MAXIMUM_ALIGNOF);
+} LsmStageGeneration;
+
 struct LsmStage
 {
 	LWLockPadded mutex;
-	RelFileLocator locator;
-	Oid			relid;
-	bool		readable;
-	char        arena[LSM_STAGE_KB * 1024] pg_attribute_aligned(MAXIMUM_ALIGNOF);
+	LWLockPadded publication;
+	int			published;
+	LsmStageGeneration generations[2];
 };
 
 static void
@@ -43,7 +59,10 @@ lsm_stage_init(void *ptr)
 	int			tranche = LWLockNewTrancheId();
 
 	for (int i = 0; i < LSM_STAGE_SHARDS; i++)
+	{
 		LWLockInitialize(&pool[i].mutex.lock, tranche);
+		LWLockInitialize(&pool[i].publication.lock, tranche);
+	}
 }
 
 static LsmStage *
@@ -51,7 +70,7 @@ lsm_stage_pool(void)
 {
 	bool		found;
 
-	return GetNamedDSMSegment("HybridDB synchronous staging",
+	return GetNamedDSMSegment("HybridDB staging generations",
 							  sizeof(LsmStage) * LSM_STAGE_SHARDS,
 							  lsm_stage_init, &found);
 }
@@ -72,15 +91,33 @@ lsm_stage_for_locator(RelFileLocator locator, uint32 *seed)
 	return stage;
 }
 
+static LsmStageGeneration *
+lsm_stage_active(LsmStage *stage)
+{
+	return &stage->generations[1 - stage->published];
+}
+
 LsmStage *
-LsmStageAcquire(Relation rel)
+LsmStageAcquire(Relation rel, bool append_only)
 {
 	uint32		seed;
 	LsmStage   *stage = lsm_stage_for_locator(rel->rd_locator, &seed);
+	LsmStageGeneration *active;
 
 	LWLockAcquire(&stage->mutex.lock, LW_EXCLUSIVE);
-	stage->readable = false;
-	LsmMemTableInit(stage->arena, Min(work_mem, LSM_STAGE_KB) * 1024, seed);
+	if (!append_only)
+	{
+		LWLockAcquire(&stage->publication.lock, LW_EXCLUSIVE);
+		stage->generations[stage->published].state = LSM_STAGE_EMPTY;
+		LWLockRelease(&stage->publication.lock);
+	}
+
+	/* An aborted writer may have left an unpublished generation behind. */
+	active = lsm_stage_active(stage);
+	active->locator = rel->rd_locator;
+	active->relid = RelationGetRelid(rel);
+	active->state = LSM_STAGE_ACTIVE;
+	LsmMemTableInit(active->arena, Min(work_mem, LSM_STAGE_KB) * 1024, seed);
 	return stage;
 }
 
@@ -89,10 +126,14 @@ LsmStageInvalidate(RelFileLocator locator)
 {
 	uint32		seed;
 	LsmStage   *stage = lsm_stage_for_locator(locator, &seed);
+	LsmStageGeneration *published;
 
 	LWLockAcquire(&stage->mutex.lock, LW_EXCLUSIVE);
-	if (stage->readable && RelFileLocatorEquals(stage->locator, locator))
-		stage->readable = false;
+	LWLockAcquire(&stage->publication.lock, LW_EXCLUSIVE);
+	published = &stage->generations[stage->published];
+	if (RelFileLocatorEquals(published->locator, locator))
+		published->state = LSM_STAGE_EMPTY;
+	LWLockRelease(&stage->publication.lock);
 	LWLockRelease(&stage->mutex.lock);
 }
 
@@ -104,11 +145,15 @@ LsmStageInvalidateDatabase(Oid dbid)
 	for (int i = 0; i < LSM_STAGE_SHARDS; i++)
 	{
 		LsmStage   *stage = &pool[i];
+		LsmStageGeneration *published;
 
 		LWLockRegisterTranche(stage->mutex.lock.tranche, "HybridDB MemTable");
 		LWLockAcquire(&stage->mutex.lock, LW_EXCLUSIVE);
-		if (stage->readable && stage->locator.dbOid == dbid)
-			stage->readable = false;
+		LWLockAcquire(&stage->publication.lock, LW_EXCLUSIVE);
+		published = &stage->generations[stage->published];
+		if (published->locator.dbOid == dbid)
+			published->state = LSM_STAGE_EMPTY;
+		LWLockRelease(&stage->publication.lock);
 		LWLockRelease(&stage->mutex.lock);
 	}
 }
@@ -118,16 +163,19 @@ LsmStageRead(Relation rel, uint64 key, void *buffer, uint32 capacity, uint32 *le
 {
 	uint32		seed;
 	LsmStage   *stage;
+	LsmStageGeneration *published;
 	const LsmMemTableEntry *entry = NULL;
 
 	if (!lsm_shared_tail_cache)
 		return false;
 	stage = lsm_stage_for_locator(rel->rd_locator, &seed);
-	if (!LWLockConditionalAcquire(&stage->mutex.lock, LW_SHARED))
+	if (!LWLockConditionalAcquire(&stage->publication.lock, LW_SHARED))
 		return false;
-	if (stage->readable && stage->relid == RelationGetRelid(rel) &&
-		RelFileLocatorEquals(stage->locator, rel->rd_locator))
-		entry = LsmMemTableLookup((const LsmMemTable *) stage->arena, key);
+	published = &stage->generations[stage->published];
+	if (published->state == LSM_STAGE_PUBLISHED &&
+		published->relid == RelationGetRelid(rel) &&
+		RelFileLocatorEquals(published->locator, rel->rd_locator))
+		entry = LsmMemTableLookup((const LsmMemTable *) published->arena, key);
 	if (entry)
 	{
 		uint64		found;
@@ -137,25 +185,32 @@ LsmStageRead(Relation rel, uint64 key, void *buffer, uint32 capacity, uint32 *le
 			elog(ERROR, "invalid LSM cached record");
 		memcpy(buffer, data, *len);
 	}
-	LWLockRelease(&stage->mutex.lock);
+	LWLockRelease(&stage->publication.lock);
 	return entry != NULL;
 }
 
 LsmMemTableInsertResult
 LsmStageInsert(LsmStage *stage, uint64 key, const void *data, uint32 len)
 {
-	return LsmMemTableInsert((LsmMemTable *) stage->arena, key, data, len);
+	LsmStageGeneration *active = lsm_stage_active(stage);
+
+	Assert(active->state == LSM_STAGE_ACTIVE);
+	return LsmMemTableInsert((LsmMemTable *) active->arena, key, data, len);
 }
 
 void
 LsmStagePublish(LsmStage *stage, Relation rel, const LsmRun *tail)
 {
-	LsmMemTable *table = (LsmMemTable *) stage->arena;
+	LsmStageGeneration *active = lsm_stage_active(stage);
+	LsmMemTable *table = (LsmMemTable *) active->arena;
 	const LsmMemTableEntry *entry;
 	char		bytes[LSM_RUN_MAX_BLOCKS][LSM_RUN_BLOCK_BYTES];
 	const char *blocks[LSM_RUN_MAX_BLOCKS];
 
+	Assert(active->state == LSM_STAGE_ACTIVE);
 	LsmMemTableFreeze(table);
+	active->state = LSM_STAGE_FROZEN;
+	INJECTION_POINT("lsm-stage-frozen");
 	entry = LsmMemTableLowerBound(table, 0);
 	if (lsm_compact_inserts && entry)
 		entry = LsmRunAppendTail(rel, tail, table, entry);
@@ -192,9 +247,11 @@ LsmStagePublish(LsmStage *stage, Relation rel, const LsmRun *tail)
 	/* All rows are already in WAL-managed buffers when readers can see them. */
 	if (lsm_shared_tail_cache)
 	{
-		stage->locator = rel->rd_locator;
-		stage->relid = RelationGetRelid(rel);
-		stage->readable = true;
+		LWLockAcquire(&stage->publication.lock, LW_EXCLUSIVE);
+		stage->generations[stage->published].state = LSM_STAGE_EMPTY;
+		active->state = LSM_STAGE_PUBLISHED;
+		stage->published = 1 - stage->published;
+		LWLockRelease(&stage->publication.lock);
 	}
 }
 

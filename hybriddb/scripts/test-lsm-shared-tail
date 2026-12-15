@@ -21,6 +21,34 @@ PGOPTIONS='-c enable_seqscan=off -c client_min_messages=debug2' sql -Atc \
     'SELECT value FROM cached_rows WHERE id=1' >"$scratch/value" 2>"$scratch/debug"
 grep -qx first "$scratch/value"
 grep -q 'LSM shared tail cache hit' "$scratch/debug"
+if pg_config --configure | grep -q -- '--enable-injection-points'; then
+    sql -c 'CREATE EXTENSION injection_points'
+    sql -c "SELECT injection_points_attach('lsm-stage-frozen', 'wait')"
+    PGAPPNAME=lsm_frozen sql -c "INSERT INTO cached_rows VALUES (4,'frozen')" >"$scratch/writer" 2>&1 &
+    writer=$!
+    for attempt in {1..200}; do
+        if [ "$(sql -Atc "SELECT EXISTS (SELECT FROM pg_stat_activity
+            WHERE application_name='lsm_frozen' AND wait_event='lsm-stage-frozen')")" = t ]; then
+            break
+        fi
+        sleep 0.025
+    done
+    test "$attempt" -lt 200
+    PGOPTIONS='-c enable_seqscan=off -c client_min_messages=debug2' sql -Atc \
+        'SELECT value FROM cached_rows WHERE id=1' >"$scratch/value" 2>"$scratch/debug"
+    grep -qx first "$scratch/value"
+    grep -q 'LSM shared tail cache hit' "$scratch/debug"
+    test "$(sql -Atc 'SELECT count(*) FROM cached_rows WHERE id=4')" = 0
+    test "$(sql -Atc "SELECT pg_cancel_backend(pid) FROM pg_stat_activity
+        WHERE application_name='lsm_frozen'")" = t
+    sql -c "SELECT injection_points_wakeup('lsm-stage-frozen')"
+    if wait "$writer"; then
+        echo 'Expected the frozen writer to be cancelled' >&2
+        exit 1
+    fi
+    grep -q 'canceling statement' "$scratch/writer"
+    sql -c "SELECT injection_points_detach('lsm-stage-frozen')"
+fi
 sql -c "UPDATE cached_rows SET value='updated' WHERE id=1" \
     -c 'DELETE FROM cached_rows WHERE id=2' \
     -c "BEGIN; INSERT INTO cached_rows VALUES (3,'aborted'); ROLLBACK"
