@@ -360,6 +360,87 @@ read_historical_rewrite(RelFileLocator locator, FullTransactionId next,
 	return found;
 }
 
+/*
+ * Startup-only state for a historical owner actually encountered in WAL.
+ * A copied sidecar cannot establish any of these physical transitions.
+ */
+typedef struct RewriteReplayIncarnation
+{
+	RelFileLocator locator;
+	RewriteOwnership owner;
+	bool		created;
+	bool		deleted;
+} RewriteReplayIncarnation;
+
+static HTAB *rewrite_replay_incarnations;
+
+static RewriteReplayIncarnation *
+rewrite_replay_incarnation(RelFileLocator locator)
+{
+	if (rewrite_replay_incarnations == NULL)
+		return NULL;
+	return hash_search(rewrite_replay_incarnations, &locator, HASH_FIND, NULL);
+}
+
+static void
+rewrite_replay_reserve(const RewriteOwnership *owner)
+{
+	RewriteReplayIncarnation *incarnation;
+	bool		found;
+
+	if (rewrite_replay_incarnations == NULL)
+	{
+		HASHCTL		ctl;
+
+		ctl.keysize = sizeof(RelFileLocator);
+		ctl.entrysize = sizeof(RewriteReplayIncarnation);
+		ctl.hcxt = TopMemoryContext;
+		rewrite_replay_incarnations = hash_create("historical rewrite redo", 16,
+												 &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+	}
+
+	incarnation = hash_search(rewrite_replay_incarnations, &owner->replacement,
+							  HASH_ENTER, &found);
+	if (found && memcmp(&incarnation->owner, owner, sizeof(*owner)) == 0)
+		return;
+	incarnation->owner = *owner;
+	incarnation->created = false;
+	incarnation->deleted = false;
+}
+
+static void
+rewrite_replay_create(RelFileLocator locator)
+{
+	RewriteReplayIncarnation *incarnation = rewrite_replay_incarnation(locator);
+
+	if (incarnation == NULL)
+		return;
+	if (incarnation->created)
+		hash_search(rewrite_replay_incarnations, &locator, HASH_REMOVE, NULL);
+	else
+		incarnation->created = true;
+}
+
+void
+RelationReplayRewriteDeletes(int nrels, const RelFileLocator *rels,
+							 TransactionId xid, int nchildren,
+							 const TransactionId *children)
+{
+	FullTransactionId next;
+
+	if (rewrite_replay_incarnations == NULL)
+		return;
+	next = ReadNextFullTransactionId();
+	for (int i = 0; i < nrels; i++)
+	{
+		RewriteReplayIncarnation *incarnation = rewrite_replay_incarnation(rels[i]);
+
+		if (incarnation != NULL && incarnation->created &&
+			rewrite_creator_matches(&incarnation->owner, next, xid, nchildren, children))
+			incarnation->deleted = true;
+	}
+}
+
 static bool
 rewrite_locator_in_list(RelFileLocator locator, int nrels,
 						const RelFileLocator *rels)
@@ -539,6 +620,66 @@ rewrite_segment_matches(const char *entry, const char *base)
 	errno = 0;
 	segno = strtoul(entry + len + 1, &end, 10);
 	return *end == '\0' && errno == 0 && segno <= PG_UINT32_MAX;
+}
+
+/*
+ * An earlier native transaction delete can have completed all physical
+ * work. Accept that boundary only with no remaining fork or segment.
+ * In particular, never sweep gaps belonging to a conflicting locator.
+ */
+static bool
+rewrite_replay_storage_absent(RelFileLocator locator)
+{
+	char	   *dirpath = relpathperm(locator, MAIN_FORKNUM);
+	char	   *forknames[MAX_FORKNUM + 1];
+	DIR		   *dir;
+	struct dirent *entry;
+	bool		absent = true;
+
+	*strrchr(dirpath, '/') = '\0';
+	dir = AllocateDir(dirpath);
+	if (dir == NULL && errno == ENOENT)
+	{
+		pfree(dirpath);
+		return true;
+	}
+
+	for (ForkNumber fork = MAIN_FORKNUM; fork <= MAX_FORKNUM; fork++)
+		forknames[fork] = relpathperm(locator, fork);
+	while (absent && (entry = ReadDir(dir, dirpath)) != NULL)
+	{
+		for (ForkNumber fork = MAIN_FORKNUM; fork <= MAX_FORKNUM; fork++)
+		{
+			if (rewrite_segment_matches(entry->d_name,
+										strrchr(forknames[fork], '/') + 1))
+			{
+				absent = false;
+				break;
+			}
+		}
+	}
+	FreeDir(dir);
+	for (ForkNumber fork = MAIN_FORKNUM; fork <= MAX_FORKNUM; fork++)
+		pfree(forknames[fork]);
+	if (absent)
+		fsync_fname(dirpath, true);
+	pfree(dirpath);
+	return absent;
+}
+
+static void
+rewrite_replay_historical_reclaim(const RewriteOwnership *owner, uint32 code)
+{
+	RewriteReplayIncarnation *incarnation = rewrite_replay_incarnation(owner->replacement);
+
+	if (incarnation == NULL || !incarnation->deleted ||
+		memcmp(&incarnation->owner, owner, sizeof(*owner)) != 0 ||
+		!rewrite_replay_storage_absent(owner->replacement))
+		elog(PANIC, "conflicting rewrite ownership file: historical storage deletion is unproven");
+
+	if (code != 0)
+		write_rewrite_history(owner, rewrite_outcomes[code - 1]);
+	write_rewrite_history(owner, ".reclaimed");
 }
 
 static void
@@ -2019,6 +2160,8 @@ smgr_redo(XLogReaderState *record)
 
 		reln = smgropen(xlrec->rlocator, INVALID_PROC_NUMBER);
 		smgrcreate(reln, xlrec->forkNum, true);
+		if (xlrec->forkNum == MAIN_FORKNUM)
+			rewrite_replay_create(xlrec->rlocator);
 	}
 	else if (info == XLOG_SMGR_REWRITE_RESERVE || info == XLOG_SMGR_REWRITE_ABANDON ||
 			 info == XLOG_SMGR_REWRITE_RECLAIM || info == XLOG_SMGR_REWRITE_RECLAIM_PROVEN ||
@@ -2042,6 +2185,20 @@ smgr_redo(XLogReaderState *record)
 			elog(PANIC, "invalid rewrite ownership WAL record");
 		if (info != XLOG_SMGR_REWRITE_RESERVE)
 			XLogFlush(record->EndRecPtr);
+		if (info == XLOG_SMGR_REWRITE_RECLAIM_PROVEN)
+		{
+			memcpy(&code, XLogRecGetData(record) + sizeof(ownership), sizeof(code));
+			if (code == 0 || code > lengthof(rewrite_outcomes))
+				elog(PANIC, "invalid rewrite reclamation outcome code");
+		}
+		if (info == XLOG_SMGR_REWRITE_RECLAIM || info == XLOG_SMGR_REWRITE_RECLAIM_PROVEN)
+		{
+			if (rewrite_replay_is_historical(&ownership))
+			{
+				rewrite_replay_historical_reclaim(&ownership, code);
+				return;
+			}
+		}
 		if (info == XLOG_SMGR_REWRITE_RESERVE ||
 			info == XLOG_SMGR_REWRITE_ABANDON || info == XLOG_SMGR_REWRITE_RETIRE)
 		{
@@ -2051,6 +2208,11 @@ smgr_redo(XLogReaderState *record)
 			if (rewrite_replay_is_historical(&ownership))
 			{
 				write_rewrite_history(&ownership, event);
+				if (info == XLOG_SMGR_REWRITE_RESERVE)
+					rewrite_replay_reserve(&ownership);
+				else if (info == XLOG_SMGR_REWRITE_RETIRE && rewrite_replay_incarnations)
+					hash_search(rewrite_replay_incarnations, &ownership.replacement,
+								HASH_REMOVE, NULL);
 				return;
 			}
 		}
@@ -2061,12 +2223,6 @@ smgr_redo(XLogReaderState *record)
 		{
 			write_rewrite_ownership(&ownership, true, ".abandoned");
 			write_rewrite_history(&ownership, ".abandoned");
-		}
-		if (info == XLOG_SMGR_REWRITE_RECLAIM_PROVEN)
-		{
-			memcpy(&code, XLogRecGetData(record) + sizeof(ownership), sizeof(code));
-			if (code == 0 || code > lengthof(rewrite_outcomes))
-				elog(PANIC, "invalid rewrite reclamation outcome code");
 		}
 		if (info == XLOG_SMGR_REWRITE_RECLAIM || info == XLOG_SMGR_REWRITE_RECLAIM_PROVEN)
 		{
@@ -2099,6 +2255,11 @@ smgr_redo(XLogReaderState *record)
 		int			nforks = 0;
 		bool		need_fsm_vacuum = false;
 
+		RewriteReplayIncarnation *incarnation;
+
+		incarnation = rewrite_replay_incarnation(xlrec->rlocator);
+		if (incarnation != NULL && incarnation->deleted)
+			hash_search(rewrite_replay_incarnations, &xlrec->rlocator, HASH_REMOVE, NULL);
 		reln = smgropen(xlrec->rlocator, INVALID_PROC_NUMBER);
 
 		/*

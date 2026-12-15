@@ -4,7 +4,7 @@ scratch=$(mktemp -d)
 export PGDATA="$scratch/primary" PGHOST="$scratch"
 cleanup() {
     local status=$?
-    for dir in "$scratch/history-reclaim" "$scratch/history" "$scratch/before" "$scratch/after" "$scratch/reclaimed" "$scratch/retired" "$PGDATA"; do
+    for dir in "$scratch/history-absent" "$scratch/history-reclaim" "$scratch/history" "$scratch/before" "$scratch/after" "$scratch/reclaimed" "$scratch/retired" "$PGDATA"; do
         pg_ctl -D "$dir" -w -m immediate stop >/dev/null 2>&1 || true
     done
     if [ "$status" -ne 0 ]; then
@@ -138,6 +138,7 @@ history="$scratch/history/pg_lsm_history/${obsolete_owner##*/}.owner"
 cp "$obsolete_owner" "$history-$old_key.retired"
 cp "$current" "$history-$later_key.reserved"
 cp -a "$scratch/history" "$scratch/history-reclaim"
+cp -a "$scratch/history" "$scratch/history-absent"
 old_db=${obsolete_owner##*/}
 old_db=${old_db#*.}
 old_db=${old_db%%.*}
@@ -170,3 +171,9 @@ cmp "$obsolete_owner" "$history-$old_key.reserved"
 cmp "$obsolete_owner" "$history-$old_key.obsolete"
 test ! -e "$current.obsolete"
 echo 'Historical reservation and completion WAL preserved the later sidecar'
+
+restore history-absent 55479 "$published" reclaimed
+cmp "$scratch/later-owner" "$scratch/history-absent/pg_lsm/${obsolete_owner##*/}"
+cmp "$obsolete_owner" "$scratch/history-absent/pg_lsm_history/${obsolete_owner##*/}.owner-$old_key.reclaimed"
+test ! -e "$scratch/history-absent/base/$old_db/$obsolete"
+echo 'Historical reclamation accepted a replayed native delete with no remaining storage'

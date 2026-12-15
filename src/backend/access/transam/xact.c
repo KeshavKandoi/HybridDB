@@ -6263,6 +6263,8 @@ xact_redo_commit(xl_xact_parsed_commit *parsed,
 		RelationRecordRewriteDeletes(parsed->nrels, parsed->xlocators, xid,
 									 parsed->nsubxacts, parsed->subxacts, lsn, true);
 		DropRelationFiles(parsed->xlocators, parsed->nrels, true);
+		RelationReplayRewriteDeletes(parsed->nrels, parsed->xlocators, xid,
+									 parsed->nsubxacts, parsed->subxacts);
 	}
 
 	if (parsed->nstats > 0)
@@ -6376,6 +6378,8 @@ xact_redo_abort(xl_xact_parsed_abort *parsed, TransactionId xid,
 		RelationRecordRewriteDeletes(parsed->nrels, parsed->xlocators, xid,
 									parsed->nsubxacts, parsed->subxacts, lsn, false);
 		DropRelationFiles(parsed->xlocators, parsed->nrels, true);
+		RelationReplayRewriteDeletes(parsed->nrels, parsed->xlocators, xid,
+									 parsed->nsubxacts, parsed->subxacts);
 	}
 
 	if (parsed->nstats > 0)

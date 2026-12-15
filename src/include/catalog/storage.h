@@ -34,6 +34,9 @@ extern int RelationGetRewritePublications(TransactionId xid, int nchildren,
 										   int ncommit, const RelFileLocator *commitrels,
 										   int nabort, const RelFileLocator *abortrels,
 										   struct RewriteOwnership **records);
+extern void RelationReplayRewriteDeletes(int nrels, const RelFileLocator *rels,
+										 TransactionId xid, int nchildren,
+										 const TransactionId *children);
 extern void RelationRecordRewritePublications(int count, const char *records,
 											  XLogRecPtr lsn);
 extern void RelationRecordRewriteDeletes(int nrels, const RelFileLocator *rels,

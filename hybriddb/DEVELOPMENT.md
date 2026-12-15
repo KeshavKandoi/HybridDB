@@ -239,6 +239,25 @@ as the recovery result. Use the validation command above with its
 read-only repository mount so the PITR script can compile the test
 fixture. No benchmarks were run.
 
+### Historical physical redo boundaries
+
+Startup tracks the exact historical reservation, native main-fork
+creation, and matching native transaction deletion in WAL order.
+For a conflicting canonical sidecar, reclamation records historical
+completion only after replay observes the matching delete and confirms
+all forks and segments are absent. It performs no physical unlink in
+that case. A subsequent create or post-delete truncate invalidates the
+tracked proof. The PITR fixture exercises both the empty-directory
+case and a retained segment that forces redo to fail closed.
+
+The asynchronous MemTable design does not require locator reuse.
+Generation and reader pins can bind to the existing relation
+incarnation while unused locators remain permanently reserved.
+The durability gate for asynchronous writes is separate. A committed
+unflushed row needs reconstructible WAL with stable logical TIDs,
+replayable generation publication, and checkpoint coordination. No
+MemTable behavior changes in this build.
+
 ## Single-node implementation checklist
 
 - [x] Native LSM rows, stable logical TIDs, native B-tree CRUD, snapshot
@@ -334,13 +353,11 @@ same Docker limits as the test command above.
 
 ### Next code changes
 
-- Storage lifecycle. Track the replay-time physical incarnation for
-  native SMGR create and truncate, relation page WAL, and transaction
-  deletes, including ordinary heap allocation. Teach reclamation redo to
-  consume that state alongside the immutable ownership history before
-  changing the allocator. Verify actual reuse across a physical backup
-  and PITR, then define a history pruning horizon. Non-default tablespace
-  reclamation and bounded automatic cleanup remain pending.
+- Storage lifecycle. Extend the observed native create/delete boundary
+  to production allocation and page reconstruction across backups that
+  contain newer physical data. Validate real rewrite and ordinary heap
+  locator reuse before changing allocator exclusion. Track or prune
+  owner history only at a proven backup and replay horizon.
 - Asynchronous LSM. Separate active and frozen batches from the reusable
   arenas in `lsm_stage.c`. Add ownership and pin lifetime to the persistent
   publication path in `lsm_run.c` and `lsm_directory.c`. The current cache

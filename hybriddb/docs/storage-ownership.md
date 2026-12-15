@@ -175,6 +175,36 @@ effects, including ordinary PostgreSQL allocation and newer files
 copied into a physical backup. History remains durable without automatic
 pruning until that protocol establishes a replay and backup horizon.
 
+## Physical replay boundaries
+
+Native `SMGR/CREATE` is idempotent and can encounter an existing file
+from the physical backup. Page redo uses block references, full-page
+images, and page LSN checks in
+`XLogReadBufferForRedoExtended()`. Transaction completion redo
+flushes WAL before native `DropRelationFiles()` removes storage and
+invalidates buffers and storage handles. Those operations remain in
+WAL order. A metadata sidecar copied by the backup does not replace
+that sequence or decide whether heap, B-tree, or LSM page redo runs.
+
+For a historical owner with a conflicting canonical sidecar, startup
+tracks the exact reservation observed in WAL, its main-fork create,
+and a native commit or abort delete matching the full creator XID
+tree. A subsequent main-fork create or a truncate after deletion
+invalidates that proof. Historical reclamation can finish without
+unlinking only when all those boundaries were replayed and the
+database directory contains no matching fork or segment. It syncs
+the directory and records completion in owner history. Missing proof
+or any remaining matching file stops reclamation redo. The older
+native delete still runs in chronological order. No generic page WAL
+format or LSN comparison across timelines is introduced.
+
+This restricted path does not authorize allocator release. Backups
+may have captured newer physical pages that an older native delete
+can remove. Releases for ordinary heap and LSM must establish how
+native allocation, file initialization, page images, and deletion
+reconstruct each owner at every supported recovery target before that
+ambiguity can be allowed in production.
+
 ## Reservation WAL
 
 After syncing the local sidecar, the backend logs a
