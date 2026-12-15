@@ -19,6 +19,7 @@ extern LsmMemTableInsertResult LsmStageInsert(LsmStage *stage, uint64 key,
 											 const void *data, uint32 len);
 extern PGDLLIMPORT bool lsm_compact_inserts;
 extern PGDLLIMPORT bool lsm_pending_runs;
+extern PGDLLIMPORT bool lsm_async_runs;
 extern PGDLLIMPORT bool lsm_pending_worker;
 extern void LsmStageLaunchPendingWorker(void);
 extern void LsmPendingLauncherRegister(void);

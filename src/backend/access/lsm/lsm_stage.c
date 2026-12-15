@@ -42,6 +42,7 @@
 
 bool		lsm_compact_inserts = false;
 bool		lsm_pending_runs = false;
+bool		lsm_async_runs = false;
 bool		lsm_pending_worker = false;
 bool		lsm_shared_tail_cache = false;
 
@@ -122,6 +123,7 @@ typedef struct LsmPendingJob
 	RelFileLocator locator;
 	Oid			relid;
 	BlockNumber manifest;
+	bool		materialize;
 } LsmPendingJob;
 
 typedef struct LsmPendingQueue
@@ -156,9 +158,21 @@ lsm_pending_queue(void)
 	return queue;
 }
 
+static bool
+lsm_pending_has_capacity(void)
+{
+	LsmPendingQueue *queue = lsm_pending_queue();
+	bool		available;
+
+	LWLockAcquire(&queue->mutex.lock, LW_SHARED);
+	available = queue->count < LSM_PENDING_QUEUE_CAPACITY;
+	LWLockRelease(&queue->mutex.lock);
+	return available;
+}
+
 /* Queue entries are hints. Durable manifests remain readable if a hint is lost. */
 static bool
-lsm_pending_enqueue(Relation rel, BlockNumber manifest)
+lsm_pending_enqueue(Relation rel, BlockNumber manifest, bool materialize)
 {
 	LsmPendingQueue *queue = lsm_pending_queue();
 	bool		queued = false;
@@ -182,6 +196,7 @@ lsm_pending_enqueue(Relation rel, BlockNumber manifest)
 		job->locator = rel->rd_locator;
 		job->relid = RelationGetRelid(rel);
 		job->manifest = manifest;
+		job->materialize = materialize;
 		queued = true;
 	}
 	LWLockRelease(&queue->mutex.lock);
@@ -269,9 +284,13 @@ lsm_pending_discover_relation(Relation rel)
 		CHECK_FOR_INTERRUPTS();
 		if (!LsmRunNextLive(rel, tail.manifest, &next, &run, &pending))
 			break;
-		if (pending)
+		if (LsmRunIsInline(&run))
+			LsmRunTryMaterialize(rel, run.manifest);
+		else if (pending)
 			LsmRunTrySealPending(rel, run.manifest);
 	}
+	if (LsmRunIsInline(&tail))
+		LsmRunTryMaterialize(rel, tail.manifest);
 }
 
 void
@@ -519,12 +538,17 @@ LsmPendingWorkerMain(Datum arg)
 			if (rel->rd_rel->relam == LSM_TABLE_AM_OID &&
 				RelFileLocatorEquals(job.locator, rel->rd_locator))
 			{
-				uint32 seed;
-				LsmStage *stage = lsm_stage_for_locator(job.locator, &seed);
+				if (job.materialize)
+					LsmRunTryMaterialize(rel, job.manifest);
+				else
+				{
+					uint32		seed;
+					LsmStage   *stage = lsm_stage_for_locator(job.locator, &seed);
 
-				LWLockAcquire(&stage->mutex.lock, LW_EXCLUSIVE);
-				LsmRunTrySealPending(rel, job.manifest);
-				LWLockRelease(&stage->mutex.lock);
+					LWLockAcquire(&stage->mutex.lock, LW_EXCLUSIVE);
+					LsmRunTrySealPending(rel, job.manifest);
+					LWLockRelease(&stage->mutex.lock);
+				}
 			}
 			relation_close(rel, NoLock);
 		}
@@ -662,7 +686,22 @@ LsmStagePublish(LsmStage *stage, Relation rel, const LsmRun *tail)
 	active->state = LSM_STAGE_FROZEN;
 	INJECTION_POINT("lsm-stage-frozen");
 	entry = LsmMemTableLowerBound(table, 0);
-	if (entry && (lsm_pending_runs || lsm_compact_inserts))
+	if (lsm_async_runs)
+	{
+		while (entry && (!lsm_pending_worker || lsm_pending_has_capacity()))
+		{
+			BlockNumber block;
+			const LsmMemTableEntry *next;
+
+			next = LsmRunAppendStaged(rel, table, entry, &block);
+			if (next == entry)
+				break;
+			if (lsm_pending_worker && !lsm_pending_enqueue(rel, block, true))
+				LsmRunTryMaterialize(rel, block);
+			entry = next;
+		}
+	}
+	else if (entry && (lsm_pending_runs || lsm_compact_inserts))
 		entry = LsmRunAppendTail(rel, tail, table, entry, lsm_pending_runs);
 	while (entry)
 	{
@@ -696,7 +735,7 @@ LsmStagePublish(LsmStage *stage, Relation rel, const LsmRun *tail)
 			BlockNumber manifest = LsmRunAppend(rel, blocks, nblocks, true);
 
 			/* The new manifest closes the previous append window. */
-			if (BlockNumberIsValid(previous) && !lsm_pending_enqueue(rel, previous))
+			if (BlockNumberIsValid(previous) && !lsm_pending_enqueue(rel, previous, false))
 				LsmRunTrySealPending(rel, previous);
 			previous = manifest;
 		}

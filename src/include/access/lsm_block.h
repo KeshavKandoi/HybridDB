@@ -11,6 +11,8 @@
 #ifndef LSM_BLOCK_H
 #define LSM_BLOCK_H
 
+#define LSM_BLOCK_HEADER_BYTES 20
+
 /* A builder owns an arbitrary byte buffer no larger than BLCKSZ. */
 typedef struct LsmBlockBuilder
 {

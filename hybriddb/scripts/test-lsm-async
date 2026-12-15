@@ -1,0 +1,162 @@
+#!/usr/bin/env bash
+set -euo pipefail
+scratch=$(mktemp -d)
+export PGDATA="$scratch/primary" PGHOST="$scratch"
+cleanup() {
+    local status=$?
+    for dir in "$PGDATA" "$scratch/backup" "$scratch/before" "$scratch/after"; do
+        pg_ctl -D "$dir" -w -m immediate stop >/dev/null 2>&1 || true
+    done
+    if [ "$status" -ne 0 ]; then
+        for log in "$scratch"/*.log; do tail -60 "$log" >&2; done
+    fi
+    rm -rf -- "$scratch"
+}
+trap cleanup EXIT
+sql() { psql -X -v ON_ERROR_STOP=1 -At -d postgres "$@"; }
+start() {
+    pg_ctl -w -l "$scratch/primary.log" -o "-k $PGHOST -c listen_addresses='' -c lsm.pending_worker=${startup_worker:-off}" start >/dev/null
+}
+page_version() {
+    od -An -t u4 -j 28 -N 4 "$1/$relpath" | tr -d '[:space:]'
+}
+check_rows() {
+    test "$(sql -c "SELECT count(*) FROM ((TABLE async_rows EXCEPT ALL TABLE heap_rows)
+        UNION ALL (TABLE heap_rows EXCEPT ALL TABLE async_rows)) diff")" = 0
+    PGOPTIONS='-c enable_seqscan=off -c enable_bitmapscan=off' sql -c         'SELECT id, ctid FROM async_rows WHERE tag=7 ORDER BY id' | diff "$scratch/tids" -
+}
+mkdir "$scratch/archive"
+initdb --no-sync --wal-segsize=1 --data-checksums --locale=C -A trust >/dev/null
+cat >>"$PGDATA/postgresql.conf" <<CONFIG
+archive_mode = on
+archive_command = 'cp %p $scratch/archive/%f'
+min_wal_size = '2MB'
+max_wal_size = '8MB'
+autovacuum = off
+CONFIG
+start
+sql -c 'CREATE TABLE async_rows (id int PRIMARY KEY, tag int, name text) USING lsm'     -c 'CREATE INDEX async_rows_tag ON async_rows(tag)'     -c 'CREATE TABLE heap_rows (LIKE async_rows INCLUDING ALL) USING heap'     -c "INSERT INTO heap_rows SELECT i, i%13, repeat(md5(i::text),16) FROM generate_series(1,400) i"
+sql -c 'COPY heap_rows TO STDOUT' |
+    PGOPTIONS='-c lsm.async_runs=on' sql -c 'COPY async_rows FROM STDIN'
+sql -c 'INSERT INTO async_rows VALUES (900,7,repeat(md5(900::text),16))'     -c 'INSERT INTO heap_rows VALUES (900,7,repeat(md5(900::text),16))'
+for table in async_rows heap_rows; do
+    PGOPTIONS='-c lsm.async_runs=on' sql -c "BEGIN;
+        SAVEPOINT s; INSERT INTO $table VALUES (901,7,'savepoint'); ROLLBACK TO s;
+        UPDATE $table SET tag=7, name='updated' WHERE id=300;
+        DELETE FROM $table WHERE id=301;
+        INSERT INTO $table VALUES (902,7,'speculative') ON CONFLICT (id) DO NOTHING;
+        INSERT INTO $table VALUES (902,7,'conflict') ON CONFLICT (id) DO NOTHING;
+        COMMIT" -c "BEGIN; INSERT INTO $table VALUES (903,7,'rollback'); ROLLBACK"
+done
+before_size=$(sql -c "SELECT pg_relation_size('async_rows')")
+PGOPTIONS='-c lsm.async_runs=on' sql -c "INSERT INTO async_rows VALUES (904,7,repeat('x',8050))"
+sql -c "INSERT INTO heap_rows VALUES (904,7,repeat('x',8050))"
+test "$(sql -c "SELECT pg_relation_size('async_rows') - $before_size")" = \
+    "$(sql -c "SELECT 2 * current_setting('block_size')::int")"
+PGOPTIONS='-c enable_seqscan=off -c enable_bitmapscan=off' sql -c     'SELECT id, ctid FROM async_rows WHERE tag=7 ORDER BY id' >"$scratch/tids"
+check_rows
+relpath=$(sql -c "SELECT pg_relation_filepath('async_rows')")
+pg_ctl -w -m immediate stop >/dev/null
+start
+check_rows
+
+segment=$(sql -c 'SELECT pg_walfile_name(pg_current_wal_insert_lsn())')
+sql -c CHECKPOINT
+for attempt in {1..40}; do
+    sql -c 'CREATE TABLE padding AS SELECT i, repeat(md5(i::text),20)
+                 FROM generate_series(1,3000) i' -c 'DROP TABLE padding'         -c 'SELECT pg_switch_wal()' -c CHECKPOINT >/dev/null
+    if [ ! -f "$PGDATA/pg_wal/$segment" ]; then break; fi
+done
+test ! -f "$PGDATA/pg_wal/$segment"
+test "$(page_version "$PGDATA")" = 2
+pg_basebackup -D "$scratch/backup" -X stream --checkpoint=fast
+cp -a "$scratch/backup" "$scratch/before"
+cp -a "$scratch/backup" "$scratch/after"
+pg_ctl -D "$scratch/backup" -w -l "$scratch/backup.log"     -o "-k $PGHOST -p 55478 -c archive_mode=off -c listen_addresses=''" start >/dev/null
+PGPORT=55478 check_rows
+
+sql -c "SELECT pg_create_restore_point('before_materialize')"
+sql -c 'VACUUM (VERBOSE, ANALYZE) async_rows' >"$scratch/vacuum.log" 2>&1
+grep -q 'materialized .* staged LSM pages' "$scratch/vacuum.log"
+sql -c "SELECT pg_create_restore_point('after_materialize')"
+archive_segment=$(sql -c 'SELECT pg_walfile_name(pg_current_wal_insert_lsn())')
+sql -c 'SELECT pg_switch_wal()' -c CHECKPOINT
+test "$(page_version "$PGDATA")" = 3
+for attempt in {1..240}; do
+    if [ -f "$PGDATA/pg_wal/archive_status/$archive_segment.done" ]; then break; fi
+    sleep .05
+done
+test -f "$scratch/archive/$archive_segment"
+
+restore() {
+    local variant=$1 port=$2 version=$3 dir="$scratch/$1"
+    cat >>"$dir/postgresql.auto.conf" <<CONFIG
+restore_command = 'cp $scratch/archive/%f %p'
+recovery_target_name = '${variant}_materialize'
+recovery_target_action = 'promote'
+archive_mode = off
+hot_standby = off
+CONFIG
+    touch "$dir/recovery.signal"
+    pg_ctl -D "$dir" -w -l "$scratch/$variant.log"         -o "-k $PGHOST -p $port -c listen_addresses=''" start >/dev/null
+    for attempt in {1..240}; do
+        if [ "$(PGPORT=$port sql -c 'SELECT pg_is_in_recovery()' 2>/dev/null)" = f ]; then break; fi
+        sleep .05
+    done
+    PGPORT=$port check_rows
+    PGPORT=$port sql -c CHECKPOINT
+    test "$(page_version "$dir")" = "$version"
+}
+restore before 55479 2
+restore after 55480 3
+check_rows
+
+if pg_config --configure | grep -q -- '--enable-injection-points'; then
+    sql -c 'CREATE EXTENSION injection_points'         -c 'CREATE TABLE interrupted_rows (id int PRIMARY KEY) USING lsm'         -c "SELECT injection_points_attach('lsm-materialize-after-wal', 'wait')"
+    PGOPTIONS='-c lsm.async_runs=on -c lsm.pending_worker=on'         sql -c 'INSERT INTO interrupted_rows VALUES (1)'
+    for attempt in {1..240}; do
+        if [ "$(sql -c "SELECT EXISTS (SELECT FROM pg_stat_activity
+            WHERE wait_event='lsm-materialize-after-wal')")" = t ]; then break; fi
+        sleep .025
+    done
+    test "$attempt" -lt 240
+    test "$(PGOPTIONS='-c enable_seqscan=off' sql -c 'SELECT id FROM interrupted_rows WHERE id=1')" = 1
+    sql -c "SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity
+        WHERE wait_event='lsm-materialize-after-wal'" | grep -qx t
+    sql -c "SELECT injection_points_detach('lsm-materialize-after-wal')" -c CHECKPOINT
+    pg_ctl -w -m immediate stop >/dev/null
+    start
+    test "$(PGOPTIONS='-c enable_seqscan=off' sql -c 'SELECT id FROM interrupted_rows WHERE id=1')" = 1
+    relpath_worker=$(sql -c "SELECT pg_relation_filepath('interrupted_rows')")
+    test "$(relpath=$relpath_worker page_version "$PGDATA")" = 3
+
+    sql -c 'CREATE TABLE retained_staging (id int PRIMARY KEY) USING lsm' \
+        -c "SELECT injection_points_attach('lsm-materialize-before-wal', 'wait')"
+    PGOPTIONS='-c lsm.async_runs=on -c lsm.pending_worker=on' \
+        sql -c 'INSERT INTO retained_staging VALUES (2)'
+    for attempt in {1..240}; do
+        if [ "$(sql -c "SELECT EXISTS (SELECT FROM pg_stat_activity
+            WHERE wait_event='lsm-materialize-before-wal')")" = t ]; then break; fi
+        sleep .025
+    done
+    test "$attempt" -lt 240
+    pg_ctl -w -m immediate stop >/dev/null
+    start
+    relpath_retained=$(sql -c "SELECT pg_relation_filepath('retained_staging')")
+    test "$(PGOPTIONS='-c enable_seqscan=off' sql -c 'SELECT id FROM retained_staging WHERE id=2')" = 2
+    sql -c CHECKPOINT
+    test "$(relpath=$relpath_retained page_version "$PGDATA")" = 2
+    pg_ctl -w -m immediate stop >/dev/null
+    startup_worker=on
+    start
+    for attempt in {1..240}; do
+        if [ "$(relpath=$relpath_retained page_version "$PGDATA")" = 3 ]; then break; fi
+        sql -c CHECKPOINT >/dev/null
+        sleep .05
+    done
+    test "$(relpath=$relpath_retained page_version "$PGDATA")" = 3
+    test "$(PGOPTIONS='-c enable_seqscan=off' sql -c 'SELECT id FROM retained_staging WHERE id=2')" = 2
+fi
+test "$(sql -c "SELECT lsm_compact('async_rows')")" -gt 0
+check_rows
+echo 'Durable staged tuples preserved native index TIDs, MVCC, crash and worker recovery, backup and PITR'

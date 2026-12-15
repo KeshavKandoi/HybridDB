@@ -323,14 +323,16 @@ lsm_scan_getnextslot(TableScanDesc descriptor, ScanDirection direction,
 		CHECK_FOR_INTERRUPTS();
 		if (scan->record == scan->view.count)
 		{
+			uint32		size;
+
 			if (scan->block == scan->run.nblocks)
 			{
 				if (!LsmRunNextLive(rel, scan->limit, &scan->next, &scan->run, NULL))
 					return false;
 				scan->block = 0;
 			}
-			LsmRunReadBlock(rel, &scan->run, scan->block++, scan->bytes);
-			if (!LsmBlockOpen(&scan->view, scan->bytes, sizeof(scan->bytes)))
+			size = LsmRunReadBlock(rel, &scan->run, scan->block++, scan->bytes);
+			if (!LsmBlockOpen(&scan->view, scan->bytes, size))
 				elog(ERROR, "invalid LSM table data block");
 			scan->record = 0;
 			if (scan->view.count == 0)
@@ -432,7 +434,7 @@ lsm_insert_versions(Relation rel, TupleTableSlot **slots, int nslots,
 		 * supplies the configured durability for both rows and indexes.
 		 */
 		LsmStageRelease(stage);
-		if (lsm_pending_runs && lsm_pending_worker)
+		if ((lsm_async_runs || lsm_pending_runs) && lsm_pending_worker)
 			LsmStageLaunchPendingWorker();
 		CHECK_FOR_INTERRUPTS();
 	}
@@ -639,8 +641,9 @@ lsm_find_record(Relation rel, ItemPointer tid, LsmLookup *lookup, uint64 *key,
 
 	if (lookup->block != block)
 	{
-		LsmRunReadBlock(rel, run, block, lookup->bytes);
-		if (!LsmBlockOpen(&lookup->view, lookup->bytes, LSM_RUN_BLOCK_BYTES))
+		uint32		size = LsmRunReadBlock(rel, run, block, lookup->bytes);
+
+		if (!LsmBlockOpen(&lookup->view, lookup->bytes, size))
 			elog(ERROR, "invalid LSM table data block");
 		lookup->block = block;
 		data_reads = 1;
@@ -831,7 +834,7 @@ lsm_tuple_complete_speculative(Relation rel,
 		record.version = LSM_CANCELED_TUPLE_VERSION;
 	memcpy((char *) data, &record, sizeof(record));
 	memcpy((char *) data + sizeof(record), &header, SizeofHeapTupleHeader);
-	LsmBlockRefreshChecksum(lookup.bytes, sizeof(lookup.bytes));
+	LsmBlockRefreshChecksum(lookup.bytes, lookup.view.size);
 	LsmRunRewriteBlock(rel, &lookup.run, lookup.block, lookup.bytes);
 	LsmStageRelease(stage);
 	INJECTION_POINT("lsm-after-speculative-completion");
@@ -1034,7 +1037,7 @@ lsm_mark_version(Relation rel, ItemPointer tid, ItemPointer successor,
 		record.version = LSM_MUTATED_TUPLE_VERSION;
 	memcpy((char *) data, &record, sizeof(record));
 	memcpy((char *) data + sizeof(record), &header, SizeofHeapTupleHeader);
-	LsmBlockRefreshChecksum(lookup->bytes, sizeof(lookup->bytes));
+	LsmBlockRefreshChecksum(lookup->bytes, lookup->view.size);
 	LsmRunRewriteBlock(rel, &lookup->run, lookup->block, lookup->bytes);
 	LsmStageRelease(stage);
 	INJECTION_POINT("lsm-after-version-mark");
@@ -1315,6 +1318,7 @@ lsm_relation_vacuum(Relation rel, struct VacuumParams *params,
 	bool		verbose = (params->options & VACOPT_VERBOSE) != 0;
 
 	int			sealed = 0;
+	int			materialized = 0;
 	bool		pending;
 
 	if (wal_level != WAL_LEVEL_REPLICA)
@@ -1344,10 +1348,18 @@ lsm_relation_vacuum(Relation rel, struct VacuumParams *params,
 	while (LsmRunNextLive(rel, limit, &next, &run, &pending))
 	{
 		/* Existing autovacuum scheduling also seals a bounded pending prefix. */
-		if (pending && sealed < 64 && LsmRunTrySealPending(rel, run.manifest))
+		if (materialized + sealed < 64)
 		{
-			sealed++;
-			rewrote = true;
+			if (LsmRunIsInline(&run) && LsmRunTryMaterialize(rel, run.manifest))
+			{
+				materialized++;
+				rewrote = true;
+			}
+			else if (pending && LsmRunTrySealPending(rel, run.manifest))
+			{
+				sealed++;
+				rewrote = true;
+			}
 		}
 
 		for (uint32 block = 0; block < run.nblocks; block++)
@@ -1357,12 +1369,14 @@ lsm_relation_vacuum(Relation rel, struct VacuumParams *params,
 			LsmBlockView view;
 			LsmBlockBuilder builder;
 			bool		changed = false;
+			uint32		size;
 
 			CHECK_FOR_INTERRUPTS();
-			LsmRunReadBlock(rel, &run, block, bytes);
-			if (!LsmBlockOpen(&view, bytes, sizeof(bytes)))
+			size = LsmRunReadBlock(rel, &run, block, bytes);
+
+			if (!LsmBlockOpen(&view, bytes, size))
 				elog(ERROR, "invalid LSM table data block");
-			LsmBlockBegin(&builder, rewrite, sizeof(rewrite));
+			LsmBlockBegin(&builder, rewrite, size);
 			for (uint32 i = 0; i < view.count; i++)
 			{
 				LsmTupleRecord record;
@@ -1439,6 +1453,8 @@ lsm_relation_vacuum(Relation rel, struct VacuumParams *params,
 		lsm_vacuum_indexes(&tids, indexes, live, bstrategy, verbose);
 	if (verbose && sealed > 0)
 		ereport(INFO, (errmsg("sealed %d pending LSM batches", sealed)));
+	if (verbose && materialized > 0)
+		ereport(INFO, (errmsg("materialized %d staged LSM pages", materialized)));
 	if (verbose)
 	{
 		INSTR_TIME_SET_CURRENT(finished);
@@ -1468,6 +1484,7 @@ lsm_scan_analyze_next_block(TableScanDesc descriptor, ReadStream *stream)
 	LsmScan    *scan = (LsmScan *) descriptor;
 	Buffer		buffer = read_stream_next_buffer(stream, NULL);
 	const LsmDirectory *directory = LsmDirectoryGet(descriptor->rs_rd);
+	uint32		size;
 
 	if (!BufferIsValid(buffer))
 		return false;
@@ -1484,8 +1501,8 @@ lsm_scan_analyze_next_block(TableScanDesc descriptor, ReadStream *stream)
 			return true;
 		}
 	}
-	if (LsmRunSampleBuffer(descriptor->rs_rd, buffer, scan->bytes) &&
-		!LsmBlockOpen(&scan->view, scan->bytes, sizeof(scan->bytes)))
+	size = LsmRunSampleBuffer(descriptor->rs_rd, buffer, scan->bytes);
+	if (size && !LsmBlockOpen(&scan->view, scan->bytes, size))
 		elog(ERROR, "invalid LSM table data block");
 	return true;
 }
@@ -1560,8 +1577,8 @@ lsm_index_build_range_scan(Relation table_rel, Relation index_rel,
 		ResetExprContext(econtext);
 		if (progress && ((LsmScan *) scan)->record == 1)
 			pgstat_progress_update_param(PROGRESS_SCAN_BLOCKS_DONE,
-										 ((LsmScan *) scan)->run.manifest +
-										 ((LsmScan *) scan)->block - 1);
+										 LsmRunDataBlock(&((LsmScan *) scan)->run,
+														 ((LsmScan *) scan)->block - 1));
 		if (tuple_is_alive)
 			live++;
 		if (predicate && !ExecQual(predicate, econtext))
@@ -1681,10 +1698,12 @@ lsm_compact_copy(Relation oldrel, Relation newrel)
 		{
 			char		bytes[LSM_RUN_BLOCK_BYTES];
 			LsmBlockView view;
+			uint32		size;
 
 			CHECK_FOR_INTERRUPTS();
-			LsmRunReadBlock(oldrel, &run, block, bytes);
-			if (!LsmBlockOpen(&view, bytes, sizeof(bytes)))
+			size = LsmRunReadBlock(oldrel, &run, block, bytes);
+
+			if (!LsmBlockOpen(&view, bytes, size))
 				elog(ERROR, "invalid LSM data block during compaction");
 
 			for (uint32 i = 0; i < view.count; i++)

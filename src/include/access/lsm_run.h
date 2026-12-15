@@ -15,6 +15,7 @@
 
 #define LSM_RUN_MAGIC 0x4C534D52U
 #define LSM_RUN_MAX_BLOCKS 3
+#define LSM_RUN_INLINE_MARKER PG_UINT64_MAX
 #define LSM_RUN_BLOCK_BYTES (BLCKSZ - MAXALIGN(SizeOfPageHeaderData) - 24)
 
 typedef struct LsmRunFence
@@ -29,6 +30,25 @@ typedef struct LsmRun
 	uint32		nblocks;
 	LsmRunFence fences[LSM_RUN_MAX_BLOCKS];
 } LsmRun;
+
+/* A single-page run marks an otherwise unused fence. */
+static inline bool
+LsmRunIsInline(const LsmRun *run)
+{
+	return run->nblocks == 1 && run->fences[1].first == LSM_RUN_INLINE_MARKER;
+}
+
+static inline BlockNumber
+LsmRunDataBlock(const LsmRun *run, uint32 ordinal)
+{
+	return run->manifest + ordinal + (LsmRunIsInline(run) ? 0 : 1);
+}
+
+extern const LsmMemTableEntry *LsmRunAppendStaged(Relation rel,
+												const LsmMemTable *table,
+												const LsmMemTableEntry *entry,
+												BlockNumber *block);
+extern bool LsmRunTryMaterialize(Relation rel, BlockNumber block);
 
 /*
  * The caller must hold a relation lock that prevents truncation/replacement.
@@ -56,9 +76,9 @@ extern bool LsmRunNext(Relation rel, BlockNumber limit, BlockNumber *next,
 					  LsmRun *run);
 extern bool LsmRunNextLive(Relation rel, BlockNumber limit, BlockNumber *next,
 						  LsmRun *run, bool *pending);
-extern void LsmRunReadBlock(Relation rel, const LsmRun *run, uint32 ordinal,
+extern uint32 LsmRunReadBlock(Relation rel, const LsmRun *run, uint32 ordinal,
 						   char *bytes);
-extern bool LsmRunSampleBuffer(Relation rel, Buffer buffer, char *bytes);
+extern uint32 LsmRunSampleBuffer(Relation rel, Buffer buffer, char *bytes);
 extern void LsmRunRewriteBlock(Relation rel, const LsmRun *run,
 							  uint32 ordinal, const char *bytes);
 /* Returns the candidate data block or run->nblocks for a key in a gap. */

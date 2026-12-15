@@ -23,6 +23,8 @@
 #include "utils/injection_point.h"
 
 #define LSM_RUN_VERSION 1
+#define LSM_RUN_STAGED_VERSION 2
+#define LSM_RUN_INLINE_VERSION 3
 #define LSM_RUN_PENDING 1
 #define LSM_RUN_SEALED 2
 
@@ -43,6 +45,18 @@ typedef struct LsmRunManifest
 	LsmRunFence fences[LSM_RUN_MAX_BLOCKS];
 } LsmRunManifest;
 
+typedef struct LsmInlineRun
+{
+	LsmRunFence fence;
+	uint32		count;
+	uint32		used;
+} LsmInlineRun;
+
+#define LSM_INLINE_BYTES (LSM_RUN_BLOCK_BYTES - sizeof(LsmInlineRun))
+/* Staged payload entries contain a key, length, and serialized tuple. */
+#define LSM_STAGED_OVERHEAD (sizeof(uint64) + sizeof(uint32))
+#define LSM_STAGED_CAPACITY (LSM_INLINE_BYTES - LSM_BLOCK_HEADER_BYTES)
+
 StaticAssertDecl(sizeof(LsmRunPageHeader) == 24, "unexpected run header size");
 StaticAssertDecl(LSM_RUN_MAX_BLOCKS + 1 <= MAX_GENERIC_XLOG_PAGES,
 				 "an LSM run must fit in a single WAL record");
@@ -53,6 +67,13 @@ lsm_run_header(Page page)
 	return (LsmRunPageHeader *) PageGetContents(page);
 }
 
+static bool
+lsm_run_is_inline(const LsmRunPageHeader *header)
+{
+	return header->version == LSM_RUN_STAGED_VERSION ||
+		header->version == LSM_RUN_INLINE_VERSION;
+}
+
 static pg_crc32c
 lsm_run_crc(const LsmRunPageHeader *header)
 {
@@ -60,7 +81,14 @@ lsm_run_crc(const LsmRunPageHeader *header)
 
 	INIT_CRC32C(crc);
 	COMP_CRC32C(crc, header, offsetof(LsmRunPageHeader, crc));
-	COMP_CRC32C(crc, header + 1, LSM_RUN_BLOCK_BYTES);
+	if (header->version == LSM_RUN_STAGED_VERSION)
+	{
+		const LsmInlineRun *inline_run = (const LsmInlineRun *) (header + 1);
+
+		COMP_CRC32C(crc, inline_run, sizeof(*inline_run) + inline_run->used);
+	}
+	else
+		COMP_CRC32C(crc, header + 1, LSM_RUN_BLOCK_BYTES);
 	FIN_CRC32C(crc);
 	return crc;
 }
@@ -103,16 +131,188 @@ lsm_run_check_page(Relation rel, Buffer buffer, BlockNumber manifest,
 	Page		page = BufferGetPage(buffer);
 	const LsmRunPageHeader *header = lsm_run_header(page);
 
-	if (((PageHeader) page)->pd_lower != BLCKSZ ||
-		((PageHeader) page)->pd_upper != BLCKSZ ||
-		((PageHeader) page)->pd_special != BLCKSZ ||
-		header->magic != LSM_RUN_MAGIC || header->version != LSM_RUN_VERSION ||
+	Size		lower = BLCKSZ;
+
+	if (header->magic != LSM_RUN_MAGIC ||
+		(header->version != LSM_RUN_VERSION && !lsm_run_is_inline(header)) ||
+		(lsm_run_is_inline(header) && ordinal != 0) ||
 		header->relid != RelationGetRelid(rel) ||
-		header->manifest != manifest || header->ordinal != ordinal ||
-		!EQ_CRC32C(header->crc, lsm_run_crc(header)))
+		header->manifest != manifest || header->ordinal != ordinal)
 		lsm_run_corrupt(rel, BufferGetBlockNumber(buffer));
 
+	if (header->version == LSM_RUN_STAGED_VERSION)
+	{
+		const LsmInlineRun *inline_run = (const LsmInlineRun *) (header + 1);
+
+		if (inline_run->used > LSM_STAGED_CAPACITY || inline_run->count == 0 ||
+			inline_run->count > inline_run->used / LSM_STAGED_OVERHEAD)
+			lsm_run_corrupt(rel, BufferGetBlockNumber(buffer));
+		lower = MAXALIGN(SizeOfPageHeaderData) + sizeof(*header) +
+			sizeof(*inline_run) + inline_run->used;
+	}
+
+	if (((PageHeader) page)->pd_lower != lower ||
+		((PageHeader) page)->pd_upper != BLCKSZ ||
+		((PageHeader) page)->pd_special != BLCKSZ ||
+		!EQ_CRC32C(header->crc, lsm_run_crc(header)))
+		lsm_run_corrupt(rel, BufferGetBlockNumber(buffer));
 	return header;
+}
+
+/* A staging page owns a fixed TID interval and can be replaced in place. */
+const LsmMemTableEntry *
+LsmRunAppendStaged(Relation rel, const LsmMemTable *table,
+				   const LsmMemTableEntry *entry, BlockNumber *block)
+{
+	GenericXLogState *state;
+	Buffer		buffer;
+	Page		page;
+	LsmRunPageHeader *header;
+	LsmInlineRun *inline_run;
+	char	   *cursor;
+	uint64		key;
+	uint32		len;
+	const void *data;
+
+	data = LsmMemTableEntryData(entry, &key, &len);
+	if (len > LSM_STAGED_CAPACITY - LSM_STAGED_OVERHEAD)
+		return entry;
+	if (!RelationIsPermanent(rel))
+		elog(ERROR, "LSM staging requires a permanent relation");
+
+	GetCurrentTransactionId();
+	buffer = ExtendBufferedRel(BMR_REL(rel), MAIN_FORKNUM, NULL, EB_LOCK_FIRST);
+	state = GenericXLogStart(rel);
+	page = GenericXLogRegisterBuffer(state, buffer, GENERIC_XLOG_FULL_IMAGE);
+	PageInit(page, BLCKSZ, 0);
+	*block = BufferGetBlockNumber(buffer);
+	header = lsm_run_header(page);
+	header->magic = LSM_RUN_MAGIC;
+	header->version = LSM_RUN_STAGED_VERSION;
+	header->relid = RelationGetRelid(rel);
+	header->manifest = *block;
+	inline_run = (LsmInlineRun *) (header + 1);
+	inline_run->fence.first = key;
+	cursor = (char *) (inline_run + 1);
+
+	for (;;)
+	{
+		if (len + LSM_STAGED_OVERHEAD > LSM_STAGED_CAPACITY - inline_run->used)
+			break;
+		memcpy(cursor, &key, sizeof(key));
+		memcpy(cursor + sizeof(key), &len, sizeof(len));
+		memcpy(cursor + LSM_STAGED_OVERHEAD, data, len);
+		cursor += LSM_STAGED_OVERHEAD + len;
+		inline_run->used += LSM_STAGED_OVERHEAD + len;
+		inline_run->count++;
+		inline_run->fence.last = key;
+		entry = LsmMemTableNext(table, entry);
+		if (!entry)
+			break;
+		data = LsmMemTableEntryData(entry, &key, &len);
+	}
+	((PageHeader) page)->pd_lower = cursor - (char *) page;
+	header->crc = lsm_run_crc(header);
+	GenericXLogFinish(state);
+	UnlockReleaseBuffer(buffer);
+	INJECTION_POINT("lsm-staged-after-wal");
+	return entry;
+}
+
+static void
+lsm_run_pack_staging(Relation rel, BlockNumber block,
+					 const LsmInlineRun *inline_run, char *bytes)
+{
+	LsmBlockBuilder builder;
+	const char *cursor = (const char *) (inline_run + 1);
+	uint32		remaining = inline_run->used;
+
+	LsmBlockBegin(&builder, bytes, LSM_INLINE_BYTES);
+	for (uint32 i = 0; i < inline_run->count; i++)
+	{
+		uint64		key;
+		uint32		len;
+
+		if (remaining < LSM_STAGED_OVERHEAD)
+			lsm_run_corrupt(rel, block);
+		memcpy(&key, cursor, sizeof(key));
+		memcpy(&len, cursor + sizeof(key), sizeof(len));
+		remaining -= LSM_STAGED_OVERHEAD;
+		if (len > remaining ||
+			(i == 0 && key != inline_run->fence.first) ||
+			(i == inline_run->count - 1 && key != inline_run->fence.last) ||
+			LsmBlockAppend(&builder, key, cursor + LSM_STAGED_OVERHEAD, len) != LSM_BLOCK_APPENDED)
+			lsm_run_corrupt(rel, block);
+		cursor += LSM_STAGED_OVERHEAD + len;
+		remaining -= len;
+	}
+	if (remaining != 0)
+		lsm_run_corrupt(rel, block);
+	LsmBlockSeal(&builder);
+}
+
+static void
+lsm_run_store_inline(Page page, const char *bytes)
+{
+	LsmRunPageHeader *header = lsm_run_header(page);
+	LsmInlineRun *inline_run = (LsmInlineRun *) (header + 1);
+
+	((PageHeader) page)->pd_lower = BLCKSZ;
+	header->version = LSM_RUN_INLINE_VERSION;
+	inline_run->count = 0;
+	inline_run->used = 0;
+	memcpy(inline_run + 1, bytes, LSM_INLINE_BYTES);
+	header->crc = lsm_run_crc(header);
+}
+
+bool
+LsmRunTryMaterialize(Relation rel, BlockNumber block)
+{
+	Buffer		buffer;
+	const LsmRunPageHeader *header;
+	const LsmInlineRun *inline_run;
+	GenericXLogState *state;
+	union
+	{
+		LsmInlineRun align;
+		char		bytes[LSM_RUN_BLOCK_BYTES];
+	} staging;
+	char		bytes[LSM_INLINE_BYTES];
+
+	if (block >= RelationGetNumberOfBlocks(rel))
+		return false;
+	buffer = ReadBuffer(rel, block);
+	LockBuffer(buffer, BUFFER_LOCK_SHARE);
+	header = lsm_run_header(BufferGetPage(buffer));
+	if (PageIsNew(BufferGetPage(buffer)) || header->magic != LSM_RUN_MAGIC ||
+		header->version != LSM_RUN_STAGED_VERSION)
+	{
+		UnlockReleaseBuffer(buffer);
+		return false;
+	}
+	header = lsm_run_check_page(rel, buffer, block, 0);
+	inline_run = (const LsmInlineRun *) (header + 1);
+	memcpy(staging.bytes, inline_run, sizeof(*inline_run) + inline_run->used);
+	LockBuffer(buffer, BUFFER_LOCK_UNLOCK);
+
+	lsm_run_pack_staging(rel, block, &staging.align, bytes);
+	GetCurrentTransactionId();
+
+	/* Changes to a staging page always promote it to the packed format. */
+	LockBuffer(buffer, BUFFER_LOCK_EXCLUSIVE);
+	header = lsm_run_check_page(rel, buffer, block, 0);
+	if (header->version != LSM_RUN_STAGED_VERSION)
+	{
+		UnlockReleaseBuffer(buffer);
+		return false;
+	}
+	state = GenericXLogStart(rel);
+	lsm_run_store_inline(GenericXLogRegisterBuffer(state, buffer, GENERIC_XLOG_FULL_IMAGE), bytes);
+	INJECTION_POINT("lsm-materialize-before-wal");
+	GenericXLogFinish(state);
+	UnlockReleaseBuffer(buffer);
+	INJECTION_POINT("lsm-materialize-after-wal");
+	return true;
 }
 
 BlockNumber
@@ -218,6 +418,11 @@ LsmRunTrySealPending(Relation rel, BlockNumber block)
 		return false;
 	}
 	header = (LsmRunPageHeader *) lsm_run_check_page(rel, buffer, block, 0);
+	if (lsm_run_is_inline(header))
+	{
+		UnlockReleaseBuffer(buffer);
+		return false;
+	}
 	manifest = (LsmRunManifest *) (header + 1);
 	if (manifest->state != LSM_RUN_PENDING)
 	{
@@ -270,6 +475,24 @@ lsm_run_next(Relation rel, BlockNumber limit, BlockNumber *next, LsmRun *run,
 		}
 
 		header = lsm_run_check_page(rel, buffer, block, 0);
+		if (lsm_run_is_inline(header))
+		{
+			const LsmInlineRun *inline_run = (const LsmInlineRun *) (header + 1);
+
+			if (inline_run->fence.first == 0 ||
+				inline_run->fence.first > inline_run->fence.last ||
+				inline_run->fence.last == LSM_RUN_INLINE_MARKER)
+				lsm_run_corrupt(rel, block);
+			*run = (LsmRun) {0};
+			run->manifest = block;
+			run->nblocks = 1;
+			run->fences[0] = inline_run->fence;
+			run->fences[1].first = LSM_RUN_INLINE_MARKER;
+			if (pending != NULL)
+				*pending = false;
+			UnlockReleaseBuffer(buffer);
+			return true;
+		}
 		manifest = (const LsmRunManifest *) (header + 1);
 
 		if (manifest->nblocks == 0 || manifest->nblocks > LSM_RUN_MAX_BLOCKS ||
@@ -324,18 +547,39 @@ LsmRunNextLive(Relation rel, BlockNumber limit, BlockNumber *next, LsmRun *run,
 	return lsm_run_next(rel, limit, next, run, pending);
 }
 
-void
+static uint32
+lsm_run_read_payload(Relation rel, Buffer buffer, const LsmRunPageHeader *header,
+					 char *bytes)
+{
+	if (lsm_run_is_inline(header))
+	{
+		const LsmInlineRun *inline_run = (const LsmInlineRun *) (header + 1);
+
+		if (header->version == LSM_RUN_STAGED_VERSION)
+			lsm_run_pack_staging(rel, BufferGetBlockNumber(buffer), inline_run, bytes);
+		else
+			memcpy(bytes, inline_run + 1, LSM_INLINE_BYTES);
+		return LSM_INLINE_BYTES;
+	}
+	memcpy(bytes, header + 1, LSM_RUN_BLOCK_BYTES);
+	return LSM_RUN_BLOCK_BYTES;
+}
+
+uint32
 LsmRunReadBlock(Relation rel, const LsmRun *run, uint32 ordinal, char *bytes)
 {
 	Buffer		buffer;
 	const LsmRunPageHeader *header;
+	uint32		size;
 
 	Assert(ordinal < run->nblocks);
-	buffer = ReadBuffer(rel, run->manifest + ordinal + 1);
+	buffer = ReadBuffer(rel, LsmRunDataBlock(run, ordinal));
 	LockBuffer(buffer, BUFFER_LOCK_SHARE);
-	header = lsm_run_check_page(rel, buffer, run->manifest, ordinal + 1);
-	memcpy(bytes, header + 1, LSM_RUN_BLOCK_BYTES);
+	header = lsm_run_check_page(rel, buffer, run->manifest,
+								LsmRunIsInline(run) ? 0 : ordinal + 1);
+	size = lsm_run_read_payload(rel, buffer, header, bytes);
 	UnlockReleaseBuffer(buffer);
+	return size;
 }
 
 uint32
@@ -415,7 +659,7 @@ LsmRunAppendTail(Relation rel, const LsmRun *run, const LsmMemTable *table,
 	uint32		ordinal;
 	uint64		last;
 
-	if (run->nblocks == 0)
+	if (run->nblocks == 0 || LsmRunIsInline(run))
 		return entry;
 	ordinal = run->nblocks;
 	last = run->fences[ordinal - 1].last;
@@ -556,12 +800,12 @@ LsmRunFind(Relation rel, uint64 key, LsmRun *run, LsmRunLookupStats *stats,
 }
 
 /* Inspect a pinned page returned by ANALYZE's physical block sampler. */
-bool
+uint32
 LsmRunSampleBuffer(Relation rel, Buffer buffer, char *bytes)
 {
 	BlockNumber block = BufferGetBlockNumber(buffer);
 	const LsmRunPageHeader *header;
-	bool		found = false;
+	uint32		size = 0;
 
 	LockBuffer(buffer, BUFFER_LOCK_SHARE);
 	if (!PageIsNew(BufferGetPage(buffer)))
@@ -571,14 +815,11 @@ LsmRunSampleBuffer(Relation rel, Buffer buffer, char *bytes)
 			lsm_run_corrupt(rel, block);
 		header = lsm_run_check_page(rel, buffer, block - header->ordinal,
 									header->ordinal);
-		if (header->ordinal != 0)
-		{
-			memcpy(bytes, header + 1, LSM_RUN_BLOCK_BYTES);
-			found = true;
-		}
+		if (header->ordinal != 0 || lsm_run_is_inline(header))
+			size = lsm_run_read_payload(rel, buffer, header, bytes);
 	}
 	UnlockReleaseBuffer(buffer);
-	return found;
+	return size;
 }
 
 /*
@@ -590,18 +831,26 @@ LsmRunRewriteBlock(Relation rel, const LsmRun *run, uint32 ordinal,
 				   const char *bytes)
 {
 	GenericXLogState *state = GenericXLogStart(rel);
-	Buffer		buffer = ReadBuffer(rel, run->manifest + ordinal + 1);
-	LsmRunPageHeader *image;
+	Buffer		buffer = ReadBuffer(rel, LsmRunDataBlock(run, ordinal));
+	bool		inline_run = LsmRunIsInline(run);
+	const LsmRunPageHeader *header;
+	Page		image;
 
 	LockBuffer(buffer, BUFFER_LOCK_EXCLUSIVE);
-	lsm_run_check_page(rel, buffer, run->manifest, ordinal + 1);
-	/*
-	 * Preserve the page header and let Generic WAL log changed bytes.
-	 * WAL still takes a full-page image when required after a checkpoint.
-	 */
-	image = lsm_run_header(GenericXLogRegisterBuffer(state, buffer, 0));
-	memcpy(image + 1, bytes, LSM_RUN_BLOCK_BYTES);
-	image->crc = lsm_run_crc(image);
+	header = lsm_run_check_page(rel, buffer, run->manifest,
+								inline_run ? 0 : ordinal + 1);
+	image = GenericXLogRegisterBuffer(state, buffer,
+									header->version == LSM_RUN_STAGED_VERSION ?
+									GENERIC_XLOG_FULL_IMAGE : 0);
+	if (inline_run)
+		lsm_run_store_inline(image, bytes);
+	else
+	{
+		LsmRunPageHeader *image_header = lsm_run_header(image);
+
+		memcpy(image_header + 1, bytes, LSM_RUN_BLOCK_BYTES);
+		image_header->crc = lsm_run_crc(image_header);
+	}
 	INJECTION_POINT("lsm-before-block-rewrite-wal");
 	GenericXLogFinish(state);
 	UnlockReleaseBuffer(buffer);

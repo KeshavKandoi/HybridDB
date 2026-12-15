@@ -20,7 +20,7 @@ HYBRIDDB_ASSERTIONS=1 hybriddb/scripts/build modified
 docker run --rm --network none --platform linux/arm64 --cpus 4 --memory 4g \
   --shm-size 512m -v "$PWD:/repo:ro" hybriddb-modified:assert bash -ec '
     make -s -C src/test/modules/injection_points install
-    for test in test-storage test-lsm-pending-worker test-lsm-pending test-rewrite-backup test-rewrite-outcome test-rewrite-pitr test-lsm-upsert test-lsm-merge test-lsm-bloom test-lsm-shared-tail test-run-recovery test-lsm-sql test-lsm-btree test-lsm-tail test-lsm-generation test-lsm-crud; do
+    for test in test-storage test-lsm-async test-lsm-pending-worker test-lsm-pending test-rewrite-backup test-rewrite-outcome test-rewrite-pitr test-lsm-upsert test-lsm-merge test-lsm-bloom test-lsm-shared-tail test-run-recovery test-lsm-sql test-lsm-btree test-lsm-tail test-lsm-generation test-lsm-crud; do
         /repo/hybriddb/scripts/"$test"
     done
     make -s -j4 check-world
@@ -369,6 +369,54 @@ The clean compatible build passed all 15 HybridDB scripts, PostgreSQL
 assertions. Use the assertion validation command above to reproduce
 the suite. No performance benchmark was run.
 
+### Durable asynchronous run materialization
+
+`lsm.async_runs=on` opts inserts into compact staging pages. Each
+page belongs to the relation's MAIN fork and stores an immutable
+interval of logical TIDs with their serialized MVCC records. Foreground
+insertion WAL-logs the raw records, without constructing a sorted data
+block. The staging page has a standard WAL hole after the last record
+and needs no separate manifest page. The normal path remains the
+default. Records too large for the inline format use the normal path.
+
+Point lookups, sequential scans and ANALYZE resolve both physical
+representations using the same TID bounds. A read copies the record
+block while pinned and applies ordinary visibility rules. A mutation
+of unmaterialized records publishes its edited block in packed form.
+The worker copies immutable input while pinned, packs outside the
+shard writer lock, and atomically replaces the same page with a WAL
+image. It rechecks the page version before publication, so a concurrent
+mutation or prior materializer wins without losing changes. Readers
+can use their copied bytes across the switch. The locator and logical
+TIDs stay fixed, and no independent extent or staging file requires
+reclamation.
+
+With `lsm.pending_worker` enabled, the existing bounded dispatch queue
+accepts materialization hints. A saturated queue routes new work to
+the synchronous path. A racing enqueue failure materializes inline.
+The startup launcher rediscovers staged pages from the live relation,
+including the final staging page. VACUUM can materialize a bounded
+batch when the launcher is disabled. The raw page format remains
+readable across checkpoints with no retained WAL or shared queue state.
+Older binaries cannot read relations written with the opt-in format.
+
+This implementation freezes durable batches page by page. It still
+writes relation buffers and WAL in the foreground, and singleton
+inserts can allocate one staging page each. Adaptive sizing across
+relations, cross-transaction batch coalescing, and background
+compaction are separate remaining work.
+
+`test-lsm-async` verifies native index TIDs and heap-equivalent results
+before and after materialization, including savepoints and rollback.
+The recovery fixture covers committed staging WAL, WAL recycling,
+physical backup, PITR on each side of publication, worker termination
+and restart discovery. It also checks the synchronous fallback for a
+tuple too large for the staging page. The clean assertion build passed
+12 targeted HybridDB scripts, including ON CONFLICT, MERGE and CRUD
+with staged inserts enabled. PostgreSQL `check-world` passed 229 core
+SQL and 131 isolation tests. Upstream recovery TAP 013 and 021 passed
+28 assertions.
+
 ### Dedicated bounded pending-batch dispatch
 
 With `lsm.pending_runs` and the superuser-controlled
@@ -406,8 +454,9 @@ failed discovery is retried and a completed pass stays complete for the
 life of the postmaster. No work journal or WAL format change is needed
 for this recovery path.
 
-The worker seals manifests. Foreground code still packs data pages,
-emits WAL, and maintains native indexes. Run creation uses batched
+For `lsm.pending_runs`, the worker seals manifests. Foreground code
+packs data pages, emits WAL, and maintains native indexes. Conventional
+run creation uses batched
 buffered relation extension and retains the manifest publication lock
 until the data pages are ready. The change preserves the WAL format and
 the order in which redo restores data pages and then publishes the
@@ -502,8 +551,10 @@ one-million-user comparison remain open.
   sealing on overflow, database rotation, and retry without a triggering
   write when the launcher is enabled.
 - [x] Startup discovery and sealing of closed pending manifests after restart.
-- [ ] Independent active and frozen generations, durable asynchronous
-  buffering, native background flushing and adaptive backpressure.
+- [x] WAL-managed immutable staging pages, MVCC reads and mutations,
+  background materialization in place and synchronous queue backpressure.
+- [ ] Cross-transaction active generations, batch coalescing and adaptive
+  memory and backpressure policies.
 - [ ] Online and leveled compaction, reader-aware reclamation and extent
   reuse.
 - [ ] Durable pending secondary B-tree entries, sorted batch application
@@ -572,10 +623,10 @@ same Docker limits as the test command above.
   contain newer physical data. Validate real rewrite and ordinary heap
   locator reuse before changing allocator exclusion. Track or prune
   owner history only at a proven backup and replay horizon.
-- Asynchronous LSM. Separate active and frozen batches from the reusable
-  arenas in `lsm_stage.c`. Add ownership and pin lifetime to the persistent
-  publication path in `lsm_run.c` and `lsm_directory.c`. The current cache
-  cannot keep an unflushed committed row recoverable through a checkpoint.
+- Asynchronous LSM. The opt-in path now publishes durable immutable
+  staging pages with in-place conversion. Coalescing small writes across
+  transactions needs a mutable active-page protocol separate from the
+  frozen page that the worker can copy and safely replace.
 - Shared Bloom coverage receives native B-tree inserts. Integrating
   buffered secondary indexes requires publishing their pending keys
   before they become searchable and extending exact sampling to the
@@ -693,14 +744,13 @@ measurement. The reported runs used COPY in fresh clusters.
   transaction status has aged out or source identity cannot prove
   abandonment. Reclamation still requires durable locator-specific
   evidence. Physical locator reuse remains disabled.
-- `LsmStagePublish` still packs and WAL-logs data pages before returning
-  tuples to native index insertion. To defer materialization, add a
-  checkpointed compact record representation keyed by locator and logical
-  TID in `lsm_run.c`, and teach the point and scan paths in `lsmam.c` to
-  resolve it with normal MVCC visibility. Then make a replayable
-  publication record replace those records with a run before retiring
-  the staging representation. Validate indexed reads across each
-  crash boundary before changing the foreground commit path.
+- `LsmRunAppendStaged` allocates a new immutable page for each staged
+  batch. To reduce small-insert extension and promotion WAL, give
+  `lsm_stage.c` per-relation active-page ownership and a durable close
+  transition. All reads and mutations must handle the active page, and
+  `LsmRunTryMaterialize` must only replace frozen pages. Add adaptive
+  budgets after measuring the distribution of batch sizes and queue
+  residence time.
 - `lsm_compact` in `lsmam.c` still requires an exclusive physical rewrite.
   Online publication needs a durable run-set switch in `lsm_directory.c`
   and a reader lifetime contract before obsolete runs can be reclaimed.

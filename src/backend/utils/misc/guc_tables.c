@@ -802,6 +802,17 @@ struct config_bool ConfigureNamesBool[] =
 	},
 
 	{
+		{"lsm.async_runs", PGC_SUSET, DEVELOPER_OPTIONS,
+			gettext_noop("Stages LSM inserts as WAL-managed records for background materialization."),
+			NULL,
+			GUC_NOT_IN_SAMPLE
+		},
+		&lsm_async_runs,
+		false,
+		NULL, NULL, NULL
+	},
+
+	{
 		{"lsm.pending_runs", PGC_USERSET, DEVELOPER_OPTIONS,
 			gettext_noop("Stages LSM inserts in WAL-managed batches sealed by vacuum."),
 			NULL,

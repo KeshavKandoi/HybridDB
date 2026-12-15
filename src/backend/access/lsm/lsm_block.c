@@ -24,7 +24,6 @@
 #define LSM_BLOCK_MAGIC 0x4C534D42U	/* LSMB */
 #define LSM_BLOCK_VERSION 1
 #define LSM_BLOCK_CRC_OFFSET 16
-#define LSM_BLOCK_HEADER_SIZE 20
 #define LSM_BLOCK_ENTRY_SIZE 12
 
 static inline uint32
@@ -62,7 +61,7 @@ lsm_write_uint64(char *bytes, uint64 value)
 static inline const char *
 lsm_block_entry(const char *bytes, uint32 ordinal)
 {
-	return bytes + LSM_BLOCK_HEADER_SIZE + ordinal * LSM_BLOCK_ENTRY_SIZE;
+	return bytes + LSM_BLOCK_HEADER_BYTES + ordinal * LSM_BLOCK_ENTRY_SIZE;
 }
 
 static pg_crc32c
@@ -72,8 +71,8 @@ lsm_block_crc(const char *bytes, uint32 size)
 
 	INIT_CRC32C(crc);
 	COMP_CRC32C(crc, bytes, LSM_BLOCK_CRC_OFFSET);
-	COMP_CRC32C(crc, bytes + LSM_BLOCK_HEADER_SIZE,
-				size - LSM_BLOCK_HEADER_SIZE);
+	COMP_CRC32C(crc, bytes + LSM_BLOCK_HEADER_BYTES,
+				size - LSM_BLOCK_HEADER_BYTES);
 	FIN_CRC32C(crc);
 	return crc;
 }
@@ -81,7 +80,7 @@ lsm_block_crc(const char *bytes, uint32 size)
 bool
 LsmBlockBegin(LsmBlockBuilder *builder, void *bytes, uint32 size)
 {
-	if (size < LSM_BLOCK_HEADER_SIZE || size > BLCKSZ)
+	if (size < LSM_BLOCK_HEADER_BYTES || size > BLCKSZ)
 		return false;
 
 	*builder = (LsmBlockBuilder) {
@@ -124,7 +123,7 @@ LsmBlockAppend(LsmBlockBuilder *builder, uint64 key, const void *data, uint32 le
 	if (builder->count > 0 && key <= builder->last_key)
 		return LSM_BLOCK_OUT_OF_ORDER;
 
-	directory_end = LSM_BLOCK_HEADER_SIZE + builder->count * LSM_BLOCK_ENTRY_SIZE;
+	directory_end = LSM_BLOCK_HEADER_BYTES + builder->count * LSM_BLOCK_ENTRY_SIZE;
 	free_bytes = builder->data_start - directory_end;
 	if (free_bytes < LSM_BLOCK_ENTRY_SIZE || length > free_bytes - LSM_BLOCK_ENTRY_SIZE)
 		return LSM_BLOCK_FULL;
@@ -144,7 +143,7 @@ void
 LsmBlockSeal(LsmBlockBuilder *builder)
 {
 	char	   *bytes = builder->bytes;
-	uint32		directory_end = LSM_BLOCK_HEADER_SIZE +
+	uint32		directory_end = LSM_BLOCK_HEADER_BYTES +
 		builder->count * LSM_BLOCK_ENTRY_SIZE;
 
 	if (builder->sealed)
@@ -178,19 +177,19 @@ LsmBlockOpen(LsmBlockView *view, const void *buffer, uint32 size)
 	uint64		previous_key = 0;
 
 	*view = (LsmBlockView) {0};
-	if (size < LSM_BLOCK_HEADER_SIZE || size > BLCKSZ ||
+	if (size < LSM_BLOCK_HEADER_BYTES || size > BLCKSZ ||
 		lsm_read_uint32(bytes) != LSM_BLOCK_MAGIC ||
 		lsm_read_uint32(bytes + 4) != LSM_BLOCK_VERSION ||
 		lsm_read_uint32(bytes + 8) != size)
 		return false;
 
 	count = lsm_read_uint32(bytes + 12);
-	if (count > (size - LSM_BLOCK_HEADER_SIZE) / LSM_BLOCK_ENTRY_SIZE ||
+	if (count > (size - LSM_BLOCK_HEADER_BYTES) / LSM_BLOCK_ENTRY_SIZE ||
 		!EQ_CRC32C(lsm_read_uint32(bytes + LSM_BLOCK_CRC_OFFSET),
 				   lsm_block_crc(bytes, size)))
 		return false;
 
-	directory_end = LSM_BLOCK_HEADER_SIZE + count * LSM_BLOCK_ENTRY_SIZE;
+	directory_end = LSM_BLOCK_HEADER_BYTES + count * LSM_BLOCK_ENTRY_SIZE;
 	for (uint32 i = 0; i < count; i++)
 	{
 		const char *entry = lsm_block_entry(bytes, i);
