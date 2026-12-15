@@ -168,3 +168,107 @@ grep -qx 'replaced=1' "$scratch/rebuild.log"
 pg_ctl -w -m immediate restart -l "$scratch/server.log" >/dev/null
 test "$(PGOPTIONS='-c enable_seqscan=off -c enable_bitmapscan=off' sql -Atc "SELECT id FROM text_rows WHERE name='new key'")" = 5
 echo 'Shared Bloom coverage preserved concurrent key publication, savepoint rollback, index replacement and crash fallback'
+
+if test "$(sql -Atc "SELECT count(*) FROM pg_available_extensions WHERE name='injection_points'")" = 1; then
+    sql -c 'CREATE EXTENSION IF NOT EXISTS injection_points'
+    sql -c "INSERT INTO text_rows VALUES (7, 'earliest existing key')"
+    sql -c "SELECT injection_points_attach('lsm-bloom-build-first-key', 'wait')"
+    PGAPPNAME=lsm_bloom_rebuild sql -At >"$scratch/online.log" <<'SQL' &
+BEGIN READ ONLY;
+SELECT lsm_bloom_prepare('text_index', 64, 2);
+COMMIT;
+SET enable_seqscan=off;
+SET enable_bitmapscan=off;
+SELECT 'online=' || count(*) FROM text_rows WHERE name='000 behind cursor';
+SELECT lsm_bloom_stats();
+SELECT injection_points_attach('lsm-bloom-build-first-key', 'error');
+\set ON_ERROR_STOP off
+BEGIN READ ONLY;
+SELECT lsm_bloom_prepare('text_index', 64, 1);
+ROLLBACK;
+\set ON_ERROR_STOP on
+SELECT injection_points_detach('lsm-bloom-build-first-key');
+SELECT 'retained=' || lsm_bloom_stats();
+SQL
+    builder=$!
+    for attempt in {1..200}; do
+        if test "$(sql -Atc "SELECT EXISTS (SELECT FROM pg_stat_activity
+            WHERE application_name='lsm_bloom_rebuild' AND wait_event='lsm-bloom-build-first-key')")" = t; then
+            break
+        fi
+        sleep .025
+    done
+    test "$attempt" -lt 200
+    sql -c "SET lock_timeout='500ms'; INSERT INTO text_rows VALUES (8, '000 behind cursor')"
+    sql -c "SELECT injection_points_detach('lsm-bloom-build-first-key')" \
+        -c "SELECT injection_points_wakeup('lsm-bloom-build-first-key')"
+    wait "$builder"
+    grep -qx 'online=1' "$scratch/online.log"
+    grep -qx 'mode=2 tested=1 rejected_first=0 rejected_second=0' "$scratch/online.log"
+    grep -qx 'retained=mode=2 tested=1 rejected_first=0 rejected_second=0' "$scratch/online.log"
+    echo 'Online Bloom rebuild retained a key inserted behind the scan cursor'
+    sql -c "SELECT injection_points_attach('lsm-bloom-before-index-insert', 'wait')"
+    PGAPPNAME=lsm_bloom_fenced_writer sql -c "INSERT INTO text_rows VALUES (9, 'before build fence')" \
+        >"$scratch/fenced-writer.log" &
+    writer=$!
+    for attempt in {1..200}; do
+        if test "$(sql -Atc "SELECT EXISTS (SELECT FROM pg_stat_activity
+            WHERE application_name='lsm_bloom_fenced_writer'
+              AND wait_event='lsm-bloom-before-index-insert')")" = t; then
+            break
+        fi
+        sleep .025
+    done
+    test "$attempt" -lt 200
+    PGAPPNAME=lsm_bloom_fenced_builder sql -At >"$scratch/fenced-builder.log" <<'SQL' &
+BEGIN READ ONLY;
+SELECT lsm_bloom_prepare('text_rows_pkey', 64, 2);
+COMMIT;
+SET enable_seqscan=off;
+SET enable_bitmapscan=off;
+SELECT 'fenced=' || count(*) FROM text_rows WHERE id=9::bigint;
+SELECT lsm_bloom_stats();
+SQL
+    builder=$!
+    for attempt in {1..200}; do
+        if test "$(sql -Atc "SELECT EXISTS (SELECT FROM pg_stat_activity
+            WHERE application_name='lsm_bloom_fenced_builder'
+              AND wait_event_type='Lock' AND wait_event='relation')")" = t; then
+            break
+        fi
+        sleep .025
+    done
+    test "$attempt" -lt 200
+    sql -c "SELECT injection_points_detach('lsm-bloom-before-index-insert')" \
+        -c "SELECT injection_points_wakeup('lsm-bloom-before-index-insert')"
+    wait "$writer"
+    wait "$builder"
+    grep -qx 'fenced=1' "$scratch/fenced-builder.log"
+    grep -qx 'mode=2 tested=1 rejected_first=0 rejected_second=0' "$scratch/fenced-builder.log" ||
+        { cat "$scratch/fenced-builder.log" >&2; exit 1; }
+    echo 'Bloom rebuild fenced a writer that was already in the index insertion path'
+
+fi
+
+sql -At >"$scratch/auto.log" <<'SQL'
+BEGIN READ ONLY;
+SELECT lsm_bloom_prepare('text_index', 64, 3);
+COMMIT;
+SET enable_seqscan=off;
+SET enable_bitmapscan=off;
+DO $do$
+BEGIN
+    FOR i IN 1..8192 LOOP
+        PERFORM id FROM text_rows WHERE name = 'auto miss ' || i;
+        IF FOUND THEN RAISE EXCEPTION 'unexpected miss result'; END IF;
+    END LOOP;
+    FOR i IN 1..4096 LOOP
+        PERFORM id FROM text_rows WHERE name = 'new key';
+        IF NOT FOUND THEN RAISE EXCEPTION 'AUTO skipped an indexed row'; END IF;
+    END LOOP;
+END
+$do$;
+SELECT lsm_bloom_stats();
+SQL
+grep -Eq '^mode=3 selected=[012] tested=12288 samples=384 misses=256 joint_false_positives=[0-9]+$' "$scratch/auto.log"
+echo 'AUTO collected exact hit and miss samples across a workload change'

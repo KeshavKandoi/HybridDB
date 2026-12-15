@@ -8,7 +8,13 @@ cleanup() {
 }
 trap cleanup EXIT
 initdb --no-sync --locale=C -A trust >/dev/null
-pg_ctl -w -l "$scratch/server.log" -o "-k $PGHOST -c listen_addresses=''" start >/dev/null
+server_options="-k $PGHOST -c listen_addresses=''"
+modes=(0 1 2)
+if [ "${BLOOM_BENCH_SHARED:-0}" = 1 ]; then
+    server_options+=" -c lsm.shared_bloom=on"
+    modes+=(3)
+fi
+pg_ctl -w -l "$scratch/server.log" -o "$server_options" start >/dev/null
 sql() { psql -X -v ON_ERROR_STOP=1 -d postgres "$@"; }
 rows=${BLOOM_BENCH_ROWS:-1000000}
 [[ "$rows" =~ ^[1-9][0-9]*$ ]]
@@ -39,7 +45,8 @@ sql -c "COPY (SELECT n, 'name-' || (n % 1000), 'user-' || n || '@example.test'
     sql -c 'COPY indexed_rows FROM STDIN'
 sql -c "SELECT lsm_compact('indexed_rows')" -c 'VACUUM ANALYZE indexed_rows'
 for repetition in 1 2 3; do
-    for mode in 0 1 2; do
+    for ((offset = 0; offset < ${#modes[@]}; offset++)); do
+        mode=${modes[(offset + repetition - 1) % ${#modes[@]}]}
         echo "Repetition $repetition mode $mode"
         sql <<SQL
 BEGIN READ ONLY;

@@ -56,6 +56,7 @@
 #include "pgstat.h"
 #include "storage/lmgr.h"
 #include "storage/predicate.h"
+#include "utils/injection_point.h"
 #include "utils/ruleutils.h"
 #include "utils/snapmgr.h"
 #include "utils/syscache.h"
@@ -233,7 +234,10 @@ index_insert(Relation indexRelation,
 	if (lsm_shared_bloom && heapRelation &&
 		heapRelation->rd_rel->relam == LSM_TABLE_AM_OID &&
 		indexRelation->rd_rel->relam == BTREE_AM_OID && !isnull[0])
+	{
 		LsmBloomPublishIndexKey(indexRelation, values[0]);
+		INJECTION_POINT("lsm-bloom-before-index-insert");
+	}
 
 	return indexRelation->rd_indam->aminsert(indexRelation, values, isnull,
 											 heap_t_ctid, heapRelation,

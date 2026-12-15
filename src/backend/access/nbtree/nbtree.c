@@ -18,6 +18,8 @@
  */
 #include "postgres.h"
 
+#include "portability/instr_time.h"
+
 #include "access/nbtree.h"
 #include "access/lsm_bloom_scan.h"
 #include "access/relscan.h"
@@ -222,9 +224,21 @@ btgettuple(IndexScanDesc scan, ScanDirection dir)
 		 */
 		if (!BTScanPosIsValid(so->currPos))
 		{
-			if (LsmBloomRejectScan(scan))
+			LsmBloomSample sample = {0};
+			instr_time	start;
+			instr_time	end;
+
+			if (LsmBloomRejectScan(scan, &sample))
 				return false;
+			if (sample.token)
+				INSTR_TIME_SET_CURRENT(start);
 			res = _bt_first(scan, dir);
+			if (sample.token)
+			{
+				INSTR_TIME_SET_CURRENT(end);
+				INSTR_TIME_SUBTRACT(end, start);
+				LsmBloomRecordSample(scan, &sample, res, INSTR_TIME_GET_NANOSEC(end));
+			}
 		}
 		else
 		{

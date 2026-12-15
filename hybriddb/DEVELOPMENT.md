@@ -515,8 +515,10 @@ one-million-user comparison remain open.
   writer-excluding coverage, explicit modes and rejection counters.
 - [x] Opt-in bounded shared Bloom registry with writable integer and
   deterministic text coverage, atomic publication and exact fallback.
-- [ ] Writer-friendly online Bloom rebuilding, pending-index integration
-  and adaptive mode switching.
+- [x] Online Bloom rebuilding with separate active and building
+  generations, and sampled AUTO mode switching.
+- [ ] Bloom coverage for buffered secondary entries before negative
+  shortcuts are enabled on merged scans.
 - [x] Native MERGE and ON CONFLICT with WAL-backed speculative completion,
   cancellation and PostgreSQL token waits.
 - [ ] Broader SQL compatibility, scalable row locking, logical decoding
@@ -574,12 +576,10 @@ same Docker limits as the test command above.
   arenas in `lsm_stage.c`. Add ownership and pin lifetime to the persistent
   publication path in `lsm_run.c` and `lsm_directory.c`. The current cache
   cannot keep an unflushed committed row recoverable through a checkpoint.
-- Shared Bloom coverage is maintained during normal writes. Building a
-  replacement still holds the table's ShareLock. A concurrent rebuild
-  needs separate build coverage that receives every newly published key,
-  including inserts that entered the index path before rebuild began.
-  Add sampled exact outcomes and timings before driving adaptive modes
-  through the cost estimator.
+- Shared Bloom coverage receives native B-tree inserts. Integrating
+  buffered secondary indexes requires publishing their pending keys
+  before they become searchable and extending exact sampling to the
+  merged path.
 - Buffered secondary maintenance. Add durable pending-entry WAL and a
   sorted batch application path at `executor/execIndexing.c` and
   `access/nbtree`. Native ordered scans currently have no pending stream
@@ -605,31 +605,66 @@ in `lsm_bloom_scan.c`. The focused benchmark uses
 `BLOOM_BENCH_KEY=id|name|email` in the disposable cluster and defaults to
 one million rows. See [Bloom coverage](docs/bloom-filters.md).
 
-### Shared writable Bloom coverage
+### Shared writable and adaptive Bloom coverage
 
 Start the server with `lsm.shared_bloom=on` and use
 `lsm_bloom_prepare(index, distinct, mode)` in a read-only transaction.
-Modes 0, 1 and 2 select OFF, SINGLE and DUAL. The builder traverses the
-B-tree under ShareLock and publishes a complete filter before releasing
-its writer fence. B-tree insertion publishes a key before the entry is
-visible. Updates and speculative inserts follow the same path. Deletes
-and aborted inserts can leave extra positives. Readers with unsupported
-scan shapes, evicted coverage, or a changed index locator use exact
-lookup. Shared filtering also bypasses serializable scans.
+Modes 0, 1, 2 and 3 select OFF, SINGLE, DUAL and AUTO. The builder
+briefly takes ShareLock to drain in-flight inserts, registers a building
+generation, and releases the writer fence before traversing the B-tree.
+Writers publish keys to matching active and building generations before
+their index entries are visible. The builder merges its scan with keys
+recorded during the scan and publishes under the registry lock. Abort
+and invalidation discard the affected generation. Lookups use complete
+active coverage or exact lookup. Serializable scans use exact lookup.
 
-The registry has four fixed slots with up to 2 MiB each. Rebuild and drop
-invalidate the matching coverage. A restart leaves the index usable
-through exact lookup until the next explicit preparation.
-`lsm_bloom_stats()` in the preparing session reports shared probe and
-rejection counts for its prepared index. Coverage remains available to
-other sessions of the same role.
+The four fixed registry slots each reserve two generations, each with
+space for two 2 MiB candidate budgets. AUTO maintains one full-sized
+SINGLE candidate and a DUAL pair of halves. Both candidates use the same
+number of bits. A restart restores exact lookup until explicit
+preparation. The preparing session can use `lsm_bloom_stats()` to
+observe the selected mode, sample counts and joint false positives.
 
-The assertion build passed the shared Bloom fixture, ON CONFLICT, MERGE,
-native B-tree and pending-run tests. PostgreSQL `check-world` passed 229
-core SQL and 131 isolation tests. Upstream recovery TAP 013 and 021
-passed 28 assertions. The Bloom fixture covers publication while the
-preparing transaction remains open, key updates, rollback to a savepoint,
-reindex, drop and replacement, and exact fallback after crash restart.
+AUTO chooses one probe per 32 using a different offset in each interval.
+The sample runs exact B-tree descent and measures its result and duration
+alongside all three Bloom stage timings. It measures physical index
+hits and misses, including entries the heap might subsequently reject.
+Every 64 samples the cost estimator evaluates both candidates using
+their measured false positives, with generation build and write costs
+included. A switch needs at least a 10% estimated gain in two
+consecutive windows. A hit-rate shift over 20 percentage points resets
+the pending switch streak. AUTO retains shadow coverage and sampling
+when it selects OFF. Explicit OFF discards coverage and stops its
+maintenance.
+
+The assertion fixtures exercise an insert behind the rebuild cursor, a
+writer paused after Bloom publication but before native insertion, and
+an aborted rebuild that preserves active coverage. They also exercise
+key updates, savepoint rollback, index replacement, crash fallback and
+AUTO sampling across hit and miss workloads. The final assertion build
+passed the Bloom and ON CONFLICT fixtures, 229 core SQL tests, 131
+isolation tests and 28 assertions in recovery TAP 013 and 021. Run
+`BLOOM_BENCH_SHARED=1 BLOOM_BENCH_ROWS=100000 BLOOM_BENCH_KEY=email`
+with `benchmark-bloom-sql` inside the modified image for rotating
+OFF/SINGLE/DUAL/AUTO trials.
+
+Three assertion-build trials used 100,000 users and 100,000 email
+lookups per mode with 90% misses. SINGLE and DUAL each used 119,814
+bytes of filter storage. AUTO maintained both candidates using 239,628
+bytes. Median times were:
+
+| Mode | Build ms | Lookup ms |
+| --- | ---: | ---: |
+| OFF | 0.5 | 618.9 |
+| SINGLE | 8.2 | 543.8 |
+| DUAL | 10.7 | 542.6 |
+| AUTO | 15.3 | 549.3 |
+
+AUTO ended in DUAL twice and SINGLE once. Each run sampled 3,125
+physical B-tree probes and recorded 30–37 joint false positives.
+SINGLE had the lowest median elapsed time including preparation.
+The fixture measures lookup-heavy workloads and does not benchmark
+concurrent write overhead.
 
 `executor/execMain.c` allows native MERGE and ON CONFLICT, and
 `lsmam.c` handles speculative WAL, token visibility and canceled
@@ -669,11 +704,10 @@ measurement. The reported runs used COPY in fresh clusters.
 - `lsm_compact` in `lsmam.c` still requires an exclusive physical rewrite.
   Online publication needs a durable run-set switch in `lsm_directory.c`
   and a reader lifetime contract before obsolete runs can be reclaimed.
-- `lsm_bloom_scan.c` rebuilds under ShareLock. Add a distinct build
-  generation with an index-insert handoff at each end of the build.
-  Then sample exact B-tree outcomes and stage timings to drive AUTO
-  with hysteresis. Pending-index entries require the same publication
-  guarantee before merged readers may use shared coverage.
+- `LsmBloomPublishIndexKey` currently covers native B-tree insertion.
+  Before enabling deferred secondary maintenance, publish the pending
+  key under the same coverage contract and sample exact outcomes from
+  the merged index path.
 - `executor/execIndexing.c` and `access/nbtree` have no durable
   pending-entry stream. Introduce that stream and verify ordered merged
   reads before acknowledging deferred secondary-index maintenance.
