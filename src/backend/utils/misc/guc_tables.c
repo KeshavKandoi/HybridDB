@@ -801,6 +801,17 @@ struct config_bool ConfigureNamesBool[] =
 	},
 
 	{
+		{"lsm.pending_runs", PGC_USERSET, DEVELOPER_OPTIONS,
+			gettext_noop("Stages LSM inserts in WAL-managed batches sealed by vacuum."),
+			NULL,
+			GUC_NOT_IN_SAMPLE
+		},
+		&lsm_pending_runs,
+		false,
+		NULL, NULL, NULL
+	},
+
+	{
 		{"lsm.shared_tail_cache", PGC_USERSET, DEVELOPER_OPTIONS,
 			gettext_noop("Caches the most recently published LSM batch in each staging shard."),
 			NULL,

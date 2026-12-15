@@ -40,7 +40,7 @@ lsm_test_append(PG_FUNCTION_ARGS)
 		LsmBlockSeal(&builder);
 		blocks[i] = data[i];
 	}
-	manifest = LsmRunAppend(rel, blocks, lengthof(blocks));
+	manifest = LsmRunAppend(rel, blocks, lengthof(blocks), false);
 	relation_close(rel, NoLock);
 	PG_RETURN_INT64(manifest);
 }

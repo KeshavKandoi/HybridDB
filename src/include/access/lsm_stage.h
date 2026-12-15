@@ -18,6 +18,7 @@ extern LsmStage *LsmStageAcquire(Relation rel, bool append_only);
 extern LsmMemTableInsertResult LsmStageInsert(LsmStage *stage, uint64 key,
 											 const void *data, uint32 len);
 extern PGDLLIMPORT bool lsm_compact_inserts;
+extern PGDLLIMPORT bool lsm_pending_runs;
 extern PGDLLIMPORT bool lsm_shared_tail_cache;
 extern void LsmStageInvalidate(RelFileLocator locator);
 extern void LsmStageInvalidateDatabase(Oid dbid);

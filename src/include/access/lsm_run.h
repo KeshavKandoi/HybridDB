@@ -36,11 +36,12 @@ typedef struct LsmRun
  * records; callers must apply transaction visibility independently.
  */
 extern BlockNumber LsmRunAppend(Relation rel, const char *const *blocks,
-							   uint32 nblocks);
+							   uint32 nblocks, bool pending);
+extern void LsmRunSealPending(Relation rel, const LsmRun *run);
 extern uint64 LsmRunLastKey(Relation rel, LsmRun *run);
 extern const LsmMemTableEntry *LsmRunAppendTail(Relation rel, const LsmRun *run,
 											   const LsmMemTable *table,
-											   const LsmMemTableEntry *entry);
+											   const LsmMemTableEntry *entry, bool pending);
 typedef struct LsmRunLookupStats
 {
 	uint32		probe_pages;
@@ -54,7 +55,7 @@ extern bool LsmRunFind(Relation rel, uint64 key, LsmRun *run,
 extern bool LsmRunNext(Relation rel, BlockNumber limit, BlockNumber *next,
 					  LsmRun *run);
 extern bool LsmRunNextLive(Relation rel, BlockNumber limit, BlockNumber *next,
-						  LsmRun *run);
+						  LsmRun *run, bool *pending);
 extern void LsmRunReadBlock(Relation rel, const LsmRun *run, uint32 ordinal,
 						   char *bytes);
 extern bool LsmRunSampleBuffer(Relation rel, Buffer buffer, char *bytes);

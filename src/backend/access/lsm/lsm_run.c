@@ -23,6 +23,8 @@
 #include "utils/injection_point.h"
 
 #define LSM_RUN_VERSION 1
+#define LSM_RUN_PENDING 1
+#define LSM_RUN_SEALED 2
 
 typedef struct LsmRunPageHeader
 {
@@ -37,7 +39,7 @@ typedef struct LsmRunPageHeader
 typedef struct LsmRunManifest
 {
 	uint32		nblocks;
-	uint32		reserved;
+	uint32		state;
 	LsmRunFence fences[LSM_RUN_MAX_BLOCKS];
 } LsmRunManifest;
 
@@ -114,7 +116,7 @@ lsm_run_check_page(Relation rel, Buffer buffer, BlockNumber manifest,
 }
 
 BlockNumber
-LsmRunAppend(Relation rel, const char *const *blocks, uint32 nblocks)
+LsmRunAppend(Relation rel, const char *const *blocks, uint32 nblocks, bool pending)
 {
 	LsmRunManifest manifest = {0};
 	GenericXLogState *state;
@@ -129,6 +131,7 @@ LsmRunAppend(Relation rel, const char *const *blocks, uint32 nblocks)
 		elog(ERROR, "invalid LSM run block count: %u", nblocks);
 
 	manifest.nblocks = nblocks;
+	manifest.state = pending ? LSM_RUN_PENDING : 0;
 	for (uint32 i = 0; i < nblocks; i++)
 	{
 		LsmBlockView view;
@@ -181,8 +184,38 @@ LsmRunAppend(Relation rel, const char *const *blocks, uint32 nblocks)
 	return first;
 }
 
-bool
-LsmRunNext(Relation rel, BlockNumber limit, BlockNumber *next, LsmRun *run)
+/*
+ * Pending pages are already in increasing logical TID order. Sealing
+ * changes only their manifest, so no reader or index reference moves.
+ * The caller excludes writers and relation replacement.
+ */
+void
+LsmRunSealPending(Relation rel, const LsmRun *run)
+{
+	Buffer		buffer;
+	GenericXLogState *state;
+	LsmRunPageHeader *header;
+	LsmRunManifest *manifest;
+
+	GetCurrentTransactionId();
+	buffer = ReadBuffer(rel, run->manifest);
+	LockBuffer(buffer, BUFFER_LOCK_EXCLUSIVE);
+	lsm_run_check_page(rel, buffer, run->manifest, 0);
+	state = GenericXLogStart(rel);
+	header = lsm_run_header(GenericXLogRegisterBuffer(state, buffer, 0));
+	manifest = (LsmRunManifest *) (header + 1);
+	if (manifest->state != LSM_RUN_PENDING)
+		lsm_run_corrupt(rel, run->manifest);
+	manifest->state = LSM_RUN_SEALED;
+	header->crc = lsm_run_crc(header);
+	GenericXLogFinish(state);
+	UnlockReleaseBuffer(buffer);
+	INJECTION_POINT("lsm-pending-after-seal");
+}
+
+static bool
+lsm_run_next(Relation rel, BlockNumber limit, BlockNumber *next, LsmRun *run,
+			 bool *pending)
 {
 	while (*next < limit)
 	{
@@ -217,7 +250,8 @@ LsmRunNext(Relation rel, BlockNumber limit, BlockNumber *next, LsmRun *run)
 		header = lsm_run_check_page(rel, buffer, block, 0);
 		manifest = (const LsmRunManifest *) (header + 1);
 
-		if (manifest->nblocks == 0 || manifest->nblocks > LSM_RUN_MAX_BLOCKS)
+		if (manifest->nblocks == 0 || manifest->nblocks > LSM_RUN_MAX_BLOCKS ||
+			manifest->state > LSM_RUN_SEALED)
 			lsm_run_corrupt(rel, block);
 		/* An extension may have been in progress when limit was sampled. */
 		if (manifest->nblocks > limit - *next)
@@ -235,6 +269,8 @@ LsmRunNext(Relation rel, BlockNumber limit, BlockNumber *next, LsmRun *run)
 		}
 		run->manifest = block;
 		run->nblocks = manifest->nblocks;
+		if (pending != NULL)
+			*pending = manifest->state == LSM_RUN_PENDING;
 		memcpy(run->fences, manifest->fences, sizeof(run->fences));
 		*next += run->nblocks;
 		UnlockReleaseBuffer(buffer);
@@ -244,7 +280,14 @@ LsmRunNext(Relation rel, BlockNumber limit, BlockNumber *next, LsmRun *run)
 }
 
 bool
-LsmRunNextLive(Relation rel, BlockNumber limit, BlockNumber *next, LsmRun *run)
+LsmRunNext(Relation rel, BlockNumber limit, BlockNumber *next, LsmRun *run)
+{
+	return lsm_run_next(rel, limit, next, run, NULL);
+}
+
+bool
+LsmRunNextLive(Relation rel, BlockNumber limit, BlockNumber *next, LsmRun *run,
+			   bool *pending)
 {
 	const LsmDirectory *directory = LsmDirectoryGet(rel);
 
@@ -252,11 +295,11 @@ LsmRunNextLive(Relation rel, BlockNumber limit, BlockNumber *next, LsmRun *run)
 	{
 		*next = Max(*next, 1);
 		if (*next < directory->data_end &&
-			LsmRunNext(rel, Min(limit, directory->data_end), next, run))
+			lsm_run_next(rel, Min(limit, directory->data_end), next, run, pending))
 			return true;
 		*next = Max(*next, directory->suffix_start);
 	}
-	return LsmRunNext(rel, limit, next, run);
+	return lsm_run_next(rel, limit, next, run, pending);
 }
 
 void
@@ -338,7 +381,7 @@ LsmRunLastKey(Relation rel, LsmRun *run)
  */
 const LsmMemTableEntry *
 LsmRunAppendTail(Relation rel, const LsmRun *run, const LsmMemTable *table,
-				 const LsmMemTableEntry *entry)
+				 const LsmMemTableEntry *entry, bool pending)
 {
 	const LsmMemTableEntry *first = entry;
 	GenericXLogState *state;
@@ -356,7 +399,14 @@ LsmRunAppendTail(Relation rel, const LsmRun *run, const LsmMemTable *table,
 	last = run->fences[ordinal - 1].last;
 	manifest_buffer = ReadBuffer(rel, run->manifest);
 	LockBuffer(manifest_buffer, BUFFER_LOCK_EXCLUSIVE);
-	lsm_run_check_page(rel, manifest_buffer, run->manifest, 0);
+	header = (LsmRunPageHeader *) lsm_run_check_page(rel, manifest_buffer,
+												 run->manifest, 0);
+	manifest = (LsmRunManifest *) (header + 1);
+	if (manifest->state != (pending ? LSM_RUN_PENDING : 0))
+	{
+		UnlockReleaseBuffer(manifest_buffer);
+		return entry;
+	}
 	data_buffer = ReadBuffer(rel, run->manifest + ordinal);
 	LockBuffer(data_buffer, BUFFER_LOCK_EXCLUSIVE);
 	lsm_run_check_page(rel, data_buffer, run->manifest, ordinal);

@@ -1,0 +1,129 @@
+#!/usr/bin/env bash
+set -euo pipefail
+scratch=$(mktemp -d)
+export PGDATA="$scratch/data" PGHOST="$scratch"
+cleanup() {
+    local status=$?
+    for dir in "$PGDATA" "$scratch/backup"; do
+        pg_ctl -D "$dir" -w -m immediate stop >/dev/null 2>&1 || true
+    done
+    if [ "$status" -ne 0 ]; then tail -90 "$scratch/server.log" >&2 || true; fi
+    rm -rf -- "$scratch"
+}
+trap cleanup EXIT
+sql() { psql -X -v ON_ERROR_STOP=1 -At -d postgres "$@"; }
+start() {
+    pg_ctl -w -l "$scratch/server.log" -o "-k $PGHOST -c listen_addresses='' \
+    -c min_wal_size=2MB -c max_wal_size=32MB -c max_prepared_transactions=4 -c autovacuum=${test_autovacuum:-off} -c autovacuum_naptime=1s" start >/dev/null
+}
+initdb --no-sync --wal-segsize=1 --data-checksums --locale=C -A trust >/dev/null
+start
+sql -c 'CREATE TABLE pending_rows (id int PRIMARY KEY, tag int, payload text) USING lsm' \
+    -c 'CREATE INDEX pending_tag ON pending_rows (tag)' \
+    -c 'CREATE TABLE heap_rows (LIKE pending_rows INCLUDING ALL) USING heap' \
+    -c 'CREATE TABLE wal_barrier (id int) USING heap' \
+    -c "INSERT INTO heap_rows SELECT i, i%13, md5(i::text) FROM generate_series(1,4000) i"
+sql -c 'COPY heap_rows TO STDOUT' | PGOPTIONS='-c lsm.pending_runs=on' sql -c 'COPY pending_rows FROM STDIN'
+for table in pending_rows heap_rows; do
+    PGOPTIONS='-c lsm.pending_runs=on' sql -c "BEGIN; SAVEPOINT s;
+        INSERT INTO $table VALUES (-1,1,'rolled back'); ROLLBACK TO s;
+        INSERT INTO $table VALUES (4001,5,'prepared'); PREPARE TRANSACTION '$table'"
+done
+check_rows() {
+    test "$(sql -c "SELECT count(*) FROM ((TABLE pending_rows EXCEPT ALL TABLE heap_rows)
+        UNION ALL (TABLE heap_rows EXCEPT ALL TABLE pending_rows)) diff")" = 0
+    PGOPTIONS='-c enable_seqscan=off -c enable_bitmapscan=off' sql -c \
+        'SELECT id, ctid FROM pending_rows WHERE tag=5 ORDER BY id' | diff "$scratch/indexed" -
+}
+test "$(sql -c 'SELECT count(*) FROM pending_rows WHERE id IN (-1, 4001)')" = 0
+sql -c "COMMIT PREPARED 'pending_rows'" -c "COMMIT PREPARED 'heap_rows'"
+PGOPTIONS='-c enable_seqscan=off -c enable_bitmapscan=off' sql -c \
+    'SELECT id, ctid FROM pending_rows WHERE tag=5 ORDER BY id' >"$scratch/indexed"
+test -s "$scratch/indexed"
+segment=$(sql -c 'SELECT pg_walfile_name(pg_current_wal_insert_lsn())')
+sql -c 'CHECKPOINT'
+for attempt in {1..40}; do
+    sql -c 'CREATE TABLE wal_padding AS SELECT i, repeat(md5(i::text),20)
+        FROM generate_series(1,3000) i' -c 'DROP TABLE wal_padding' \
+        -c 'SELECT pg_switch_wal()' -c 'CHECKPOINT' >/dev/null
+    if [ ! -f "$PGDATA/pg_wal/$segment" ]; then
+        break
+    fi
+done
+test ! -f "$PGDATA/pg_wal/$segment"
+pg_ctl -w -m immediate stop >/dev/null
+start
+check_rows
+
+pg_basebackup -D "$scratch/backup" -X stream --checkpoint=fast
+pg_ctl -D "$scratch/backup" -w -l "$scratch/backup.log" \
+    -o "-k $PGHOST -p 55478 -c listen_addresses=''" start >/dev/null
+PGPORT=55478 check_rows
+PGPORT=55478 sql -c 'VACUUM (VERBOSE) pending_rows' >"$scratch/backup-seal" 2>&1
+total=$(sed -n 's/.*sealed \([0-9]*\) pending LSM batches.*/\1/p' "$scratch/backup-seal")
+test "$total" -gt 1
+replayed=0
+
+if pg_config --configure | grep -q -- '--enable-injection-points'; then
+    sql -c 'CREATE EXTENSION injection_points' \
+        -c "SELECT injection_points_attach('lsm-pending-after-seal', 'wait')"
+    sql -c 'VACUUM (VERBOSE) pending_rows' >"$scratch/interrupted" 2>&1 &
+    worker=$!
+    for attempt in {1..200}; do
+        if [ "$(sql -c "SELECT EXISTS (SELECT FROM pg_stat_activity
+            WHERE wait_event='lsm-pending-after-seal')")" = t ]; then
+            break
+        fi
+        sleep 0.025
+    done
+    test "$attempt" -lt 200
+    sql -c 'INSERT INTO wal_barrier VALUES (1)'
+    replayed=1
+    pg_ctl -w -m immediate stop >/dev/null
+    if wait "$worker"; then
+        echo 'Expected sealing to be interrupted' >&2
+        exit 1
+    fi
+    start
+    check_rows
+fi
+
+sql -c 'VACUUM (VERBOSE) pending_rows' >"$scratch/seal" 2>&1
+remaining=$(sed -n 's/.*sealed \([0-9]*\) pending LSM batches.*/\1/p' "$scratch/seal")
+test "$remaining" = "$((total - replayed))"
+check_rows
+sql -c 'VACUUM (VERBOSE) pending_rows' >"$scratch/repeat" 2>&1
+if grep -q 'sealed .* pending LSM batches' "$scratch/repeat"; then
+    echo 'Already sealed manifests were processed twice' >&2
+    exit 1
+fi
+sql -c 'ALTER TABLE pending_rows SET (autovacuum_vacuum_insert_threshold=0,
+    autovacuum_vacuum_insert_scale_factor=0)'
+PGOPTIONS='-c lsm.pending_runs=on' sql -c "INSERT INTO pending_rows VALUES (5000, 7, 'worker')"
+test_autovacuum=on
+pg_ctl -w -m fast stop >/dev/null
+start
+for attempt in {1..300}; do
+    if [ "$(sql -c "SELECT last_autovacuum IS NOT NULL FROM pg_stat_user_tables
+        WHERE relid = 'pending_rows'::regclass")" = t ]; then
+        break
+    fi
+    sleep 0.05
+done
+test "$attempt" -lt 300
+sql -c 'VACUUM (VERBOSE) pending_rows' >"$scratch/worker" 2>&1
+if grep -q 'sealed .* pending LSM batches' "$scratch/worker"; then
+    echo 'Autovacuum did not seal the pending batch' >&2
+    exit 1
+fi
+test "$(PGOPTIONS='-c enable_seqscan=off' sql -c "SELECT payload FROM pending_rows WHERE id=5000")" = worker
+sql -c 'CREATE TABLE seal_budget (id int, payload text) USING lsm
+    WITH (autovacuum_enabled=false)'
+PGOPTIONS='-c lsm.pending_runs=on' sql -c "INSERT INTO seal_budget
+    SELECT i, repeat(md5(i::text), 35) FROM generate_series(1,2400) i"
+sql -c 'VACUUM (VERBOSE) seal_budget' >"$scratch/bounded" 2>&1
+grep -q 'sealed 64 pending LSM batches' "$scratch/bounded"
+sql -c 'VACUUM (VERBOSE) seal_budget' >"$scratch/remaining" 2>&1
+grep -q 'sealed .* pending LSM batches' "$scratch/remaining"
+test "$(sql -c 'SELECT count(*) FROM seal_budget')" = 2400
+echo 'Pending batches preserved checkpoint, crash, backup and index visibility through sealing'

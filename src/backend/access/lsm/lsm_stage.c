@@ -26,6 +26,7 @@
 #define LSM_STAGE_KB 256
 
 bool		lsm_compact_inserts = false;
+bool		lsm_pending_runs = false;
 bool		lsm_shared_tail_cache = false;
 
 typedef enum LsmStageState
@@ -212,8 +213,8 @@ LsmStagePublish(LsmStage *stage, Relation rel, const LsmRun *tail)
 	active->state = LSM_STAGE_FROZEN;
 	INJECTION_POINT("lsm-stage-frozen");
 	entry = LsmMemTableLowerBound(table, 0);
-	if (lsm_compact_inserts && entry)
-		entry = LsmRunAppendTail(rel, tail, table, entry);
+	if (entry && (lsm_pending_runs || lsm_compact_inserts))
+		entry = LsmRunAppendTail(rel, tail, table, entry, lsm_pending_runs);
 	while (entry)
 	{
 		uint32		nblocks = 0;
@@ -241,7 +242,7 @@ LsmStagePublish(LsmStage *stage, Relation rel, const LsmRun *tail)
 			blocks[nblocks] = bytes[nblocks];
 			nblocks++;
 		}
-		LsmRunAppend(rel, blocks, nblocks);
+		LsmRunAppend(rel, blocks, nblocks, lsm_pending_runs);
 	}
 
 	/* All rows are already in WAL-managed buffers when readers can see them. */

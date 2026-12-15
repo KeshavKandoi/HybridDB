@@ -20,7 +20,7 @@ HYBRIDDB_ASSERTIONS=1 hybriddb/scripts/build modified
 docker run --rm --network none --platform linux/arm64 --cpus 4 --memory 4g \
   --shm-size 512m -v "$PWD:/repo:ro" hybriddb-modified:assert bash -ec '
     make -s -C src/test/modules/injection_points install
-    for test in test-storage test-rewrite-backup test-rewrite-outcome test-rewrite-pitr test-lsm-upsert test-lsm-merge test-lsm-bloom test-lsm-shared-tail test-run-recovery test-lsm-sql test-lsm-btree test-lsm-tail test-lsm-generation test-lsm-crud; do
+    for test in test-storage test-lsm-pending test-rewrite-backup test-rewrite-outcome test-rewrite-pitr test-lsm-upsert test-lsm-merge test-lsm-bloom test-lsm-shared-tail test-run-recovery test-lsm-sql test-lsm-btree test-lsm-tail test-lsm-generation test-lsm-crud; do
         /repo/hybriddb/scripts/"$test"
     done
     make -s -j4 check-world
@@ -303,6 +303,47 @@ the writer. All 14 HybridDB scripts, physical backup, PITR, PostgreSQL
 recovery TAP files (28 assertions) passed. Use the assertion
 validation command above with the injection module installed.
 No performance benchmark was run.
+
+### Durable pending LSM batches
+
+Enable `lsm.pending_runs` per session to append to pending WAL-managed
+relation pages. A manifest records pending or sealed state in its
+previously zeroed field. Existing manifests retain their original
+semantics. The on-disk run directory record size is unchanged. A
+fixture compacted with the prior build reopened successfully and
+returned both old and newly buffered IDs through its native index. Generic WAL protects data pages and the manifest together.
+Tuple bytes, native index references, visibility, and logical TIDs
+remain identical across either state. Sealing updates only the
+manifest. A sealed batch no longer accepts tail appends.
+
+VACUUM and autovacuum seal up to 64 pending batches per pass using the
+existing conditional exclusive relation lock. The cap bounds sealing
+writes, not the existing VACUUM scan. Pending batches are already
+ordered by logical TID, so no second sort, data copy, or duplicate lookup
+is required. Aborted records and prepared transactions retain existing
+MVCC semantics. The synchronous write mode remains the default.
+
+This implementation defers sealing after writes land on durable
+relation pages. It does not acknowledge shared-memory-only writes or
+provide a dedicated flush queue. The next dependency is a bounded
+generation queue whose entries reference this durable backing and which
+can be claimed and published independently of VACUUM. Online compaction,
+buffered B-tree writes, concurrent Bloom coverage, the integrated
+controller, and the final benchmark matrix remain pending.
+
+The assertion fixture `test-lsm-pending` passed COPY, indexed reads
+and logical TID comparison, savepoint rollback, prepared commit,
+checkpoint, WAL recycling, immediate restart, and physical backup
+while batches remained pending. It also interrupted sealing after
+WAL, verified exactly one replayed seal, checked autovacuum, and
+verified that the 64-batch pass leaves further work for a later pass.
+The native CRUD, MERGE, and ON CONFLICT scripts also passed with
+`PGOPTIONS='-c lsm.pending_runs=on'`. The rewrite PITR fixture also
+passed with that setting, covering reads before and after compaction.
+The clean compatible build passed all 15 HybridDB scripts, PostgreSQL
+`check-world` (229 SQL and 131 isolation tests), and 28 recovery TAP
+assertions. Use the assertion validation command above to reproduce
+the suite. No performance benchmark was run.
 
 ## Single-node implementation checklist
 

@@ -325,7 +325,7 @@ lsm_scan_getnextslot(TableScanDesc descriptor, ScanDirection direction,
 		{
 			if (scan->block == scan->run.nblocks)
 			{
-				if (!LsmRunNextLive(rel, scan->limit, &scan->next, &scan->run))
+				if (!LsmRunNextLive(rel, scan->limit, &scan->next, &scan->run, NULL))
 					return false;
 				scan->block = 0;
 			}
@@ -1312,6 +1312,9 @@ lsm_relation_vacuum(Relation rel, struct VacuumParams *params,
 	int64		reclaimed = 0;
 	bool		verbose = (params->options & VACOPT_VERBOSE) != 0;
 
+	int			sealed = 0;
+	bool		pending;
+
 	if (wal_level != WAL_LEVEL_REPLICA)
 		lsm_unsupported("VACUUM with wal_level other than replica");
 	/* Do not wait for an upgrade while holding the normal vacuum lock. */
@@ -1336,8 +1339,16 @@ lsm_relation_vacuum(Relation rel, struct VacuumParams *params,
 		tids.survivors = TidStoreCreateLocal(tids.budget, true);
 	}
 	limit = RelationGetNumberOfBlocks(rel);
-	while (LsmRunNextLive(rel, limit, &next, &run))
+	while (LsmRunNextLive(rel, limit, &next, &run, &pending))
 	{
+		/* Existing autovacuum scheduling also seals a bounded pending prefix. */
+		if (pending && sealed < 64)
+		{
+			LsmRunSealPending(rel, &run);
+			sealed++;
+			rewrote = true;
+		}
+
 		for (uint32 block = 0; block < run.nblocks; block++)
 		{
 			char		bytes[LSM_RUN_BLOCK_BYTES];
@@ -1425,6 +1436,8 @@ lsm_relation_vacuum(Relation rel, struct VacuumParams *params,
 	INSTR_TIME_SET_CURRENT(index_started);
 	if (params->index_cleanup != VACOPTVALUE_DISABLED)
 		lsm_vacuum_indexes(&tids, indexes, live, bstrategy, verbose);
+	if (verbose && sealed > 0)
+		ereport(INFO, (errmsg("sealed %d pending LSM batches", sealed)));
 	if (verbose)
 	{
 		INSTR_TIME_SET_CURRENT(finished);
@@ -1661,7 +1674,7 @@ lsm_compact_copy(Relation oldrel, Relation newrel)
 	for (uint32 i = 0; i < LSM_RUN_MAX_BLOCKS; i++)
 		blocks[i] = output[i];
 	LsmBlockBegin(&builder, output[0], sizeof(output[0]));
-	while (LsmRunNextLive(oldrel, limit, &next, &run))
+	while (LsmRunNextLive(oldrel, limit, &next, &run, NULL))
 	{
 		for (uint32 block = 0; block < run.nblocks; block++)
 		{
@@ -1700,7 +1713,7 @@ lsm_compact_copy(Relation oldrel, Relation newrel)
 					LsmBlockSeal(&builder);
 					if (++buffered == LSM_RUN_MAX_BLOCKS)
 					{
-						LsmRunAppend(newrel, blocks, buffered);
+						LsmRunAppend(newrel, blocks, buffered, false);
 						INJECTION_POINT("lsm-generation-after-run");
 						buffered = 0;
 					}
@@ -1719,7 +1732,7 @@ lsm_compact_copy(Relation oldrel, Relation newrel)
 	}
 	if (buffered)
 	{
-		LsmRunAppend(newrel, blocks, buffered);
+		LsmRunAppend(newrel, blocks, buffered, false);
 		INJECTION_POINT("lsm-generation-after-run");
 	}
 }
