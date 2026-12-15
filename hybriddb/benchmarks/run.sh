@@ -81,6 +81,8 @@ if [ "$report_wal" = 1 ]; then
     export PGOPTIONS="${PGOPTIONS:+$PGOPTIONS }-c track_wal_io_timing=on"
 fi
 
+total_transactions=0
+workload_ns=0
 for workload in "${workloads[@]}"; do
     case $workload in
         mixed90) scripts=(-f "$base/read.sql@9" -f "$base/update.sql@1") ;;
@@ -117,8 +119,11 @@ for workload in "${workloads[@]}"; do
         wal_stats_before=$(wal_stats)
     fi
     cpu_before=$(cpu_usage)
+    started=$(date +%s%N)
     pgbench -n -c "$clients" -j "$clients" -T "$duration" -M prepared \
         --random-seed=1729 -D rows="$rows" -l "${scripts[@]}" "$db"
+    finished=$(date +%s%N)
+    workload_ns=$((workload_ns + finished - started))
     cpu_after=$(cpu_usage)
     if [ "$report_wal" = 1 ]; then
         wal_stats_after=$(wal_stats)
@@ -137,8 +142,9 @@ for workload in "${workloads[@]}"; do
         printf 'Container memory peak since start (bytes) %s\n' "$(cat /sys/fs/cgroup/memory.peak)"
     fi
     "${sql[@]}" -c "SELECT pg_wal_lsn_diff(pg_current_wal_insert_lsn(), '$wal_before') AS wal_bytes"
-    awk '{print $3}' pgbench_log.* | sort -n > latencies
+    awk '$3 ~ /^[0-9]+$/ {print $3}' pgbench_log.* | sort -n > latencies
     samples=$(wc -l < latencies)
+    total_transactions=$((total_transactions + samples))
     awk -v n="$samples" '
         NR == int((n * 50 + 99) / 100) { printf "p50 %.3f ms\n", $1 / 1000 }
         NR == int((n * 95 + 99) / 100) { printf "p95 %.3f ms\n", $1 / 1000 }
@@ -154,6 +160,8 @@ if [ "${HYBRIDDB_MEASURE_MAINTENANCE:-0}" = 1 ]; then
     }
     printf 'Before maintenance table_bytes|index_bytes|estimated_live|estimated_dead\n'
     sample_maintenance
+    maintenance_start=$(date +%s%N)
+    maintenance_wal=$("${sql[@]}" -Atc 'SELECT pg_current_wal_insert_lsn()')
     printf 'VACUUM time\n'
     time "${sql[@]}" -c 'VACUUM (VERBOSE, ANALYZE) users'
     printf 'After VACUUM table_bytes|index_bytes|estimated_live|estimated_dead\n'
@@ -161,9 +169,17 @@ if [ "${HYBRIDDB_MEASURE_MAINTENANCE:-0}" = 1 ]; then
     if [ "$am" = lsm ]; then
         printf 'Post-workload compaction time\n'
         time "${sql[@]}" -c "SELECT lsm_compact('users')"
-        printf 'Post-workload checkpoint time\n'
-        time "${sql[@]}" -c 'CHECKPOINT'
         printf 'After compaction table_bytes|index_bytes|estimated_live|estimated_dead\n'
         sample_maintenance
     fi
+    printf 'Post-workload checkpoint time\n'
+    time "${sql[@]}" -c 'CHECKPOINT'
+    maintenance_end=$(date +%s%N)
+    "${sql[@]}" -c "SELECT pg_wal_lsn_diff(pg_current_wal_insert_lsn(), '$maintenance_wal') AS maintenance_wal_bytes"
+    awk -v tx="$total_transactions" -v workloads="$workload_ns" \
+        -v maintenance="$((maintenance_end - maintenance_start))" 'BEGIN {
+            printf "Measured transactions: %.0f, workload seconds: %.3f, maintenance seconds: %.3f\n",
+                tx, workloads / 1e9, maintenance / 1e9
+            printf "Maintenance-inclusive TPS: %.3f\n", tx * 1e9 / (workloads + maintenance)
+        }'
 fi

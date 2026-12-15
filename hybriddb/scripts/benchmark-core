@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+project=$(cd "$(dirname "$0")/.." && pwd)
+duration=${HYBRIDDB_BENCH_SECONDS:-10}
+clients=${HYBRIDDB_BENCH_CLIENTS:-4}
+rounds=${HYBRIDDB_BENCH_ROUNDS:-3}
+[[ $duration =~ ^[1-9][0-9]*$ && $clients =~ ^[1-9][0-9]*$ && $rounds =~ ^[1-9][0-9]*$ ]]
+if [ "$#" -eq 0 ]; then
+    set -- 10000 100000 500000 1000000
+fi
+for rows in "$@"; do
+    case $rows in 10000|100000|500000|1000000) ;; *) exit 2 ;; esac
+    if [ ! -s "$project/data/users-$rows.csv" ]; then
+        python3 "$project/scripts/generate_users.py" "$project/data" --rows "$rows"
+    fi
+done
+
+export HYBRIDDB_BENCH_SCRATCH=1 HYBRIDDB_LSM_CRUD=1 HYBRIDDB_INSERT_ONLY=0
+export HYBRIDDB_MEASURE_MAINTENANCE=1 HYBRIDDB_REPORT_WAL_STATS=1
+export HYBRIDDB_WARMUP=${HYBRIDDB_WARMUP:-1}
+workloads=(read miss secondary name name-miss range insert insert-bulk update delete-reinsert mixed50)
+matrix_log=$(mktemp "$project/results/core-matrix.XXXXXX")
+printf 'Benchmark matrix log %s\n' "$matrix_log"
+for rows in "$@"; do
+    for ((round = 1; round <= rounds; round++)); do
+        targets=(baseline modified)
+        if ((round % 2 == 0)); then targets=(modified baseline); fi
+        for target in "${targets[@]}"; do
+            printf 'Case %s rows=%s round=%s\n' "$target" "$rows" "$round" >>"$matrix_log"
+            compact=0
+            if [ "$target" = modified ]; then compact=1; fi
+            HYBRIDDB_COMPACT_INSERTS=$compact HYBRIDDB_COMPACT_BEFORE_WORKLOAD=0 \
+                "$project/scripts/benchmark" "$target" "$rows" "$duration" "$clients" "${workloads[@]}" >>"$matrix_log" 2>&1
+        done
+    done
+done

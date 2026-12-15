@@ -44,11 +44,13 @@
 #include "postgres.h"
 
 #include "access/amapi.h"
+#include "access/lsm_bloom_scan.h"
 #include "access/relation.h"
 #include "access/reloptions.h"
 #include "access/relscan.h"
 #include "access/tableam.h"
 #include "catalog/index.h"
+#include "catalog/pg_am_d.h"
 #include "catalog/pg_type.h"
 #include "nodes/execnodes.h"
 #include "pgstat.h"
@@ -226,6 +228,12 @@ index_insert(Relation indexRelation,
 		CheckForSerializableConflictIn(indexRelation,
 									   (ItemPointer) NULL,
 									   InvalidBlockNumber);
+
+	/* Publish coverage before the new index entry can become visible. */
+	if (lsm_shared_bloom && heapRelation &&
+		heapRelation->rd_rel->relam == LSM_TABLE_AM_OID &&
+		indexRelation->rd_rel->relam == BTREE_AM_OID && !isnull[0])
+		LsmBloomPublishIndexKey(indexRelation, values[0]);
 
 	return indexRelation->rd_indam->aminsert(indexRelation, values, isnull,
 											 heap_t_ctid, heapRelation,

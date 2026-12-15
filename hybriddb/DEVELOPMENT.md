@@ -60,6 +60,30 @@ range and sequential-insert comparison. Set `HYBRIDDB_COMPACT_INSERTS=1`
 for the compact-tail variant. The stop script removes the project's
 containers and network and preserves its named data volumes.
 
+## Core benchmark matrix
+
+Build the baseline and modified release images with `hybriddb/scripts/build`,
+then run `hybriddb/scripts/benchmark-core`. It uses fresh clusters, identical
+durability settings and container limits, and alternates engine order.
+It runs three rounds at 10,000, 100,000, 500,000 and 1,000,000 rows.
+Specify row counts as arguments to select cases. Set
+`HYBRIDDB_BENCH_SECONDS`, `HYBRIDDB_BENCH_CLIENTS` and
+`HYBRIDDB_BENCH_ROUNDS` to adjust the run. It records timings, latency
+percentiles, WAL, container CPU and peak memory, relation sizes, and
+throughput including final VACUUM and checkpoint. The LSM maintenance
+interval includes manual compaction. The one-round 10,000-row smoke
+verified both engine paths and metric generation. The full matrix
+remains outstanding.
+
+Three paired 100,000-row COPY trials used identical assertion builds
+except for monotonic MemTable insertion. Both builds used compact
+inserts, the same indexes and durability settings, and the same
+container limits. Median throughput was 150,951 rows/s before and
+156,716 rows/s after, about 3.8% higher. One of the three pairs favored
+the earlier implementation. Each run generated 48,793,240 WAL bytes.
+This measures indexed bulk COPY and does not establish a general SQL
+throughput gain.
+
 ## Indexed read validation
 
 The assertion build passed all HybridDB suites and PostgreSQL
@@ -489,8 +513,10 @@ one-million-user comparison remain open.
   using measured joint false-positive probability.
 - [x] Native integer and deterministic text equality filtering with transaction-local,
   writer-excluding coverage, explicit modes and rejection counters.
-- [ ] Concurrent writable coverage, shared registry, live rebuild and
-  adaptive mode switching.
+- [x] Opt-in bounded shared Bloom registry with writable integer and
+  deterministic text coverage, atomic publication and exact fallback.
+- [ ] Writer-friendly online Bloom rebuilding, pending-index integration
+  and adaptive mode switching.
 - [x] Native MERGE and ON CONFLICT with WAL-backed speculative completion,
   cancellation and PostgreSQL token waits.
 - [ ] Broader SQL compatibility, scalable row locking, logical decoding
@@ -548,10 +574,12 @@ same Docker limits as the test command above.
   arenas in `lsm_stage.c`. Add ownership and pin lifetime to the persistent
   publication path in `lsm_run.c` and `lsm_directory.c`. The current cache
   cannot keep an unflushed committed row recoverable through a checkpoint.
-- Writable Bloom coverage. Add indexed-key publication and invalidation
-  in the B-tree write path before widening `lsm_bloom_scan.c` beyond its
-  read-only lock. Collect sampled exact outcomes before feeding the cost
-  estimator into a runtime mode controller.
+- Shared Bloom coverage is maintained during normal writes. Building a
+  replacement still holds the table's ShareLock. A concurrent rebuild
+  needs separate build coverage that receives every newly published key,
+  including inserts that entered the index path before rebuild began.
+  Add sampled exact outcomes and timings before driving adaptive modes
+  through the cost estimator.
 - Buffered secondary maintenance. Add durable pending-entry WAL and a
   sorted batch application path at `executor/execIndexing.c` and
   `access/nbtree`. Native ordered scans currently have no pending stream
@@ -575,8 +603,33 @@ filter construction separately, with results in
 Deterministic TEXT equality and equal-memory dual filters are implemented
 in `lsm_bloom_scan.c`. The focused benchmark uses
 `BLOOM_BENCH_KEY=id|name|email` in the disposable cluster and defaults to
-one million rows. Writable coverage and adaptive mode switching remain
-open. See [Bloom coverage](docs/bloom-filters.md).
+one million rows. See [Bloom coverage](docs/bloom-filters.md).
+
+### Shared writable Bloom coverage
+
+Start the server with `lsm.shared_bloom=on` and use
+`lsm_bloom_prepare(index, distinct, mode)` in a read-only transaction.
+Modes 0, 1 and 2 select OFF, SINGLE and DUAL. The builder traverses the
+B-tree under ShareLock and publishes a complete filter before releasing
+its writer fence. B-tree insertion publishes a key before the entry is
+visible. Updates and speculative inserts follow the same path. Deletes
+and aborted inserts can leave extra positives. Readers with unsupported
+scan shapes, evicted coverage, or a changed index locator use exact
+lookup. Shared filtering also bypasses serializable scans.
+
+The registry has four fixed slots with up to 2 MiB each. Rebuild and drop
+invalidate the matching coverage. A restart leaves the index usable
+through exact lookup until the next explicit preparation.
+`lsm_bloom_stats()` in the preparing session reports shared probe and
+rejection counts for its prepared index. Coverage remains available to
+other sessions of the same role.
+
+The assertion build passed the shared Bloom fixture, ON CONFLICT, MERGE,
+native B-tree and pending-run tests. PostgreSQL `check-world` passed 229
+core SQL and 131 isolation tests. Upstream recovery TAP 013 and 021
+passed 28 assertions. The Bloom fixture covers publication while the
+preparing transaction remains open, key updates, rollback to a savepoint,
+reindex, drop and replacement, and exact fallback after crash restart.
 
 `executor/execMain.c` allows native MERGE and ON CONFLICT, and
 `lsmam.c` handles speculative WAL, token visibility and canceled
@@ -616,10 +669,11 @@ measurement. The reported runs used COPY in fresh clusters.
 - `lsm_compact` in `lsmam.c` still requires an exclusive physical rewrite.
   Online publication needs a durable run-set switch in `lsm_directory.c`
   and a reader lifetime contract before obsolete runs can be reclaimed.
-- `lsm_bloom_scan.c` still relies on a writer-excluding lock. Moving
-  coverage into shared memory requires B-tree insert publication before
-  index visibility and an invalidation handoff during DDL and rebuild.
-  Runtime adaptation still needs exact-result sampling and hysteresis.
+- `lsm_bloom_scan.c` rebuilds under ShareLock. Add a distinct build
+  generation with an index-insert handoff at each end of the build.
+  Then sample exact B-tree outcomes and stage timings to drive AUTO
+  with hysteresis. Pending-index entries require the same publication
+  guarantee before merged readers may use shared coverage.
 - `executor/execIndexing.c` and `access/nbtree` have no durable
   pending-entry stream. Introduce that stream and verify ordered merged
   reads before acknowledging deferred secondary-index maintenance.

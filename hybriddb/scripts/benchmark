@@ -10,7 +10,7 @@ esac
 rows=${2:-1000000}
 duration=${3:-10}
 clients=${4:-4}
-case $rows in 10000|100000|1000000) ;; *) exit 2 ;; esac
+case $rows in 10000|100000|500000|1000000) ;; *) exit 2 ;; esac
 [[ $duration =~ ^[1-9][0-9]*$ && $clients =~ ^[1-9][0-9]*$ ]]
 [[ -s "$project/data/users-$rows.csv" ]]
 shift "$(( $# < 4 ? $# : 4 ))"

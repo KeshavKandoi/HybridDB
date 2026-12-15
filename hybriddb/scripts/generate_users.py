@@ -18,7 +18,7 @@ LOCATIONS = (
     ("Lisbon", "Portugal"),
 )
 FIELDS = ("id", "name", "email", "age", "city", "country", "created_at", "updated_at", "status")
-SIZES = (10_000, 100_000, 1_000_000)
+SIZES = (10_000, 100_000, 500_000, 1_000_000)
 EPOCH = datetime(2020, 1, 1, tzinfo=timezone.utc)
 
 

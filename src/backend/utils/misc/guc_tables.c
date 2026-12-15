@@ -29,6 +29,7 @@
 #include "access/commit_ts.h"
 #include "access/gin.h"
 #include "access/htup_details.h"
+#include "access/lsm_bloom_scan.h"
 #include "access/lsm_stage.h"
 #include "access/slru.h"
 #include "access/toast_compression.h"
@@ -818,6 +819,17 @@ struct config_bool ConfigureNamesBool[] =
 			GUC_NOT_IN_SAMPLE
 		},
 		&lsm_pending_worker,
+		false,
+		NULL, NULL, NULL
+	},
+
+	{
+		{"lsm.shared_bloom", PGC_POSTMASTER, DEVELOPER_OPTIONS,
+			gettext_noop("Maintains shared equality Bloom coverage for explicitly prepared LSM indexes."),
+			NULL,
+			GUC_NOT_IN_SAMPLE
+		},
+		&lsm_shared_bloom,
 		false,
 		NULL, NULL, NULL
 	},
