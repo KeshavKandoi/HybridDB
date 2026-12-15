@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+set -euo pipefail
+scratch=$(mktemp -d)
+export PGDATA="$scratch/data" PGHOST="$scratch"
+cleanup() {
+    local status=$?
+    pg_ctl -w -m immediate stop >/dev/null 2>&1 || true
+    if [ "$status" -ne 0 ]; then tail -90 "$scratch/server.log" >&2 || true; fi
+    rm -rf -- "$scratch"
+}
+trap cleanup EXIT
+sql() { psql -X -v ON_ERROR_STOP=1 -At -d postgres "$@"; }
+wait_until() {
+    for attempt in {1..240}; do
+        if [ "$(sql -c "$1")" = t ]; then return; fi
+        sleep 0.025
+    done
+    echo "Timed out: $1" >&2
+    return 1
+}
+initdb --no-sync --data-checksums --locale=C -A trust >/dev/null
+pg_ctl -w -l "$scratch/server.log" -o "-k $PGHOST -c listen_addresses='' -c autovacuum=off" start >/dev/null
+sql -c 'CREATE TABLE queued (id int PRIMARY KEY, payload text) USING lsm'
+sql -c 'CREATE EXTENSION injection_points'
+write_rows() {
+    awk -v first="$1" -v last="$2" 'BEGIN {
+        for (i=0; i<6000; i++) payload=payload "x"
+        for (i=first; i<=last; i++) print i "\t" payload
+    }' | PGOPTIONS='-c lsm.pending_runs=on -c lsm.pending_worker=on' \
+        sql -c 'COPY queued FROM STDIN'
+}
+write_rows 1 3
+for id in 4 7; do
+    sql -c "SELECT injection_points_attach('lsm-pending-after-seal', 'wait')"
+    if [ "$id" = 4 ]; then
+        write_rows 4 4
+    else
+        write_rows 5 7
+    fi
+    wait_until "SELECT EXISTS (SELECT FROM pg_stat_activity
+        WHERE backend_type = 'HybridDB pending batch worker'
+        AND wait_event = 'lsm-pending-after-seal')"
+    test "$(PGOPTIONS='-c enable_seqscan=off' sql -c "SELECT length(payload) FROM queued WHERE id = $id")" = 6000
+    if [ "$id" = 4 ]; then
+        test "$(sql -c "SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+            WHERE backend_type = 'HybridDB pending batch worker'")" = t
+    fi
+    sql -c "SELECT injection_points_detach('lsm-pending-after-seal')"
+    sql -c "SELECT injection_points_wakeup('lsm-pending-after-seal')"
+    wait_until "SELECT NOT EXISTS (SELECT FROM pg_stat_activity
+        WHERE backend_type = 'HybridDB pending batch worker')"
+done
+sql -c 'VACUUM (VERBOSE) queued' >"$scratch/vacuum" 2>&1
+grep -q 'sealed 1 pending LSM batches' "$scratch/vacuum"
+test "$(sql -c 'SELECT count(*) FROM queued')" = 7
+echo 'Background sealing preserved indexed reads, resumed after termination, and left the open tail appendable'

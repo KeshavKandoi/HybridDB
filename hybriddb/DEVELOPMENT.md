@@ -20,7 +20,7 @@ HYBRIDDB_ASSERTIONS=1 hybriddb/scripts/build modified
 docker run --rm --network none --platform linux/arm64 --cpus 4 --memory 4g \
   --shm-size 512m -v "$PWD:/repo:ro" hybriddb-modified:assert bash -ec '
     make -s -C src/test/modules/injection_points install
-    for test in test-storage test-lsm-pending test-rewrite-backup test-rewrite-outcome test-rewrite-pitr test-lsm-upsert test-lsm-merge test-lsm-bloom test-lsm-shared-tail test-run-recovery test-lsm-sql test-lsm-btree test-lsm-tail test-lsm-generation test-lsm-crud; do
+    for test in test-storage test-lsm-pending-worker test-lsm-pending test-rewrite-backup test-rewrite-outcome test-rewrite-pitr test-lsm-upsert test-lsm-merge test-lsm-bloom test-lsm-shared-tail test-run-recovery test-lsm-sql test-lsm-btree test-lsm-tail test-lsm-generation test-lsm-crud; do
         /repo/hybriddb/scripts/"$test"
     done
     make -s -j4 check-world
@@ -344,6 +344,70 @@ The clean compatible build passed all 15 HybridDB scripts, PostgreSQL
 `check-world` (229 SQL and 131 isolation tests), and 28 recovery TAP
 assertions. Use the assertion validation command above to reproduce
 the suite. No performance benchmark was run.
+
+### Dedicated bounded pending-batch dispatch
+
+With `lsm.pending_runs` and the superuser-controlled
+`lsm.pending_worker` enabled, writers enqueue closed manifests when a new tail is appended. Each
+hint carries the database, relation, locator, and manifest block in a
+shared 128-entry queue. The current tail remains appendable. A native
+dynamic worker connects to the selected database and processes up to
+64 entries per launch. It conditionally locks the relation, revalidates
+its physical locator, and takes the existing LSM writer lock while
+sealing the referenced manifest. A queue entry is removed after the
+worker transaction completes. Concurrent readers use the same WAL-managed
+pages and logical TIDs throughout. Duplicate hints are coalesced.
+Queue saturation seals the closed pending manifest inline.
+
+The queue is a bounded hint index and never owns committed bytes. A
+server restart loses its hints, and VACUUM remains the durable fallback.
+A busy relation or a launch without a free worker slot leaves the hint
+for a later dispatch. Only later writes trigger worker launches. A
+startup failure before the worker installs its exit callback can leave
+dispatch disabled until restart, with VACUUM still available. There
+is no durable rediscovery index, adaptive sizing, or per-database
+fairness guarantee. Worker scope is manifest sealing. Foreground code
+still packs data pages, extends relations, emits WAL, and maintains
+native indexes. This is not a throughput claim or a completion of
+asynchronous MemTable flushing.
+
+`test-lsm-pending-worker` uses injection points to pause a sealer,
+verify indexed reads, terminate the worker, and verify that a later
+write rolls over the tail and dispatches the remaining hint without
+moving tuples. VACUUM seals the final open tail in the fixture.
+The assertion build passed all 16 HybridDB scripts. The first
+worker test exposed a missing entry in PostgreSQL's built-in worker
+registry. The registered worker passed the termination fixture.
+The assertion build also passed 28 recovery TAP assertions and
+PostgreSQL `check-world` with 229 SQL and 131 isolation tests. Use the validation command above to reproduce
+the tests.
+
+`benchmark-pending-sealing` is a four-mode smoke probe. Each mode used a
+fresh cluster, 10,000 initial rows, a primary key and unique email
+index, and 1,000 measured inserts on two clients. Containers used four
+CPUs, 4 GiB memory, and the default durability settings. The final
+VACUUM and CHECKPOINT are included in elapsed time and WAL bytes.
+Each mode completed with 11,000 rows and zero failed transactions. Run
+`hybriddb/scripts/benchmark-pending-sealing MODE` inside each disposable
+container with the repository mounted read-only. Use the original
+PostgreSQL image for `heap` and the same HybridDB assertion image for
+`synchronous`, `pending`, and `worker`.
+
+| Mode | Foreground TPS | Total ms | P50 / P95 / P99 (µs) | WAL bytes | Relation bytes |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| PostgreSQL heap | 4,752 | 242 | 345 / 707 / 1,470 | 326,776 | 1,990,656 |
+| Synchronous LSM | 4,824 | 282 | 337 / 510 / 1,649 | 17,692,368 | 18,800,640 |
+| Pending LSM | 7,058 | 164 | 264 / 358 / 636 | 1,472,952 | 2,596,864 |
+| Worker sealing the open tail (initial) | 4,882 | 264 | 354 / 591 / 1,117 | 5,384,408 | 6,479,872 |
+| Rollover-only worker (final) | 6,439 | 184 | 295 / 393 / 530 | 1,473,392 | 2,596,864 |
+
+These single short runs do not establish sustained throughput. Rollover
+dispatch reduced WAL and total elapsed time relative to sealing the open
+tail. Pending mode without a worker had the lowest measured total time.
+The final worker rerun used the same fixture and resource limits.
+Durable queue discovery after restart, fair scheduling, and moving page
+construction out of foreground writes remain open. Batches B–F and the
+one-million-user comparison remain incomplete.
 
 ## Single-node implementation checklist
 

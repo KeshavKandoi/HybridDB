@@ -12,6 +12,14 @@
 #include "postgres.h"
 
 #include "access/lsm_block.h"
+#include "access/relation.h"
+#include "access/xact.h"
+#include "catalog/pg_am_d.h"
+#include "postmaster/bgworker.h"
+#include "storage/ipc.h"
+#include "storage/lmgr.h"
+#include "storage/procsignal.h"
+#include "tcop/tcopprot.h"
 #include "access/lsm_run.h"
 #include "access/lsm_stage.h"
 #include "common/hashfn.h"
@@ -27,6 +35,7 @@
 
 bool		lsm_compact_inserts = false;
 bool		lsm_pending_runs = false;
+bool		lsm_pending_worker = false;
 bool		lsm_shared_tail_cache = false;
 
 typedef enum LsmStageState
@@ -96,6 +105,180 @@ static LsmStageGeneration *
 lsm_stage_active(LsmStage *stage)
 {
 	return &stage->generations[1 - stage->published];
+}
+
+#define LSM_PENDING_QUEUE_CAPACITY 128
+#define LSM_PENDING_WORKER_BATCH 64
+
+typedef struct LsmPendingJob
+{
+	RelFileLocator locator;
+	Oid			relid;
+	BlockNumber manifest;
+} LsmPendingJob;
+
+typedef struct LsmPendingQueue
+{
+	LWLockPadded mutex;
+	Oid			worker_db;
+	int			count;
+	LsmPendingJob jobs[LSM_PENDING_QUEUE_CAPACITY];
+} LsmPendingQueue;
+
+static void
+lsm_pending_init(void *ptr)
+{
+	LsmPendingQueue *queue = ptr;
+
+	LWLockInitialize(&queue->mutex.lock, LWLockNewTrancheId());
+}
+
+static LsmPendingQueue *
+lsm_pending_queue(void)
+{
+	bool		found;
+	LsmPendingQueue *queue;
+
+	queue = GetNamedDSMSegment("HybridDB pending batch queue", sizeof(*queue),
+							   lsm_pending_init, &found);
+	LWLockRegisterTranche(queue->mutex.lock.tranche, "HybridDB pending batches");
+	return queue;
+}
+
+/* Queue entries are hints. Durable manifests remain readable if a hint is lost. */
+static bool
+lsm_pending_enqueue(Relation rel, BlockNumber manifest)
+{
+	LsmPendingQueue *queue = lsm_pending_queue();
+	bool		queued = false;
+
+	LWLockAcquire(&queue->mutex.lock, LW_EXCLUSIVE);
+	for (int i = 0; i < queue->count; i++)
+	{
+		if (queue->jobs[i].manifest == manifest &&
+			queue->jobs[i].relid == RelationGetRelid(rel) &&
+			RelFileLocatorEquals(queue->jobs[i].locator, rel->rd_locator))
+		{
+			LWLockRelease(&queue->mutex.lock);
+			return true;
+		}
+	}
+
+	if (queue->count < LSM_PENDING_QUEUE_CAPACITY)
+	{
+		LsmPendingJob *job = &queue->jobs[queue->count++];
+
+		job->locator = rel->rd_locator;
+		job->relid = RelationGetRelid(rel);
+		job->manifest = manifest;
+		queued = true;
+	}
+	LWLockRelease(&queue->mutex.lock);
+	return queued;
+}
+
+void
+LsmStageLaunchPendingWorker(void)
+{
+	LsmPendingQueue *queue = lsm_pending_queue();
+	BackgroundWorker worker = {0};
+
+	LWLockAcquire(&queue->mutex.lock, LW_EXCLUSIVE);
+	if (!OidIsValid(queue->worker_db))
+	{
+		for (int i = 0; i < queue->count; i++)
+		{
+			if (queue->jobs[i].locator.dbOid != MyDatabaseId)
+				continue;
+			worker.bgw_flags = BGWORKER_SHMEM_ACCESS |
+				BGWORKER_BACKEND_DATABASE_CONNECTION;
+			worker.bgw_start_time = BgWorkerStart_RecoveryFinished;
+			worker.bgw_restart_time = BGW_NEVER_RESTART;
+			worker.bgw_main_arg = ObjectIdGetDatum(MyDatabaseId);
+			strlcpy(worker.bgw_library_name, "postgres", BGW_MAXLEN);
+			strlcpy(worker.bgw_function_name, "LsmPendingWorkerMain", BGW_MAXLEN);
+			strlcpy(worker.bgw_name, "HybridDB pending batch worker", BGW_MAXLEN);
+			strlcpy(worker.bgw_type, worker.bgw_name, BGW_MAXLEN);
+			if (RegisterDynamicBackgroundWorker(&worker, NULL))
+				queue->worker_db = MyDatabaseId;
+			break;
+		}
+	}
+	LWLockRelease(&queue->mutex.lock);
+}
+
+static void
+lsm_pending_worker_exit(int code, Datum arg)
+{
+	LsmPendingQueue *queue = (LsmPendingQueue *) DatumGetPointer(arg);
+
+	LWLockAcquire(&queue->mutex.lock, LW_EXCLUSIVE);
+	queue->worker_db = InvalidOid;
+	LWLockRelease(&queue->mutex.lock);
+}
+
+void
+LsmPendingWorkerMain(Datum arg)
+{
+	Oid			dbid = DatumGetObjectId(arg);
+	LsmPendingQueue *queue;
+
+	pqsignal(SIGTERM, die);
+	BackgroundWorkerUnblockSignals();
+	queue = lsm_pending_queue();
+	before_shmem_exit(lsm_pending_worker_exit, PointerGetDatum(queue));
+	BackgroundWorkerInitializeConnectionByOid(dbid, InvalidOid, 0);
+
+	for (int work = 0; work < LSM_PENDING_WORKER_BATCH; work++)
+	{
+		LsmPendingJob job;
+		Relation	rel;
+		int			index;
+
+		CHECK_FOR_INTERRUPTS();
+		LWLockAcquire(&queue->mutex.lock, LW_SHARED);
+		for (index = 0; index < queue->count; index++)
+			if (queue->jobs[index].locator.dbOid == dbid)
+				break;
+		if (index == queue->count)
+		{
+			LWLockRelease(&queue->mutex.lock);
+			break;
+		}
+		job = queue->jobs[index];
+		LWLockRelease(&queue->mutex.lock);
+
+		StartTransactionCommand();
+		if (!ConditionalLockRelationOid(job.relid, ShareUpdateExclusiveLock))
+		{
+			AbortCurrentTransaction();
+			break;
+		}
+		rel = try_relation_open(job.relid, NoLock);
+		if (rel != NULL)
+		{
+			if (rel->rd_rel->relam == LSM_TABLE_AM_OID &&
+				RelFileLocatorEquals(job.locator, rel->rd_locator))
+			{
+				uint32 seed;
+				LsmStage *stage = lsm_stage_for_locator(job.locator, &seed);
+
+				LWLockAcquire(&stage->mutex.lock, LW_EXCLUSIVE);
+				LsmRunTrySealPending(rel, job.manifest);
+				LWLockRelease(&stage->mutex.lock);
+			}
+			relation_close(rel, NoLock);
+		}
+		CommitTransactionCommand();
+
+		LWLockAcquire(&queue->mutex.lock, LW_EXCLUSIVE);
+		/* Only the registered worker removes entries. Writers append. */
+		memmove(&queue->jobs[index], &queue->jobs[index + 1],
+				(queue->count - index - 1) * sizeof(job));
+		queue->count--;
+		LWLockRelease(&queue->mutex.lock);
+	}
+	proc_exit(0);
 }
 
 LsmStage *
@@ -207,6 +390,7 @@ LsmStagePublish(LsmStage *stage, Relation rel, const LsmRun *tail)
 	const LsmMemTableEntry *entry;
 	char		bytes[LSM_RUN_MAX_BLOCKS][LSM_RUN_BLOCK_BYTES];
 	const char *blocks[LSM_RUN_MAX_BLOCKS];
+	BlockNumber previous = tail->nblocks > 0 ? tail->manifest : InvalidBlockNumber;
 
 	Assert(active->state == LSM_STAGE_ACTIVE);
 	LsmMemTableFreeze(table);
@@ -242,7 +426,17 @@ LsmStagePublish(LsmStage *stage, Relation rel, const LsmRun *tail)
 			blocks[nblocks] = bytes[nblocks];
 			nblocks++;
 		}
-		LsmRunAppend(rel, blocks, nblocks, lsm_pending_runs);
+		if (lsm_pending_runs && lsm_pending_worker)
+		{
+			BlockNumber manifest = LsmRunAppend(rel, blocks, nblocks, true);
+
+			/* The new manifest closes the previous append window. */
+			if (BlockNumberIsValid(previous) && !lsm_pending_enqueue(rel, previous))
+				LsmRunTrySealPending(rel, previous);
+			previous = manifest;
+		}
+		else
+			LsmRunAppend(rel, blocks, nblocks, lsm_pending_runs);
 	}
 
 	/* All rows are already in WAL-managed buffers when readers can see them. */

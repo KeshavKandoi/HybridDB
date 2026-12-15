@@ -189,8 +189,8 @@ LsmRunAppend(Relation rel, const char *const *blocks, uint32 nblocks, bool pendi
  * changes only their manifest, so no reader or index reference moves.
  * The caller excludes writers and relation replacement.
  */
-void
-LsmRunSealPending(Relation rel, const LsmRun *run)
+bool
+LsmRunTrySealPending(Relation rel, BlockNumber block)
 {
 	Buffer		buffer;
 	GenericXLogState *state;
@@ -198,19 +198,33 @@ LsmRunSealPending(Relation rel, const LsmRun *run)
 	LsmRunManifest *manifest;
 
 	GetCurrentTransactionId();
-	buffer = ReadBuffer(rel, run->manifest);
+	if (block >= RelationGetNumberOfBlocks(rel))
+		return false;
+	buffer = ReadBuffer(rel, block);
 	LockBuffer(buffer, BUFFER_LOCK_EXCLUSIVE);
-	lsm_run_check_page(rel, buffer, run->manifest, 0);
+	header = lsm_run_header(BufferGetPage(buffer));
+	if (PageIsNew(BufferGetPage(buffer)) || header->magic != LSM_RUN_MAGIC ||
+		header->ordinal != 0)
+	{
+		UnlockReleaseBuffer(buffer);
+		return false;
+	}
+	header = (LsmRunPageHeader *) lsm_run_check_page(rel, buffer, block, 0);
+	manifest = (LsmRunManifest *) (header + 1);
+	if (manifest->state != LSM_RUN_PENDING)
+	{
+		UnlockReleaseBuffer(buffer);
+		return false;
+	}
 	state = GenericXLogStart(rel);
 	header = lsm_run_header(GenericXLogRegisterBuffer(state, buffer, 0));
 	manifest = (LsmRunManifest *) (header + 1);
-	if (manifest->state != LSM_RUN_PENDING)
-		lsm_run_corrupt(rel, run->manifest);
 	manifest->state = LSM_RUN_SEALED;
 	header->crc = lsm_run_crc(header);
 	GenericXLogFinish(state);
 	UnlockReleaseBuffer(buffer);
 	INJECTION_POINT("lsm-pending-after-seal");
+	return true;
 }
 
 static bool
