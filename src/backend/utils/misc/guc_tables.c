@@ -31,6 +31,7 @@
 #include "access/htup_details.h"
 #include "access/lsm_bloom_scan.h"
 #include "access/lsm_stage.h"
+#include "access/nbtree.h"
 #include "access/slru.h"
 #include "access/toast_compression.h"
 #include "access/twophase.h"
@@ -813,6 +814,17 @@ struct config_bool ConfigureNamesBool[] =
 	},
 
 	{
+		{"lsm.adaptive_writes", PGC_SUSET, DEVELOPER_OPTIONS,
+			gettext_noop("Selects LSM staging based on write bursts and background maintenance delay."),
+			NULL,
+			GUC_NOT_IN_SAMPLE
+		},
+		&lsm_adaptive_writes,
+		false,
+		NULL, NULL, NULL
+	},
+
+	{
 		{"lsm.stage_batching", PGC_SUSET, DEVELOPER_OPTIONS,
 			gettext_noop("Coalesces asynchronously staged LSM records across transactions."),
 			NULL,
@@ -830,6 +842,17 @@ struct config_bool ConfigureNamesBool[] =
 			GUC_NOT_IN_SAMPLE
 		},
 		&lsm_pending_runs,
+		false,
+		NULL, NULL, NULL
+	},
+
+	{
+		{"lsm.buffered_btree", PGC_SUSET, DEVELOPER_OPTIONS,
+			gettext_noop("Buffers eligible nonunique integer B-tree entries on LSM tables."),
+			NULL,
+			GUC_NOT_IN_SAMPLE
+		},
+		&lsm_buffered_btree,
 		false,
 		NULL, NULL, NULL
 	},

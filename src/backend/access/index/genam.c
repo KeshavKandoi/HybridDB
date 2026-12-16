@@ -114,6 +114,7 @@ RelationGetIndexScan(Relation indexRelation, int nkeys, int norderbys)
 	 * transaction that was started during recovery. xactStartedInRecovery
 	 * should not be altered by index AMs.
 	 */
+	scan->xs_pending_merge = false;
 	scan->kill_prior_tuple = false;
 	scan->xactStartedInRecovery = TransactionStartedDuringRecovery();
 	scan->ignore_killed_tuples = !scan->xactStartedInRecovery;

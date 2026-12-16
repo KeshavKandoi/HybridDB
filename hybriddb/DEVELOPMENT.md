@@ -20,7 +20,7 @@ HYBRIDDB_ASSERTIONS=1 hybriddb/scripts/build modified
 docker run --rm --network none --platform linux/arm64 --cpus 4 --memory 4g \
   --shm-size 512m -v "$PWD:/repo:ro" hybriddb-modified:assert bash -ec '
     make -s -C src/test/modules/injection_points install
-    for test in test-storage test-lsm-async test-lsm-background-compaction test-lsm-pending-worker test-lsm-pending test-rewrite-backup test-rewrite-outcome test-rewrite-pitr test-lsm-upsert test-lsm-merge test-lsm-bloom test-lsm-shared-tail test-run-recovery test-lsm-sql test-lsm-btree test-lsm-btree-batch test-lsm-tail test-lsm-generation test-lsm-crud; do
+    for test in test-storage test-lsm-async test-lsm-background-compaction test-lsm-pending-worker test-lsm-pending test-rewrite-backup test-rewrite-outcome test-rewrite-pitr test-lsm-upsert test-lsm-merge test-lsm-bloom test-lsm-shared-tail test-run-recovery test-lsm-sql test-lsm-btree test-lsm-btree-batch test-lsm-pending-btree test-lsm-tail test-lsm-generation test-lsm-crud; do
         /repo/hybriddb/scripts/"$test"
     done
     make -s -j4 check-world
@@ -608,8 +608,8 @@ one-million-user comparison remain open.
 - [x] Opt-in background compaction for bounded relations with vacuum debt.
 - [ ] Online and leveled compaction, reader-aware reclamation and extent
   reuse.
-- [ ] Durable pending secondary B-tree entries, sorted batch application
-  and merged persisted/pending scans.
+- [x] WAL-backed pending entries, sorted batch application, and ordered
+  merged scans for eligible int4 and int8 secondary B-trees.
 - [x] Memory-bounded Bloom sizing and membership primitives, two seeded
   filters tested against a common key set, and an isolated cost estimator
   using measured joint false-positive probability.
@@ -619,8 +619,8 @@ one-million-user comparison remain open.
   deterministic text coverage, atomic publication and exact fallback.
 - [x] Online Bloom rebuilding with separate active and building
   generations, and sampled AUTO mode switching.
-- [ ] Bloom coverage for buffered secondary entries before negative
-  shortcuts are enabled on merged scans.
+- [x] Pending integer key publication before visibility and AUTO sampling
+  from merged scans.
 - [x] Native MERGE and ON CONFLICT with WAL-backed speculative completion,
   cancellation and PostgreSQL token waits.
 - [ ] Broader SQL compatibility, scalable row locking, logical decoding
@@ -678,14 +678,9 @@ same Docker limits as the test command above.
   transactions. The worker waits for a bounded age and freezes the page
   before conversion. Per-relation memory and flush policies still need
   measured queue residence time and maintenance debt.
-- Shared Bloom coverage receives native B-tree inserts. Integrating
-  buffered secondary indexes requires publishing their pending keys
-  before they become searchable and extending exact sampling to the
-  merged path.
-- Buffered secondary maintenance. Add durable pending-entry WAL and a
-  sorted batch application path at `executor/execIndexing.c` and
-  `access/nbtree`. Native ordered scans currently have no pending stream
-  to merge or deduplicate against the persisted stream.
+- Buffered secondary maintenance uses the existing native B-tree and
+  Bloom hooks for eligible integer keys. See the buffered secondary B-tree
+  validation section for scan fallback and remaining eligibility limits.
 - Compatibility and integration. Preserve existing CRUD and transaction
   coverage. Tuple-lock memory and logical decoding remain unresolved in
   `lsmam.c` and `access/transam`. Broader compatibility and integrated
@@ -958,15 +953,21 @@ Bloom, B-tree batch, physical backup and PITR checks.
   until the large-relation path is validated. Publication still drains
   readers via an exclusive lock. Multiple readable generations require
   reader tracking and a reclaim horizon.
-- `LsmBloomPublishIndexKey` currently covers native B-tree insertion.
-  Before enabling deferred secondary maintenance, publish the pending
-  key under the same coverage contract and sample exact outcomes from
-  the merged index path.
-- COPY now supplies bounded, sorted secondary-key batches before commit.
-  A durable pending-entry stream still needs WAL-backed storage and
-  ordered merging in native B-tree scans, with logical TID deduplication
-  and atomic retirement. The current batch path calls the existing
-  Bloom publication hook for each native insertion.
+- Deferred secondary maintenance is available with `lsm.buffered_btree=on`
+  for permanent LSM tables with eligible single-column nonunique int4 or
+  int8 B-trees. Index inserts publish keys through the existing Bloom hook
+  before appending to the WAL-backed `btp` fork. With
+  `lsm.pending_worker=on`, workers apply sorted batches and discover
+  outstanding forks after restart. Writers drain a full page or queue
+  synchronously. Primary and unique indexes use synchronous insertion.
+- Ordinary ordered MVCC index scans merge pending and persisted entries
+  by native key and logical TID and feed exact lookup outcomes to AUTO.
+  Bitmap, index-only, parallel, mark/restore and unsupported scan-key
+  shapes drain before using the native scan. Extending the merge to
+  these shapes requires accounting for their cursor or tuple-return
+  contracts in `nbtree.c` and the corresponding executor call sites.
+  Extending eligibility to other key types requires a bounded durable
+  index tuple encoding and the native comparator's collation semantics.
 - CDC still lacks logical changes for LSM row mutations. The next
   integration point is logical decoding of native LSM WAL with
   replica identity and transaction outcome handling. Row locks still
@@ -975,3 +976,40 @@ Bloom, B-tree batch, physical backup and PITR checks.
 The final race-fixed assertion build passed all twelve HybridDB test
 scripts, PostgreSQL `check-world` with 229 core SQL and 131 isolation
 tests, and upstream recovery TAP 013 and 021 with 28 assertions.
+
+
+## Buffered secondary B-tree validation
+
+`test-lsm-pending-btree` passed on an assertion build with fault
+injection. It checked ordered range scans and LIMIT against a heap
+reference, MVCC updates and deletes, savepoint rollback, concurrent
+inserts, primary-key enforcement, crash recovery before and during
+batch retirement, physical backup restore, worker startup discovery,
+TRUNCATE, integer boundary keys, and scrollable cursors. The full four-scale comparison is pending resumable
+compaction and workload adaptation.
+
+`lsm.adaptive_writes=on` selects synchronous or asynchronous publication
+when async staging, batching, and background workers are enabled. It
+uses recent write spacing, batch bytes, queue capacity, and sampled
+worker delay and materialization time. It applies hysteresis to mode
+changes, shortens the deadline under maintenance pressure, and keeps
+large or queue-constrained writes synchronous. The async fixture verified
+both paths and indexed visibility after restart. Adaptive index batch
+targets and compaction scheduling still need their own measurements.
+
+The buffered-index integration run passed 20 HybridDB scripts, 229 core
+SQL tests and 131 isolation tests. PostgreSQL recovery TAP 013 and 021
+passed all 28 assertions with the final buffered-index queue fallback.
+The adaptive write selection was validated separately with the async and
+pending B-tree fixtures.
+
+The next compaction change spans `lsmam.c`, `lsm_stage.c` and
+`catalog/storage.c`. The current replacement locator is owned by the
+copy transaction and abort cleanup can remove it. A resumable copy must
+first establish durable ownership across worker transactions, bind the
+copy cursor to that locator and its WAL horizon, and prevent recycling
+past the oldest required mutation before advancing the cursor. Keep
+the existing 4,096-block cap until large interrupted copies pass recovery
+and publication tests. The next controller integration is measuring
+per-index drain cost and compaction debt in `lsm_stage.c` before using
+them to select buffering and compaction policies.

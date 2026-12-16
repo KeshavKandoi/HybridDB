@@ -51,6 +51,7 @@ typedef enum ForkNumber
 	FSM_FORKNUM,
 	VISIBILITYMAP_FORKNUM,
 	INIT_FORKNUM,
+	BTREE_PENDING_FORKNUM,
 
 	/*
 	 * NOTE: if you add a new fork, change MAX_FORKNUM and possibly
@@ -59,7 +60,7 @@ typedef enum ForkNumber
 	 */
 } ForkNumber;
 
-#define MAX_FORKNUM		INIT_FORKNUM
+#define MAX_FORKNUM		BTREE_PENDING_FORKNUM
 
 #define FORKNAMECHARS	4		/* max chars for a fork name */
 

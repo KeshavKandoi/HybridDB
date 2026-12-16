@@ -112,6 +112,8 @@ IndexNext(IndexScanState *node)
 								   node->iss_NumScanKeys,
 								   node->iss_NumOrderByKeys);
 
+		scandesc->xs_pending_merge = node->iss_PendingMerge;
+
 		node->iss_ScanDesc = scandesc;
 
 		/*
@@ -910,6 +912,8 @@ ExecInitIndexScan(IndexScan *node, EState *estate, int eflags)
 	currentRelation = ExecOpenScanRelation(estate, node->scan.scanrelid, eflags);
 
 	indexstate->ss.ss_currentRelation = currentRelation;
+	indexstate->iss_PendingMerge =
+		(eflags & (EXEC_FLAG_BACKWARD | EXEC_FLAG_MARK)) == 0;
 	indexstate->ss.ss_currentScanDesc = NULL;	/* no heap scan here */
 
 	/*

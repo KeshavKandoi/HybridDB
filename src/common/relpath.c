@@ -35,6 +35,7 @@ const char *const forkNames[] = {
 	[FSM_FORKNUM] = "fsm",
 	[VISIBILITYMAP_FORKNUM] = "vm",
 	[INIT_FORKNUM] = "init",
+	[BTREE_PENDING_FORKNUM] = "btp",
 };
 
 StaticAssertDecl(lengthof(forkNames) == (MAX_FORKNUM + 1),

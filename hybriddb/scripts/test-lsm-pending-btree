@@ -1,0 +1,123 @@
+#!/usr/bin/env bash
+set -euo pipefail
+scratch=$(mktemp -d)
+export PGDATA="$scratch/data" PGHOST="$scratch"
+cleanup() {
+    local status=$?
+    pg_ctl -w -m immediate stop >/dev/null 2>&1 || true
+    if [ "$status" -ne 0 ]; then tail -60 "$scratch/server.log" >&2 || true; fi
+    rm -rf -- "$scratch"
+}
+trap cleanup EXIT
+sql() { psql -X -v ON_ERROR_STOP=1 -At -d postgres "$@"; }
+indexed() { PGOPTIONS='-c enable_seqscan=off -c enable_bitmapscan=off' sql "$@"; }
+start() {
+    pg_ctl -w -l "$scratch/server.log" -o "-k $PGHOST -c listen_addresses='' -c autovacuum=off -c lsm.shared_bloom=on" start >/dev/null
+}
+pending_count() {
+    sql -c CHECKPOINT >/dev/null
+    od -An -t u4 -j 28 -N 4 "$PGDATA/${index_path}_btp" | tr -d '[:space:]'
+}
+check_rows() {
+    indexed -c 'SELECT tag FROM users WHERE tag BETWEEN 3 AND 9 ORDER BY tag DESC LIMIT 35' \
+        -c 'SELECT id, tag FROM users WHERE tag=7 ORDER BY id' \
+        -c 'SELECT tag FROM users ORDER BY tag DESC NULLS FIRST LIMIT 25' \
+        -c 'SELECT tag FROM users ORDER BY tag ASC NULLS LAST LIMIT 25' >"$scratch/actual"
+    indexed -c 'SELECT tag FROM reference_users WHERE tag BETWEEN 3 AND 9 ORDER BY tag DESC LIMIT 35' \
+        -c 'SELECT id, tag FROM reference_users WHERE tag=7 ORDER BY id' \
+        -c 'SELECT tag FROM reference_users ORDER BY tag DESC NULLS FIRST LIMIT 25' \
+        -c 'SELECT tag FROM reference_users ORDER BY tag ASC NULLS LAST LIMIT 25' | diff "$scratch/actual" -
+}
+initdb --no-sync --data-checksums --locale=C -A trust >/dev/null
+start
+sql -c 'CREATE TABLE users(id int PRIMARY KEY, tag int) USING lsm' \
+    -c 'CREATE INDEX users_tag ON users(tag DESC NULLS FIRST)' \
+    -c 'CREATE TABLE reference_users (LIKE users INCLUDING ALL) USING heap'
+for table in users reference_users; do
+    sql -c "INSERT INTO $table SELECT i, CASE WHEN i%11=0 THEN NULL ELSE i%17 END FROM generate_series(1,40) i"
+done
+sql -c "BEGIN READ ONLY; SELECT lsm_bloom_prepare('users_tag', 64, 3); COMMIT"
+for table in users reference_users; do
+    PGOPTIONS='-c lsm.buffered_btree=on' sql -c "INSERT INTO $table SELECT i, i%17 FROM generate_series(41,140) i" \
+        -c "UPDATE $table SET tag=7 WHERE id=41" -c "DELETE FROM $table WHERE id=42" \
+        -c "BEGIN; SAVEPOINT s; INSERT INTO $table VALUES (141,7);
+            UPDATE $table SET tag=7 WHERE id=43; ROLLBACK TO s; COMMIT"
+done
+PGOPTIONS='-c lsm.buffered_btree=on' sql -c 'INSERT INTO users VALUES (144,9999)'
+sql -c 'INSERT INTO reference_users VALUES (144,9999)'
+test "$(indexed -c 'SELECT id FROM users WHERE tag=9999')" = 144
+test "$(indexed -c 'SELECT count(*) FROM users WHERE tag=9998')" = 0
+index_path=$(sql -c "SELECT pg_relation_filepath('users_tag')")
+before=$(pending_count)
+test "$before" -ge 100
+check_rows
+test "$(pending_count)" = "$before"
+PGOPTIONS='-c lsm.buffered_btree=on' sql -c 'INSERT INTO users VALUES (143,7)'
+sql -c 'INSERT INTO reference_users VALUES (143,7)'
+pg_ctl -w -m immediate stop >/dev/null
+start
+check_rows
+test "$(pending_count)" -eq "$((before + 1))"
+
+if pg_config --configure | grep -q -- '--enable-injection-points'; then
+    sql -c 'CREATE EXTENSION injection_points' \
+        -c "SELECT injection_points_attach('lsm-btree-after-pending-insert', 'wait')"
+    PGOPTIONS='-c lsm.buffered_btree=on -c lsm.pending_worker=on' \
+        sql -c 'INSERT INTO users VALUES (142,7)'
+    sql -c 'INSERT INTO reference_users VALUES (142,7)'
+    for attempt in {1..240}; do
+        if [ "$(sql -c "SELECT EXISTS (SELECT FROM pg_stat_activity
+            WHERE wait_event='lsm-btree-after-pending-insert')")" = t ]; then break; fi
+        sleep .025
+    done
+    test "$attempt" -lt 240
+    check_rows
+    sql -c 'CREATE TABLE barrier (i int)' -c 'INSERT INTO barrier VALUES (1)'
+    pg_ctl -w -m immediate stop >/dev/null
+    start
+    check_rows
+fi
+
+sql -c 'VACUUM users'
+test "$(pending_count)" = 0
+check_rows
+if PGOPTIONS='-c lsm.buffered_btree=on' sql -c 'INSERT INTO users VALUES (41,9)' >"$scratch/duplicate" 2>&1; then exit 1; fi
+grep -q 'duplicate key value violates unique constraint' "$scratch/duplicate"
+for worker in 0 1 2 3; do
+    PGOPTIONS='-c lsm.buffered_btree=on' sql -c "INSERT INTO users
+        SELECT i, i%17 FROM generate_series(1000+$worker*200,1199+$worker*200) i" >"$scratch/writer-$worker" &
+    writers[$worker]=$!
+done
+for writer in "${writers[@]}"; do wait "$writer"; done
+sql -c 'INSERT INTO reference_users SELECT i, i%17 FROM generate_series(1000,1799) i'
+check_rows
+test "$(indexed -c 'SELECT count(*) FROM users WHERE tag BETWEEN 0 AND 16')" =      "$(indexed -c 'SELECT count(*) FROM reference_users WHERE tag BETWEEN 0 AND 16')"
+pg_basebackup -c fast -D "$scratch/backup" -X stream
+pg_ctl -w -m immediate stop >/dev/null
+PGDATA="$scratch/backup" pg_ctl -w -l "$scratch/server.log"     -o "-k $PGHOST -c listen_addresses='' -c autovacuum=off" start >/dev/null
+export PGDATA="$scratch/backup"
+check_rows
+test "$(pending_count)" -gt 0
+pg_ctl -w -m immediate stop >/dev/null
+pg_ctl -w -l "$scratch/server.log" \
+    -o "-k $PGHOST -c listen_addresses='' -c autovacuum=off -c lsm.pending_worker=on" start >/dev/null
+for attempt in {1..80}; do
+    if [ "$(pending_count)" = 0 ]; then break; fi
+    sleep .05
+done
+test "$attempt" -lt 80
+check_rows
+sql -c 'TRUNCATE users'
+test "$(indexed -c 'SELECT count(*) FROM users WHERE tag=7')" = 0
+sql -c 'CREATE TABLE wide_keys(id int PRIMARY KEY, tag bigint) USING lsm' \
+    -c 'CREATE INDEX wide_tag ON wide_keys(tag)'
+sql -c 'INSERT INTO wide_keys VALUES (1, 0), (2, NULL)'
+PGOPTIONS='-c lsm.buffered_btree=on -c lsm.pending_worker=off' sql -c \
+    "INSERT INTO wide_keys VALUES (3, '-9223372036854775808'), (4, '9223372036854775807'), (5, -1)"
+indexed -c 'SELECT tag FROM wide_keys WHERE tag IS NOT NULL ORDER BY tag' >"$scratch/wide"
+printf '%s\n' -9223372036854775808 -1 0 9223372036854775807 | diff "$scratch/wide" -
+indexed -c 'BEGIN; DECLARE tags SCROLL CURSOR FOR SELECT tag FROM wide_keys ORDER BY tag;
+    FETCH FORWARD 3 FROM tags; FETCH BACKWARD 2 FROM tags; COMMIT' >"$scratch/cursor"
+grep -qx -- '-9223372036854775808' "$scratch/cursor"
+test "$(grep -c '^-[01]$' "$scratch/cursor")" = 2
+echo 'Durable pending B-trees preserved ordered scans, Bloom coverage and crash-safe batch application'

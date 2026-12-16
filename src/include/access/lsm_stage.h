@@ -21,11 +21,13 @@ extern PGDLLIMPORT bool lsm_compact_inserts;
 extern PGDLLIMPORT bool lsm_pending_runs;
 extern PGDLLIMPORT bool lsm_async_runs;
 extern PGDLLIMPORT bool lsm_stage_batching;
+extern PGDLLIMPORT bool lsm_adaptive_writes;
 extern PGDLLIMPORT int lsm_stage_flush_delay;
 extern PGDLLIMPORT bool lsm_pending_worker;
 extern PGDLLIMPORT bool lsm_background_compaction;
 #define LSM_BACKGROUND_COMPACT_MAX_BLOCKS 4096
 extern void LsmStageScheduleCompaction(Relation rel);
+extern bool LsmStageScheduleIndexDrain(Relation rel);
 extern bool LsmCompactRelationOnline(Relation rel);
 typedef struct LsmCompactionState
 {

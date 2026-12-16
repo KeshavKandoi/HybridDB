@@ -20,9 +20,20 @@
 
 #include "portability/instr_time.h"
 
+#include "access/genam.h"
 #include "access/nbtree.h"
+#include "access/generic_xlog.h"
+#include "catalog/storage_xlog.h"
+#include "catalog/pg_am_d.h"
+#include "access/lsm_stage.h"
+#include "catalog/pg_opfamily_d.h"
+#include "catalog/pg_type_d.h"
+#include "utils/fmgroids.h"
+#include "utils/injection_point.h"
+#include "utils/snapmgr.h"
 #include "access/lsm_bloom_scan.h"
 #include "access/relscan.h"
+#include "access/table.h"
 #include "access/xloginsert.h"
 #include "commands/progress.h"
 #include "commands/vacuum.h"
@@ -175,6 +186,259 @@ btbuildempty(Relation index)
 	smgr_bulk_finish(bulkstate);
 }
 
+#define BT_PENDING_MAGIC 0x42545031U
+#define BT_PENDING_LOCK InvalidBlockNumber
+
+bool		lsm_buffered_btree = false;
+
+typedef struct BTPendingEntry
+{
+	int64		key;
+	ItemPointerData tid;
+} BTPendingEntry;
+
+typedef struct BTPendingPage
+{
+	uint32		magic;
+	uint32		count;
+	BTPendingEntry entries[FLEXIBLE_ARRAY_MEMBER];
+} BTPendingPage;
+
+#define BT_PENDING_CAPACITY \
+	((BLCKSZ - MAXALIGN(SizeOfPageHeaderData) - offsetof(BTPendingPage, entries)) / sizeof(BTPendingEntry))
+
+typedef struct BTPendingMerge
+{
+	uint32		count;
+	uint32		position;
+	bool		native_ready;
+	bool		native_done;
+	bool		native_null;
+	bool		have_last;
+	BTPendingEntry native;
+	BTPendingEntry last;
+	BTPendingEntry entries[BT_PENDING_CAPACITY];
+} BTPendingMerge;
+
+static bool btgettuple_native(IndexScanDesc scan, ScanDirection dir);
+
+static bool
+bt_pending_supported(Relation index)
+{
+	Oid			type = TupleDescAttr(RelationGetDescr(index), 0)->atttypid;
+
+	return !index->rd_index->indisunique &&
+		!index->rd_index->indisexclusion &&
+		index->rd_index->indnatts == 1 &&
+		index->rd_index->indkey.values[0] > 0 &&
+		index->rd_opfamily[0] == INTEGER_BTREE_FAM_OID &&
+		((type == INT4OID && index_getprocid(index, 1, BTORDER_PROC) == F_BTINT4CMP) ||
+		 (type == INT8OID && index_getprocid(index, 1, BTORDER_PROC) == F_BTINT8CMP));
+}
+
+static Datum
+bt_pending_datum(Relation index, int64 key)
+{
+	if (TupleDescAttr(RelationGetDescr(index), 0)->atttypid == INT4OID)
+		return Int32GetDatum((int32) key);
+	return Int64GetDatum(key);
+}
+
+static BTPendingPage *
+bt_pending_page(Relation index, Buffer buffer)
+{
+	Page		page = BufferGetPage(buffer);
+	BTPendingPage *pending = (BTPendingPage *) PageGetContents(page);
+
+	if (pending->magic != BT_PENDING_MAGIC ||
+		pending->count > BT_PENDING_CAPACITY ||
+		((PageHeader) page)->pd_upper != BLCKSZ ||
+		((PageHeader) page)->pd_special != BLCKSZ ||
+		((PageHeader) page)->pd_lower !=
+		MAXALIGN(SizeOfPageHeaderData) + offsetof(BTPendingPage, entries) +
+		pending->count * sizeof(BTPendingEntry))
+		ereport(ERROR,
+				(errcode(ERRCODE_INDEX_CORRUPTED),
+				 errmsg("invalid pending entries in index \"%s\"",
+						RelationGetRelationName(index))));
+	return pending;
+}
+
+static bool
+bt_pending_exists(Relation index, const BTPendingEntry *entry)
+{
+	IndexScanDesc scan;
+	ScanKeyData key;
+	Oid			equality;
+	bool		found = false;
+
+	equality = TupleDescAttr(RelationGetDescr(index), 0)->atttypid == INT4OID ?
+		F_INT4EQ : F_INT8EQ;
+	ScanKeyInit(&key, 1, BTEqualStrategyNumber, equality,
+				bt_pending_datum(index, entry->key));
+	scan = btbeginscan(index, 1, 0);
+	scan->xs_snapshot = SnapshotAny;
+	scan->parallel_scan = NULL;
+	scan->ignore_killed_tuples = false;
+	btrescan(scan, &key, 1, NULL, 0);
+	while (btgettuple_native(scan, ForwardScanDirection))
+	{
+		if (ItemPointerEquals(&scan->xs_heaptid, (ItemPointer) &entry->tid))
+		{
+			found = true;
+			break;
+		}
+	}
+	btendscan(scan);
+	IndexScanEnd(scan);
+	return found;
+}
+
+static int
+bt_pending_compare(const void *left, const void *right, void *arg)
+{
+	const BTPendingEntry *a = left;
+	const BTPendingEntry *b = right;
+	Relation	index = arg;
+
+	if (a->key != b->key)
+		return ((a->key < b->key) != ((index->rd_indoption[0] & INDOPTION_DESC) != 0)) ?
+			-1 : 1;
+	return ItemPointerCompare((ItemPointer) &a->tid, (ItemPointer) &b->tid);
+}
+
+static void
+bt_pending_drain_locked(Relation index, Relation heap)
+{
+	Buffer		buffer;
+	BTPendingPage *pending;
+	BTPendingEntry entries[BT_PENDING_CAPACITY];
+	uint32		count;
+	GenericXLogState *state;
+	Page		image;
+
+	if (!smgrexists(RelationGetSmgr(index), BTREE_PENDING_FORKNUM) ||
+		smgrnblocks(RelationGetSmgr(index), BTREE_PENDING_FORKNUM) == 0)
+		return;
+	buffer = ReadBufferExtended(index, BTREE_PENDING_FORKNUM, 0, RBM_NORMAL, NULL);
+	LockBuffer(buffer, BUFFER_LOCK_SHARE);
+	if (PageIsNew(BufferGetPage(buffer)))
+	{
+		UnlockReleaseBuffer(buffer);
+		return;
+	}
+	pending = bt_pending_page(index, buffer);
+	count = pending->count;
+	memcpy(entries, pending->entries, count * sizeof(*entries));
+	LockBuffer(buffer, BUFFER_LOCK_UNLOCK);
+	if (count == 0)
+	{
+		ReleaseBuffer(buffer);
+		return;
+	}
+	if (RecoveryInProgress())
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("pending LSM B-tree entries require a writable primary")));
+
+	qsort_arg(entries, count, sizeof(*entries), bt_pending_compare, index);
+	for (uint32 i = 0; i < count; i++)
+	{
+		Datum		value;
+		bool		isnull = false;
+		IndexTuple	tuple;
+
+		CHECK_FOR_INTERRUPTS();
+		if (bt_pending_exists(index, &entries[i]))
+			continue;
+		value = bt_pending_datum(index, entries[i].key);
+		tuple = index_form_tuple(RelationGetDescr(index), &value, &isnull);
+		tuple->t_tid = entries[i].tid;
+		_bt_doinsert(index, tuple, UNIQUE_CHECK_NO, false, heap);
+		pfree(tuple);
+		INJECTION_POINT("lsm-btree-after-pending-insert");
+	}
+	LockBuffer(buffer, BUFFER_LOCK_EXCLUSIVE);
+	state = GenericXLogStart(index);
+	image = GenericXLogRegisterBuffer(state, buffer, 0);
+	pending = (BTPendingPage *) PageGetContents(image);
+	pending->count = 0;
+	((PageHeader) image)->pd_lower =
+		MAXALIGN(SizeOfPageHeaderData) + offsetof(BTPendingPage, entries);
+	GenericXLogFinish(state);
+	UnlockReleaseBuffer(buffer);
+}
+
+void
+LsmBtreeDrainPending(Relation index)
+{
+	Relation	heap;
+
+	if (!bt_pending_supported(index) ||
+		!smgrexists(RelationGetSmgr(index), BTREE_PENDING_FORKNUM))
+		return;
+	heap = table_open(index->rd_index->indrelid, AccessShareLock);
+	LockPage(index, BT_PENDING_LOCK, ExclusiveLock);
+	bt_pending_drain_locked(index, heap);
+	UnlockPage(index, BT_PENDING_LOCK, ExclusiveLock);
+	table_close(heap, AccessShareLock);
+}
+
+static void
+bt_pending_append(Relation index, Relation heap, Datum value, ItemPointer tid)
+{
+	SMgrRelation storage;
+	Buffer		buffer;
+	BTPendingPage *pending;
+	GenericXLogState *state;
+	Page		image;
+	bool		initialize;
+
+	LockPage(index, BT_PENDING_LOCK, ExclusiveLock);
+	storage = RelationGetSmgr(index);
+	if (!smgrexists(storage, BTREE_PENDING_FORKNUM))
+		smgrcreate(storage, BTREE_PENDING_FORKNUM, false);
+	if (smgrnblocks(storage, BTREE_PENDING_FORKNUM) == 0)
+	{
+		buffer = ExtendBufferedRel(BMR_REL(index), BTREE_PENDING_FORKNUM,
+								   NULL, EB_LOCK_FIRST);
+	}
+	else
+	{
+		buffer = ReadBufferExtended(index, BTREE_PENDING_FORKNUM, 0, RBM_NORMAL, NULL);
+		LockBuffer(buffer, BUFFER_LOCK_EXCLUSIVE);
+	}
+	initialize = PageIsNew(BufferGetPage(buffer));
+	if (!initialize && bt_pending_page(index, buffer)->count == BT_PENDING_CAPACITY)
+	{
+		UnlockReleaseBuffer(buffer);
+		bt_pending_drain_locked(index, heap);
+		buffer = ReadBufferExtended(index, BTREE_PENDING_FORKNUM, 0, RBM_NORMAL, NULL);
+		LockBuffer(buffer, BUFFER_LOCK_EXCLUSIVE);
+	}
+
+	state = GenericXLogStart(index);
+	image = GenericXLogRegisterBuffer(state, buffer, initialize ? GENERIC_XLOG_FULL_IMAGE : 0);
+	if (initialize)
+	{
+		log_smgrcreate(&index->rd_locator, BTREE_PENDING_FORKNUM);
+		PageInit(image, BLCKSZ, 0);
+	}
+	pending = (BTPendingPage *) PageGetContents(image);
+	if (initialize)
+		pending->magic = BT_PENDING_MAGIC;
+	pending->entries[pending->count].key =
+		TupleDescAttr(RelationGetDescr(index), 0)->atttypid == INT4OID ?
+		DatumGetInt32(value) : DatumGetInt64(value);
+	pending->entries[pending->count++].tid = *tid;
+	((PageHeader) image)->pd_lower =
+		MAXALIGN(SizeOfPageHeaderData) + offsetof(BTPendingPage, entries) +
+		pending->count * sizeof(BTPendingEntry);
+	GenericXLogFinish(state);
+	UnlockReleaseBuffer(buffer);
+	UnlockPage(index, BT_PENDING_LOCK, ExclusiveLock);
+}
+
 /*
  *	btinsert() -- insert an index tuple into a btree.
  *
@@ -191,6 +455,18 @@ btinsert(Relation rel, Datum *values, bool *isnull,
 	bool		result;
 	IndexTuple	itup;
 
+	if (lsm_buffered_btree && heapRel &&
+		heapRel->rd_rel->relam == LSM_TABLE_AM_OID &&
+		checkUnique == UNIQUE_CHECK_NO && !isnull[0] &&
+		RelationNeedsWAL(rel) && rel->rd_index->indisvalid &&
+		rel->rd_index->indisready && bt_pending_supported(rel))
+	{
+		bt_pending_append(rel, heapRel, values[0], ht_ctid);
+		if (lsm_pending_worker && !LsmStageScheduleIndexDrain(rel))
+			LsmBtreeDrainPending(rel);
+		return true;
+	}
+
 	/* generate an index tuple */
 	itup = index_form_tuple(RelationGetDescr(rel), values, isnull);
 	itup->t_tid = *ht_ctid;
@@ -202,11 +478,215 @@ btinsert(Relation rel, Datum *values, bool *isnull,
 	return result;
 }
 
-/*
- *	btgettuple() -- Get the next tuple in the scan.
- */
+static bool
+bt_pending_matches_scan(IndexScanDesc scan, Datum value)
+{
+	for (int i = 0; i < scan->numberOfKeys; i++)
+	{
+		ScanKey		key = &scan->keyData[i];
+
+		if (key->sk_flags & SK_ISNULL)
+		{
+			if ((key->sk_flags & SK_SEARCHNOTNULL) == 0)
+				return false;
+		}
+		else if (!DatumGetBool(FunctionCall2Coll(&key->sk_func, key->sk_collation,
+												value, key->sk_argument)))
+			return false;
+	}
+	return true;
+}
+
+static bool
+bt_pending_begin_merge(IndexScanDesc scan)
+{
+	Relation	index = scan->indexRelation;
+	BTScanOpaque so = (BTScanOpaque) scan->opaque;
+	BTPendingMerge *merge;
+	Buffer		buffer;
+	bool		heapkeyspace;
+	bool		allequalimage;
+
+	if (!scan->xs_pending_merge || scan->xs_want_itup ||
+		scan->parallel_scan || !IsMVCCSnapshot(scan->xs_snapshot) ||
+		!scan->heapRelation ||
+		scan->heapRelation->rd_rel->relam != LSM_TABLE_AM_OID ||
+		!bt_pending_supported(index) ||
+		!smgrexists(RelationGetSmgr(index), BTREE_PENDING_FORKNUM))
+		return false;
+
+	for (int i = 0; i < scan->numberOfKeys; i++)
+		if (scan->keyData[i].sk_attno != 1 ||
+			scan->keyData[i].sk_flags & ~(SK_ISNULL | SK_SEARCHNULL | SK_SEARCHNOTNULL))
+			return false;
+	_bt_metaversion(index, &heapkeyspace, &allequalimage);
+	if (!heapkeyspace)
+		return false;
+
+	if (smgrnblocks(RelationGetSmgr(index), BTREE_PENDING_FORKNUM) == 0)
+		return true;
+	buffer = ReadBufferExtended(index, BTREE_PENDING_FORKNUM, 0, RBM_NORMAL, NULL);
+	LockBuffer(buffer, BUFFER_LOCK_SHARE);
+	merge = palloc0(sizeof(*merge));
+	if (!PageIsNew(BufferGetPage(buffer)))
+	{
+		BTPendingPage *pending = bt_pending_page(index, buffer);
+
+		merge->count = pending->count;
+		memcpy(merge->entries, pending->entries,
+			   merge->count * sizeof(*merge->entries));
+	}
+	UnlockReleaseBuffer(buffer);
+
+	if (merge->count == 0)
+	{
+		pfree(merge);
+		return true;
+	}
+	qsort_arg(merge->entries, merge->count, sizeof(*merge->entries), bt_pending_compare, index);
+	so->pending_merge = merge;
+	if (so->currTuples == NULL)
+	{
+		so->currTuples = palloc(BLCKSZ * 2);
+		so->markTuples = so->currTuples + BLCKSZ;
+	}
+	return true;
+}
+
+static int
+bt_pending_scan_compare(IndexScanDesc scan, ScanDirection dir,
+						const BTPendingEntry *left, const BTPendingEntry *right)
+{
+	int			cmp = bt_pending_compare(left, right, scan->indexRelation);
+
+	return ScanDirectionIsBackward(dir) ? -cmp : cmp;
+}
+
+static bool
+bt_pending_gettuple(IndexScanDesc scan, ScanDirection dir)
+{
+	BTScanOpaque so = (BTScanOpaque) scan->opaque;
+	BTPendingMerge *merge = so->pending_merge;
+
+	for (;;)
+	{
+		const BTPendingEntry *pending = NULL;
+		BTPendingEntry entry;
+
+		if (!merge->native_done && !merge->native_ready)
+		{
+			scan->kill_prior_tuple = false;
+			scan->xs_want_itup = true;
+			merge->native_ready = btgettuple_native(scan, dir);
+			scan->xs_want_itup = false;
+			if (merge->native_ready)
+			{
+				bool		isnull;
+				Datum		value = index_getattr(scan->xs_itup, 1,
+												 scan->xs_itupdesc, &isnull);
+
+				merge->native_null = isnull;
+				if (isnull)
+				{
+					bool		first = (scan->indexRelation->rd_indoption[0] &
+										 INDOPTION_NULLS_FIRST) != 0;
+
+					if (first != ScanDirectionIsBackward(dir))
+					{
+						merge->native_ready = false;
+						return true;
+					}
+					merge->native.key = 0;
+				}
+				else
+					merge->native.key =
+						TupleDescAttr(scan->xs_itupdesc, 0)->atttypid == INT4OID ?
+						DatumGetInt32(value) : DatumGetInt64(value);
+				merge->native.tid = scan->xs_heaptid;
+			}
+			else
+				merge->native_done = true;
+		}
+
+		while (merge->position < merge->count)
+		{
+			uint32		i = ScanDirectionIsBackward(dir) ?
+				merge->count - 1 - merge->position : merge->position;
+
+			pending = &merge->entries[i];
+			if (bt_pending_matches_scan(scan, bt_pending_datum(scan->indexRelation,
+															 pending->key)))
+				break;
+			pending = NULL;
+			merge->position++;
+		}
+
+		if (!pending && !merge->native_ready)
+			return false;
+		if (pending && (!merge->native_ready ||
+						merge->native_null ||
+						bt_pending_scan_compare(scan, dir, pending, &merge->native) <= 0))
+		{
+			entry = *pending;
+			merge->position++;
+		}
+		else
+		{
+			entry = merge->native;
+			merge->native_ready = false;
+		}
+		if (merge->have_last && ItemPointerEquals(&entry.tid, &merge->last.tid))
+			continue;
+		merge->last = entry;
+		merge->have_last = true;
+		scan->xs_heaptid = entry.tid;
+		scan->xs_recheck = false;
+		return true;
+	}
+}
+
 bool
 btgettuple(IndexScanDesc scan, ScanDirection dir)
+{
+	BTScanOpaque so = (BTScanOpaque) scan->opaque;
+
+	if (!so->pending_checked)
+	{
+		LsmBloomSample sample = {0};
+		instr_time	start;
+		instr_time	end;
+		bool		found;
+
+		if (!bt_pending_begin_merge(scan))
+			LsmBtreeDrainPending(scan->indexRelation);
+		so->pending_checked = true;
+		if (so->pending_merge)
+		{
+			if (LsmBloomRejectScan(scan, &sample))
+			{
+				so->pending_merge->position = so->pending_merge->count;
+				so->pending_merge->native_done = true;
+				return false;
+			}
+			if (sample.token)
+				INSTR_TIME_SET_CURRENT(start);
+			found = bt_pending_gettuple(scan, dir);
+			if (sample.token)
+			{
+				INSTR_TIME_SET_CURRENT(end);
+				INSTR_TIME_SUBTRACT(end, start);
+				LsmBloomRecordSample(scan, &sample, found, INSTR_TIME_GET_NANOSEC(end));
+			}
+			return found;
+		}
+	}
+	if (so->pending_merge)
+		return bt_pending_gettuple(scan, dir);
+	return btgettuple_native(scan, dir);
+}
+
+static bool
+btgettuple_native(IndexScanDesc scan, ScanDirection dir)
 {
 	BTScanOpaque so = (BTScanOpaque) scan->opaque;
 	bool		res;
@@ -228,7 +708,7 @@ btgettuple(IndexScanDesc scan, ScanDirection dir)
 			instr_time	start;
 			instr_time	end;
 
-			if (LsmBloomRejectScan(scan, &sample))
+			if (!so->pending_merge && LsmBloomRejectScan(scan, &sample))
 				return false;
 			if (sample.token)
 				INSTR_TIME_SET_CURRENT(start);
@@ -288,6 +768,7 @@ btgetbitmap(IndexScanDesc scan, TIDBitmap *tbm)
 	int64		ntids = 0;
 	ItemPointer heapTid;
 
+	LsmBtreeDrainPending(scan->indexRelation);
 	/* Each loop iteration performs another primitive index scan */
 	do
 	{
@@ -348,6 +829,8 @@ btbeginscan(Relation rel, int nkeys, int norderbys)
 	else
 		so->keyData = NULL;
 
+	so->pending_checked = false;
+	so->pending_merge = NULL;
 	so->needPrimScan = false;
 	so->scanBehind = false;
 	so->arrayKeys = NULL;
@@ -391,6 +874,12 @@ btrescan(IndexScanDesc scan, ScanKey scankey, int nscankeys,
 	}
 
 	so->markItemIndex = -1;
+	so->pending_checked = false;
+	if (so->pending_merge)
+	{
+		pfree(so->pending_merge);
+		so->pending_merge = NULL;
+	}
 	so->needPrimScan = false;
 	so->scanBehind = false;
 	BTScanPosUnpinIfPinned(so->markPos);
@@ -462,6 +951,8 @@ btendscan(IndexScanDesc scan)
 	if (so->currTuples != NULL)
 		pfree(so->currTuples);
 	/* so->markTuples should not be pfree'd, see btrescan */
+	if (so->pending_merge)
+		pfree(so->pending_merge);
 	pfree(so);
 }
 
@@ -858,6 +1349,7 @@ btbulkdelete(IndexVacuumInfo *info, IndexBulkDeleteResult *stats,
 	Relation	rel = info->index;
 	BTCycleId	cycleid;
 
+	LsmBtreeDrainPending(rel);
 	/* allocate stats if first time through, else re-use existing struct */
 	if (stats == NULL)
 		stats = (IndexBulkDeleteResult *) palloc0(sizeof(IndexBulkDeleteResult));

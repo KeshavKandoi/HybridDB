@@ -1039,6 +1039,8 @@ typedef struct BTArrayKeyInfo
 
 typedef struct BTScanOpaqueData
 {
+	bool		pending_checked;
+	struct BTPendingMerge *pending_merge;
 	/* these fields are set by _bt_preprocess_keys(): */
 	bool		qual_ok;		/* false if qual can never be satisfied */
 	int			numberOfKeys;	/* number of preprocessed scan keys */
@@ -1168,6 +1170,8 @@ extern bool btinsert(Relation rel, Datum *values, bool *isnull,
 					 IndexUniqueCheck checkUnique,
 					 bool indexUnchanged,
 					 struct IndexInfo *indexInfo);
+extern PGDLLIMPORT bool lsm_buffered_btree;
+extern void LsmBtreeDrainPending(Relation index);
 extern IndexScanDesc btbeginscan(Relation rel, int nkeys, int norderbys);
 extern Size btestimateparallelscan(int nkeys, int norderbys);
 extern void btinitparallelscan(void *target);

@@ -64,6 +64,26 @@ test "$(PGOPTIONS='-c enable_seqscan=off -c enable_bitmapscan=off' \
     sql -c 'SELECT count(*) FROM batched_rows WHERE tag=2')" = 1
 echo 'Concurrent single-row transactions shared an active page across WAL replay and mutation'
 
+if pg_config --configure | grep -q -- '--enable-injection-points'; then
+    sql -c 'CREATE EXTENSION injection_points' \
+        -c 'CREATE TABLE adaptive_rows (id int PRIMARY KEY) USING lsm' \
+        -c "SELECT injection_points_attach('lsm-staged-after-wal', 'error')"
+    adaptive='-c lsm.async_runs=on -c lsm.pending_worker=on -c lsm.adaptive_writes=on -c lsm.stage_flush_delay=1000'
+    PGOPTIONS="$adaptive" sql -c 'INSERT INTO adaptive_rows VALUES (1)'
+    if PGOPTIONS="$adaptive" sql -c 'INSERT INTO adaptive_rows VALUES (2)' \
+        -c 'INSERT INTO adaptive_rows VALUES (3)' -c 'INSERT INTO adaptive_rows VALUES (4)' \
+        -c 'INSERT INTO adaptive_rows VALUES (5)' -c 'INSERT INTO adaptive_rows VALUES (6)' \
+        >"$scratch/adaptive.log" 2>&1; then exit 1; fi
+    grep -q 'error triggered for injection point lsm-staged-after-wal' "$scratch/adaptive.log"
+    sql -c "SELECT injection_points_detach('lsm-staged-after-wal')"
+    for id in {2..6}; do
+        PGOPTIONS="$adaptive" sql -c "INSERT INTO adaptive_rows VALUES ($id) ON CONFLICT DO NOTHING"
+    done
+    pg_ctl -w -m immediate stop >/dev/null
+    start
+    test "$(PGOPTIONS='-c enable_seqscan=off' sql -c 'SELECT count(*) FROM adaptive_rows WHERE id BETWEEN 1 AND 6')" = 6
+fi
+
 sql -c 'CREATE TABLE async_rows (id int PRIMARY KEY, tag int, name text) USING lsm'     -c 'CREATE INDEX async_rows_tag ON async_rows(tag)'     -c 'CREATE TABLE heap_rows (LIKE async_rows INCLUDING ALL) USING heap'     -c "INSERT INTO heap_rows SELECT i, i%13, repeat(md5(i::text),16) FROM generate_series(1,400) i"
 sql -c 'COPY heap_rows TO STDOUT' |
     PGOPTIONS='-c lsm.async_runs=on' sql -c 'COPY async_rows FROM STDIN'
@@ -141,7 +161,7 @@ restore after 55480 3
 check_rows
 
 if pg_config --configure | grep -q -- '--enable-injection-points'; then
-    sql -c 'CREATE EXTENSION injection_points'         -c 'CREATE TABLE interrupted_rows (id int PRIMARY KEY) USING lsm'         -c "SELECT injection_points_attach('lsm-materialize-after-wal', 'wait')"
+    sql -c 'CREATE EXTENSION IF NOT EXISTS injection_points'         -c 'CREATE TABLE interrupted_rows (id int PRIMARY KEY) USING lsm'         -c "SELECT injection_points_attach('lsm-materialize-after-wal', 'wait')"
     PGOPTIONS='-c lsm.async_runs=on -c lsm.pending_worker=on -c lsm.stage_flush_delay=800' \
         sql -c 'INSERT INTO interrupted_rows VALUES (1)' -c 'INSERT INTO interrupted_rows VALUES (2)'
     test "$(sql -c "SELECT pg_relation_size('interrupted_rows') = current_setting('block_size')::int")" = t

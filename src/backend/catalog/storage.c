@@ -1521,6 +1521,13 @@ RelationTruncate(Relation rel, BlockNumber nblocks)
 		}
 	}
 
+	if (nblocks == 0 && smgrexists(reln, BTREE_PENDING_FORKNUM))
+	{
+		forks[nforks] = BTREE_PENDING_FORKNUM;
+		old_blocks[nforks] = smgrnblocks(reln, BTREE_PENDING_FORKNUM);
+		blocks[nforks++] = 0;
+	}
+
 	RelationPreTruncate(rel);
 
 	/*
@@ -1578,6 +1585,8 @@ RelationTruncate(Relation rel, BlockNumber nblocks)
 		xlrec.blkno = nblocks;
 		xlrec.rlocator = rel->rd_locator;
 		xlrec.flags = SMGR_TRUNCATE_ALL;
+		if (nblocks == 0)
+			xlrec.flags |= SMGR_TRUNCATE_BTP;
 
 		XLogBeginInsert();
 		XLogRegisterData((char *) &xlrec, sizeof(xlrec));
@@ -2331,6 +2340,17 @@ smgr_redo(XLogReaderState *record)
 				forks[nforks] = VISIBILITYMAP_FORKNUM;
 				old_blocks[nforks] = smgrnblocks(reln, VISIBILITYMAP_FORKNUM);
 				nforks++;
+			}
+		}
+
+		if ((xlrec->flags & SMGR_TRUNCATE_BTP) != 0)
+		{
+			XLogTruncateRelation(xlrec->rlocator, BTREE_PENDING_FORKNUM, 0);
+			if (smgrexists(reln, BTREE_PENDING_FORKNUM))
+			{
+				forks[nforks] = BTREE_PENDING_FORKNUM;
+				old_blocks[nforks] = smgrnblocks(reln, BTREE_PENDING_FORKNUM);
+				blocks[nforks++] = 0;
 			}
 		}
 
