@@ -342,12 +342,24 @@ and `results/modified-1000000-20261216T131442Z.ygCYPP/benchmark.log`.
 The full sustained four-scale matrix and repeated feature ablations
 remain pending.
 
+## Release benchmark figures
+
+![Four-scale smoke medians and separate sustained 32-row insert throughput](benchmark-results.svg)
+
+The upper panel uses the historical one-second smoke medians. The lower
+panel uses the existing single 60-second trials at one million users.
+Neither panel represents the ongoing full sustained comparison.
+
 ## Completion status
 
 The historical comparison shows a mixed-workload and maintenance
 deficit. The current index and workload paths can be benchmarked with
 the same age index on both engines. Those results use a different index
-set from the historical comparison. Resumable compaction still
-requires durable replacement ownership across worker transactions, a
-persisted copy cursor and a retained mutation WAL horizon. The
-4,096-block scheduling cap remains in force.
+set from the historical comparison. Resumable compaction is deferred for this research release. The current
+publication proof ties locator ownership to the transaction that can
+also delete the replacement on abort. A resumable replacement needs an
+independent durable publication record and an ownership lifetime that
+recovery and reclamation can identify without relying on transaction
+status alone. The capped compactor restarts interrupted copies from the
+source. The 4,096-block scheduling cap and exclusion of physical locator
+reuse remain in force.

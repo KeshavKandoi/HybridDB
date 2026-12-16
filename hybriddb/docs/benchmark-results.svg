@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="820" height="660" viewBox="0 0 820 660" role="img" aria-labelledby="title desc">
+<title id="title">HybridDB research benchmark results</title>
+<desc id="desc">Four-scale historical smoke comparison and separate sustained one-million-user insert result. Exact values are in the research report.</desc>
+<rect width="820" height="660" fill="#ffffff"/>
+<g font-family="system-ui, sans-serif" fill="#17202a">
+<text x="26" y="40" font-size="23" font-weight="bold">Four-scale smoke comparison</text>
+<text x="26" y="66" font-size="15" >Median maintenance-inclusive TPS · three one-second trials</text>
+<rect x="26" y="79" width="18.00" height="20" fill="#295981"/>
+<text x="51" y="95" font-size="15" >PostgreSQL</text>
+<rect x="190" y="79" width="18.00" height="20" fill="#08786c"/>
+<text x="215" y="95" font-size="15" >HybridDB</text>
+<text x="26" y="140" font-size="15" >10,000</text>
+<rect x="115" y="117" width="542.56" height="20" fill="#295981"/>
+<text x="667.5550000000001" y="132" font-size="14" >31,915</text>
+<rect x="115" y="139" width="396.61" height="20" fill="#08786c"/>
+<text x="521.61" y="154" font-size="14" >23,330</text>
+<text x="26" y="198" font-size="15" >100,000</text>
+<rect x="115" y="175" width="518.53" height="20" fill="#295981"/>
+<text x="643.534" y="190" font-size="14" >30,502</text>
+<rect x="115" y="197" width="357.43" height="20" fill="#08786c"/>
+<text x="482.425" y="212" font-size="14" >21,025</text>
+<text x="26" y="256" font-size="15" >500,000</text>
+<rect x="115" y="233" width="485.21" height="20" fill="#295981"/>
+<text x="610.214" y="248" font-size="14" >28,542</text>
+<rect x="115" y="255" width="323.15" height="20" fill="#08786c"/>
+<text x="448.153" y="270" font-size="14" >19,009</text>
+<text x="26" y="314" font-size="15" >1,000,000</text>
+<rect x="115" y="291" width="465.05" height="20" fill="#295981"/>
+<text x="590.052" y="306" font-size="14" >27,356</text>
+<rect x="115" y="313" width="270.98" height="20" fill="#08786c"/>
+<text x="395.98" y="328" font-size="14" >15,940</text>
+<text x="26" y="397" font-size="23" font-weight="bold">Sustained 32-row inserts at one million users</text>
+<text x="26" y="423" font-size="15" >TPS · one matched 60-second trial per build · excludes maintenance</text>
+<text x="26" y="464" font-size="14" >PostgreSQL</text>
+<rect x="245" y="448" width="474.08" height="20" fill="#295981"/>
+<text x="729.0822000000001" y="463" font-size="14" >2,633.79</text>
+<text x="26" y="512" font-size="14" >HybridDB before fallback</text>
+<rect x="245" y="496" width="84.76" height="20" fill="#5a6b7d"/>
+<text x="339.7566" y="511" font-size="14" >470.87</text>
+<text x="26" y="560" font-size="14" >HybridDB with fallback</text>
+<rect x="245" y="544" width="226.12" height="20" fill="#08786c"/>
+<text x="481.116" y="559" font-size="14" >1,256.20</text>
+<text x="26" y="625" font-size="14" >Workload and trial durations differ between panels.</text>
+</g>
+</svg>

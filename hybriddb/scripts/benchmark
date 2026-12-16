@@ -34,10 +34,12 @@ for workload in "$@"; do
 done
 buffered=${HYBRIDDB_BUFFERED_BTREE:-0}
 adaptive=${HYBRIDDB_ADAPTIVE_WRITES:-0}
+async_runs=${HYBRIDDB_ASYNC_RUNS:-$adaptive}
 age_index=${HYBRIDDB_AGE_INDEX:-0}
 bloom=${HYBRIDDB_BLOOM_MODE:-0}
-[[ $buffered =~ ^[01]$ && $adaptive =~ ^[01]$ && $age_index =~ ^[01]$ && $bloom =~ ^[0-3]$ ]]
-if [[ $am = lsm && ( $buffered != 0 || $adaptive != 0 || $bloom != 0 ) &&
+stage_batching=${HYBRIDDB_STAGE_BATCHING:-1}
+[[ $buffered =~ ^[01]$ && $adaptive =~ ^[01]$ && $async_runs =~ ^[01]$ && $age_index =~ ^[01]$ && $bloom =~ ^[0-3]$ && $stage_batching =~ ^[01]$ ]]
+if [[ $am = lsm && ( $buffered != 0 || $async_runs != 0 || $adaptive != 0 || $bloom != 0 ) &&
       ${HYBRIDDB_BENCH_SCRATCH:-0} != 1 ]]; then
     echo 'Buffered, adaptive and shared Bloom benchmarks require scratch servers' >&2
     exit 2
@@ -49,8 +51,10 @@ printf 'Saving benchmark output in %s\n' "$out"
 environment=(
     -e "HYBRIDDB_BUFFERED_BTREE=$buffered"
     -e "HYBRIDDB_ADAPTIVE_WRITES=$adaptive"
+    -e "HYBRIDDB_ASYNC_RUNS=$async_runs"
     -e "HYBRIDDB_AGE_INDEX=$age_index"
     -e "HYBRIDDB_BLOOM_MODE=$bloom"
+    -e "HYBRIDDB_STAGE_BATCHING=$stage_batching"
     -e "HYBRIDDB_INSERT_ONLY=$insert_only"
     -e "HYBRIDDB_WARMUP=$warmup"
     -e "HYBRIDDB_COMPACT_BEFORE_WORKLOAD=${HYBRIDDB_COMPACT_BEFORE_WORKLOAD:-0}"
@@ -72,7 +76,7 @@ if [ "${HYBRIDDB_BENCH_SCRATCH:-0}" = 1 ]; then
             initdb --locale=C --encoding=UTF8 --auth-local=trust --auth-host=reject >/dev/null
             extra=
             if [[ $1 = lsm ]]; then
-                if [[ $HYBRIDDB_BUFFERED_BTREE = 1 || $HYBRIDDB_ADAPTIVE_WRITES = 1 ]]; then
+                if [[ $HYBRIDDB_BUFFERED_BTREE = 1 || $HYBRIDDB_ASYNC_RUNS = 1 ]]; then
                     extra+=" -c lsm.pending_worker=on"
                 fi
                 if [[ $HYBRIDDB_BLOOM_MODE != 0 ]]; then

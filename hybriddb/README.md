@@ -77,10 +77,17 @@ hybriddb/scripts/benchmark-core 10000 100000 500000 1000000
 ```
 
 The matrix uses the same age index on both engines to exercise buffered
-integer indexes. For ablation, set `HYBRIDDB_BUFFERED_BTREE=0`,
-`HYBRIDDB_ADAPTIVE_WRITES=0`, or `HYBRIDDB_BLOOM_MODE=0|1|2|3` for
-OFF, SINGLE, DUAL and AUTO respectively. Set one variable per run and
-keep the other settings and dataset fixed.
+integer indexes. Run the repeated one-million-user ablations separately
+to avoid competing with the comparison for hardware resources.
+
+```sh
+HYBRIDDB_BENCH_SUITE=ablation hybriddb/scripts/benchmark-core 1000000
+```
+
+Each ablation changes one setting from the integrated configuration.
+Disabling adaptive writes retains asynchronous staging, and the
+batching control disables cross-transaction coalescing. The Bloom
+variants compare OFF, SINGLE, and DUAL against the AUTO reference.
 
 The one-million-user fixture loaded, indexed, updated, and recovered
 all rows. The latest three-run smoke comparison measured median
@@ -93,9 +100,9 @@ and [development report](DEVELOPMENT.md).
 
 Buffered scans use the native path after draining for parallel,
 mark/restore, scrollable, bitmap, index-only and unsupported scan-key
-shapes. LSM table access limitations still apply. Interrupted compaction
-restarts from the source, and background scheduling retains its
-4,096-block cap. Physical locator reuse remains disabled. Large write transactions consume shared
+shapes. LSM table access limitations still apply. Resumable compaction is deferred for this
+research release. Interrupted compaction restarts from the source,
+and background scheduling retains its 4,096-block cap. Physical locator reuse remains disabled. Large write transactions consume shared
 row-lock memory. Serializable isolation, standby reads, external
 TOAST, index-only and bitmap scans, and cross-partition row moves
 remain unsupported for LSM tables.

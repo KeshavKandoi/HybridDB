@@ -1116,3 +1116,26 @@ on the earlier build and below the matched PostgreSQL result of
 2,634 TPS. The patched run processed more writes and incurred higher
 total maintenance work. These are single targeted trials. The full
 sustained matrix and repeated ablations remain unfinished.
+
+
+## Research release checklist
+
+- [x] Resumable compaction explicitly deferred. Keep the transaction-owned
+  replacement, capped compactor, and physical locator exclusion.
+- [x] Integrated validation on the release kernel. The committed tests
+  cover 20 HybridDB fixtures, 229 SQL tests, 131 isolation tests, and
+  632 recovery TAP assertions.
+- [x] One million users loaded, indexed, updated, and crash-recovered
+  with matching signature on the release kernel.
+- [ ] Full sustained four-scale comparison. Local run log
+  `results/core-matrix.CZG6tI`.
+- [ ] Repeated feature ablations. Seven configurations at one million
+  rows isolate buffered indexing, adaptive writes, cross-transaction
+  batching, and OFF/SINGLE/DUAL versus AUTO Bloom. The ablation suite
+  keeps asynchronous staging enabled when adaptive writes are disabled.
+- [ ] Final sustained results and figures. The report currently separates
+  prior smoke medians and targeted sustained trials in the release figure.
+
+No kernel code changed in this pass. The benchmark suite defaults to
+three 60-second trials with 10 seconds of warmup, and does not overlap
+the comparison and ablations on the same hardware.

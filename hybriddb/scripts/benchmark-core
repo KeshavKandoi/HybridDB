@@ -5,6 +5,8 @@ project=$(cd "$(dirname "$0")/.." && pwd)
 duration=${HYBRIDDB_BENCH_SECONDS:-60}
 clients=${HYBRIDDB_BENCH_CLIENTS:-4}
 rounds=${HYBRIDDB_BENCH_ROUNDS:-3}
+suite=${HYBRIDDB_BENCH_SUITE:-comparison}
+case $suite in comparison|ablation) ;; *) exit 2 ;; esac
 [[ $duration =~ ^[1-9][0-9]*$ && $clients =~ ^[1-9][0-9]*$ && $rounds =~ ^[1-9][0-9]*$ ]]
 if [ "$#" -eq 0 ]; then
     set -- 10000 100000 500000 1000000
@@ -20,9 +22,35 @@ export HYBRIDDB_BENCH_SCRATCH=1 HYBRIDDB_LSM_CRUD=1 HYBRIDDB_INSERT_ONLY=0
 export HYBRIDDB_MEASURE_MAINTENANCE=1 HYBRIDDB_REPORT_WAL_STATS=1
 export HYBRIDDB_WARMUP=${HYBRIDDB_WARMUP:-10}
 export HYBRIDDB_AGE_INDEX=1
-workloads=(read miss age secondary name name-miss range insert insert-bulk update delete-reinsert mixed50)
 matrix_log=$(mktemp "$project/results/core-matrix.XXXXXX")
 printf 'Benchmark matrix log %s\n' "$matrix_log"
+if [ "$suite" = ablation ]; then
+    workloads=(miss name-miss insert-bulk mixed50)
+    variants=(integrated buffered-off adaptive-off batching-off bloom-off bloom-single bloom-dual)
+    for rows in "$@"; do
+        for ((round = 1; round <= rounds; round++)); do
+            for ((offset = 0; offset < ${#variants[@]}; offset++)); do
+                variant=${variants[$(((offset + round - 1) % ${#variants[@]}))]}
+                printf 'Case modified rows=%s round=%s variant=%s\n' "$rows" "$round" "$variant" >>"$matrix_log"
+                buffered=1 adaptive=1 batching=1 bloom=3
+                case $variant in
+                    buffered-off) buffered=0 ;;
+                    adaptive-off) adaptive=0 ;;
+                    batching-off) batching=0 ;;
+                    bloom-off) bloom=0 ;;
+                    bloom-single) bloom=1 ;;
+                    bloom-dual) bloom=2 ;;
+                esac
+                HYBRIDDB_BUFFERED_BTREE=$buffered HYBRIDDB_ADAPTIVE_WRITES=$adaptive \
+                    HYBRIDDB_ASYNC_RUNS=1 HYBRIDDB_STAGE_BATCHING=$batching HYBRIDDB_BLOOM_MODE=$bloom \
+                    HYBRIDDB_COMPACT_INSERTS=1 HYBRIDDB_COMPACT_BEFORE_WORKLOAD=0 \
+                    "$project/scripts/benchmark" modified "$rows" "$duration" "$clients" "${workloads[@]}" >>"$matrix_log" 2>&1
+            done
+        done
+    done
+    exit
+fi
+workloads=(read miss age secondary name name-miss range insert insert-bulk update delete-reinsert mixed50)
 for rows in "$@"; do
     for ((round = 1; round <= rounds; round++)); do
         targets=(baseline modified)

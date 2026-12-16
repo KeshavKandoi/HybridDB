@@ -28,8 +28,11 @@ if [ "$am" = lsm ]; then
     if [ "${HYBRIDDB_BUFFERED_BTREE:-0}" = 1 ]; then
         export PGOPTIONS="${PGOPTIONS:+$PGOPTIONS }-c lsm.buffered_btree=on"
     fi
-    if [ "${HYBRIDDB_ADAPTIVE_WRITES:-0}" = 1 ]; then
-        export PGOPTIONS="${PGOPTIONS:+$PGOPTIONS }-c lsm.async_runs=on -c lsm.adaptive_writes=on"
+    adaptive=${HYBRIDDB_ADAPTIVE_WRITES:-0}
+    if [ "${HYBRIDDB_ASYNC_RUNS:-$adaptive}" = 1 ]; then
+        export PGOPTIONS="${PGOPTIONS:+$PGOPTIONS }-c lsm.async_runs=on -c lsm.adaptive_writes=$adaptive -c lsm.stage_batching=${HYBRIDDB_STAGE_BATCHING:-1}"
+    elif [ "$adaptive" = 1 ]; then
+        export PGOPTIONS="${PGOPTIONS:+$PGOPTIONS }-c lsm.adaptive_writes=on"
     fi
 fi
 db="hybriddb_benchmark_$(date +%s)_$$"
@@ -50,9 +53,10 @@ fi
 if [ "${HYBRIDDB_AGE_INDEX:-0}" = 1 ]; then
     "${sql[@]}" -c 'CREATE INDEX users_age_idx ON users(age)'
 fi
-printf 'Features buffered=%s adaptive=%s bloom=%s age_index=%s\n' \
+printf 'Features buffered=%s adaptive=%s bloom=%s age_index=%s stage_batching=%s async_runs=%s\n' \
     "${HYBRIDDB_BUFFERED_BTREE:-0}" "${HYBRIDDB_ADAPTIVE_WRITES:-0}" \
-    "${HYBRIDDB_BLOOM_MODE:-0}" "${HYBRIDDB_AGE_INDEX:-0}"
+    "${HYBRIDDB_BLOOM_MODE:-0}" "${HYBRIDDB_AGE_INDEX:-0}" "${HYBRIDDB_STAGE_BATCHING:-1}" \
+    "${HYBRIDDB_ASYNC_RUNS:-${HYBRIDDB_ADAPTIVE_WRITES:-0}}"
 "${sql[@]}" -c 'CREATE SEQUENCE insert_ids' -c "CREATE SEQUENCE delete_ids MAXVALUE $rows"
 wal_before=$("${sql[@]}" -Atc 'SELECT pg_current_wal_insert_lsn()')
 time "${sql[@]}" -c "\\copy users FROM '/project/data/users-$rows.csv' WITH (FORMAT csv, HEADER)"
