@@ -348,7 +348,12 @@ remain pending.
 
 The upper panel uses the historical one-second smoke medians. The lower
 panel uses the existing single 60-second trials at one million users.
-Neither panel represents the ongoing full sustained comparison.
+Neither panel represents the full sustained comparison. The initial
+comparison failed before the first trial's maintenance phase. Its
+individual workload windows are preserved in
+`results/core-matrix.CZG6tI` and excluded from comparison medians.
+The replacement comparison runs before the ablations in the
+[release checklist](../DEVELOPMENT.md#research-release-checklist).
 
 ## Completion status
 

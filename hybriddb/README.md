@@ -84,6 +84,11 @@ to avoid competing with the comparison for hardware resources.
 HYBRIDDB_BENCH_SUITE=ablation hybriddb/scripts/benchmark-core 1000000
 ```
 
+The validated kernel and million-row correctness results are available.
+The full sustained comparison and repeated ablations are pending.
+Check the [release checklist](DEVELOPMENT.md#research-release-checklist)
+for the local run logs and completion status.
+
 Each ablation changes one setting from the integrated configuration.
 Disabling adaptive writes retains asynchronous staging, and the
 batching control disables cross-transaction coalescing. The Bloom

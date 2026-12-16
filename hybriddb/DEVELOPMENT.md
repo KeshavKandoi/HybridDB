@@ -1127,15 +1127,36 @@ sustained matrix and repeated ablations remain unfinished.
   632 recovery TAP assertions.
 - [x] One million users loaded, indexed, updated, and crash-recovered
   with matching signature on the release kernel.
-- [ ] Full sustained four-scale comparison. Local run log
-  `results/core-matrix.CZG6tI`.
+- [ ] Full sustained four-scale comparison. The replacement run is
+  recorded in `results/core-matrix.9fSfNg`. Verify 24 completed trials
+  with maintenance summaries across all four scales.
 - [ ] Repeated feature ablations. Seven configurations at one million
   rows isolate buffered indexing, adaptive writes, cross-transaction
   batching, and OFF/SINGLE/DUAL versus AUTO Bloom. The ablation suite
   keeps asynchronous staging enabled when adaptive writes are disabled.
+  Verify 21 completed trials. The sequential driver starts the ablation
+  only after the comparison exits successfully.
 - [ ] Final sustained results and figures. The report currently separates
   prior smoke medians and targeted sustained trials in the release figure.
 
 No kernel code changed in this pass. The benchmark suite defaults to
 three 60-second trials with 10 seconds of warmup, and does not overlap
 the comparison and ablations on the same hardware.
+
+
+### Sustained run status
+
+The first comparison, `results/core-matrix.CZG6tI`, stopped in the first
+PostgreSQL trial at 10,000 rows. It recorded all 12 individual workload
+windows and then hit a shell parse error before maintenance accounting.
+It contains zero completed trials, so the partial measurements are
+preserved separately from the replacement run. The current harness
+passes `bash -n`.
+
+The sequential driver log at `results/release-benchmarks.JZbGjk`
+records the comparison and subsequent ablation logs. The comparison
+contains 288 planned timed workload windows and the ablation contains
+84. At 60 seconds and 10 seconds of warmup per window, the timed work
+alone takes about 7 hours and 14 minutes. Cluster setup, CSV loading,
+and maintenance add time. Keep the observed results separate from the
+historical smoke medians and the earlier targeted 60-second trials.
