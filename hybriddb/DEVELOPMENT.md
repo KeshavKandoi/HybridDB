@@ -20,7 +20,7 @@ HYBRIDDB_ASSERTIONS=1 hybriddb/scripts/build modified
 docker run --rm --network none --platform linux/arm64 --cpus 4 --memory 4g \
   --shm-size 512m -v "$PWD:/repo:ro" hybriddb-modified:assert bash -ec '
     make -s -C src/test/modules/injection_points install
-    for test in test-storage test-lsm-async test-lsm-background-compaction test-lsm-pending-worker test-lsm-pending test-rewrite-backup test-rewrite-outcome test-rewrite-pitr test-lsm-upsert test-lsm-merge test-lsm-bloom test-lsm-shared-tail test-run-recovery test-lsm-sql test-lsm-btree test-lsm-tail test-lsm-generation test-lsm-crud; do
+    for test in test-storage test-lsm-async test-lsm-background-compaction test-lsm-pending-worker test-lsm-pending test-rewrite-backup test-rewrite-outcome test-rewrite-pitr test-lsm-upsert test-lsm-merge test-lsm-bloom test-lsm-shared-tail test-run-recovery test-lsm-sql test-lsm-btree test-lsm-btree-batch test-lsm-tail test-lsm-generation test-lsm-crud; do
         /repo/hybriddb/scripts/"$test"
     done
     make -s -j4 check-world
@@ -826,6 +826,85 @@ publication, committed updates and deletes, savepoint rollback,
 append catch-up, and journal overflow. It checks the logical TID tags
 with pg_waldump and verifies stable indexed TIDs after restart.
 
+### Sorted secondary B-tree batches
+
+Eligible LSM COPY batches of at least 16 rows buffer entries for
+nonunique indexes and sort each batch using the index's native
+comparison, collation, direction and NULL ordering. Primary and unique
+entries are inserted synchronously. The sorted entries go through
+native B-tree insertion and shared Bloom key publication before COPY
+can commit. Native scans see the resulting entries in equality and
+ordered range queries.
+
+This path is limited to tables with eligible single-column native
+B-trees and no trigger, expression, partial-index or deferred-constraint
+dependencies. The normal executor handles other COPY cases. The COPY
+buffer bounds the entry count and input bytes. Persistent pending
+entries, merged scans, and batch recovery beyond native B-tree WAL
+remain open.
+
+The targeted fixture checks batch selection, rollback after primary
+insertion, immediate indexed visibility with shared AUTO Bloom
+enabled, ordered range and LIMIT queries, duplicate-key enforcement,
+and crash restart. All 19 HybridDB scripts passed on the assertion
+build, along with 229 core SQL tests, 131 isolation tests, and 28
+upstream recovery TAP assertions.
+
+### Release-build million-user correctness
+
+The optimized `final-copy-batch` build loaded the million-user CSV
+into the benchmark schema, scanned all rows through the indexed ID
+range, and updated every status in 100 transactions of 10,000 rows.
+After an immediate shutdown and WAL recovery, the table retained
+1,000,000 updated rows. The indexed count, ID sum, and hash aggregate
+over the other columns matched the pre-update signature
+`1000000|500000500000|4807624670889271551867`.
+
+The standalone fixture is `test-lsm-million`. Run it inside the
+release container with the repository mounted at `/repo` and four
+CPUs, 4 GiB of memory, and 512 MiB of shared memory. It enables
+checksums, fsync, synchronous commit, and full-page writes.
+
+### Release-build PostgreSQL comparison
+
+The `benchmark-core` matrix completed all 24 cases with original
+PostgreSQL at `7b538b9f2c` and this HybridDB release build. Each case used
+a fresh cluster, the same schema and indexes, four clients, four CPUs,
+4 GiB of memory, and the same durability settings. The three rounds
+used one second per timed workload and zero warm-up. HybridDB used
+compact synchronous inserts and the sorted COPY path. The raw case logs
+and all workload measurements are listed in `results/core-matrix.IZq0Tp`.
+
+| Input rows | PostgreSQL maintenance-inclusive TPS | HybridDB maintenance-inclusive TPS |
+| ---: | ---: | ---: |
+| 10,000 | 33,034 | 24,846 |
+| 100,000 | 30,353 | 23,419 |
+| 500,000 | 28,361 | 19,275 |
+| 1,000,000 | 26,496 | 15,318 |
+
+At one million rows, HybridDB led on missing-key probes at 59,294
+TPS versus 57,230. PostgreSQL led on indexed hits, ranges, updates,
+and the 50/50 mixed workload. The medians for the mixed workload and
+the case-level maintenance measurements were:
+
+| Measure | PostgreSQL | HybridDB |
+| --- | ---: | ---: |
+| Mixed TPS | 18,186 | 9,418 |
+| Mixed P50 / P95 / P99 ms | 0.211 / 0.444 / 0.619 | 0.402 / 0.778 / 1.093 |
+| Mixed WAL MB | 2.27 | 12.18 |
+| Mixed container CPU seconds | 1.62 | 2.85 |
+| Container peak memory through mixed workload GB | 1.26 | 1.43 |
+| Post-maintenance table and index storage MB | 289.1 | 330.5 |
+| Maintenance seconds | 1.078 | 3.959 |
+
+The sorted COPY ablation compared three paired release-build loads of
+100,000 users. The control used the COPY and executor code from
+`7e1a55eec9`. Median throughput was 156,100 rows/s in the control and
+153,191 rows/s with sorted batches. The sorted build won one of the
+three pairs. Sorted batches reduced median WAL from 48,793,240 to
+48,764,640 bytes and index size from 11,411,456 to 11,370,496 bytes.
+The short runs show the workload trade-offs on these images.
+
 ### Remaining implementation boundaries
 
 - `catalog/storage.c` retains unresolved rewrite ownership when
@@ -848,9 +927,11 @@ with pg_waldump and verifies stable indexed TIDs after restart.
   Before enabling deferred secondary maintenance, publish the pending
   key under the same coverage contract and sample exact outcomes from
   the merged index path.
-- `executor/execIndexing.c` and `access/nbtree` have no durable
-  pending-entry stream. Introduce that stream and verify ordered merged
-  reads before acknowledging deferred secondary-index maintenance.
+- COPY now supplies bounded, sorted secondary-key batches before commit.
+  A durable pending-entry stream still needs WAL-backed storage and
+  ordered merging in native B-tree scans, with logical TID deduplication
+  and atomic retirement. The current batch path calls the existing
+  Bloom publication hook for each native insertion.
 - CDC still lacks logical changes for LSM row mutations. The next
   integration point is logical decoding of native LSM WAL with
   replica identity and transaction outcome handling. Row locks still

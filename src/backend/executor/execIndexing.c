@@ -295,15 +295,16 @@ ExecCloseIndices(ResultRelInfo *resultRelInfo)
  *		those indexes.  NIL means noDupErr applies to all indexes.
  * ----------------------------------------------------------------
  */
-List *
-ExecInsertIndexTuples(ResultRelInfo *resultRelInfo,
+static List *
+exec_insert_index_tuples(ResultRelInfo *resultRelInfo,
 					  TupleTableSlot *slot,
 					  EState *estate,
 					  bool update,
 					  bool noDupErr,
 					  bool *specConflict,
 					  List *arbiterIndexes,
-					  bool onlySummarizing)
+					  bool onlySummarizing,
+						 const Bitmapset *bufferedIndexes)
 {
 	ItemPointer tupleid = &slot->tts_tid;
 	List	   *result = NIL;
@@ -350,7 +351,7 @@ ExecInsertIndexTuples(ResultRelInfo *resultRelInfo,
 		bool		indexUnchanged;
 		bool		satisfiesConstraint;
 
-		if (indexRelation == NULL)
+		if (indexRelation == NULL || bms_is_member(i, bufferedIndexes))
 			continue;
 
 		indexInfo = indexInfoArray[i];
@@ -505,6 +506,33 @@ ExecInsertIndexTuples(ResultRelInfo *resultRelInfo,
 	}
 
 	return result;
+}
+
+List *
+ExecInsertIndexTuples(ResultRelInfo *resultRelInfo,
+					  TupleTableSlot *slot,
+					  EState *estate,
+					  bool update,
+					  bool noDupErr,
+					  bool *specConflict,
+					  List *arbiterIndexes,
+					  bool onlySummarizing)
+{
+	return exec_insert_index_tuples(resultRelInfo, slot, estate, update,
+									noDupErr, specConflict, arbiterIndexes,
+									onlySummarizing, NULL);
+}
+
+void
+ExecInsertCopyIndexTuples(ResultRelInfo *resultRelInfo, TupleTableSlot *slot,
+						 EState *estate, const Bitmapset *bufferedIndexes)
+{
+	List	   *rechecks;
+
+	rechecks = exec_insert_index_tuples(resultRelInfo, slot, estate, false,
+									   false, NULL, NIL, false, bufferedIndexes);
+	Assert(rechecks == NIL);
+	list_free(rechecks);
 }
 
 /* ----------------------------------------------------------------

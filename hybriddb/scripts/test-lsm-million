@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+set -euo pipefail
+scratch=$(mktemp -d)
+export PGDATA="$scratch/data" PGHOST="$scratch"
+cleanup() {
+    local status=$?
+    pg_ctl -w -m immediate stop >/dev/null 2>&1 || true
+    if [ "$status" -ne 0 ]; then tail -60 "$scratch/server.log" >&2 || true; fi
+    rm -rf "$scratch"
+}
+trap cleanup EXIT
+sql() { psql -X -v ON_ERROR_STOP=1 -d postgres "$@"; }
+start() {
+    pg_ctl -w -l "$scratch/server.log" -o "-k $PGHOST -c listen_addresses='' -c shared_buffers=256MB -c fsync=on -c synchronous_commit=on -c full_page_writes=on -c autovacuum=off -c lsm.compact_inserts=on" start >/dev/null
+}
+signature() {
+    PGOPTIONS='-c enable_seqscan=off -c enable_bitmapscan=off' sql -Atc         "SELECT count(*), sum(id), sum(hashtextextended(ROW(id,name,email,age,city,country,created_at,updated_at)::text,0)::numeric)
+         FROM users WHERE id BETWEEN 1 AND 1000000"
+}
+initdb --locale=C --data-checksums -A trust >/dev/null
+start
+sql -v am=lsm -f /repo/hybriddb/benchmarks/schema.sql
+sql -c "\copy users FROM '/repo/hybriddb/data/users-1000000.csv' WITH (FORMAT CSV, HEADER)"
+before=$(signature)
+[[ "$before" = 1000000\|500000500000\|* ]]
+echo "Loaded and scanned one million indexed rows"
+sql <<'SQL'
+SET enable_seqscan=off;
+SET enable_bitmapscan=off;
+SELECT format('UPDATE users SET status=%L WHERE id BETWEEN %s AND %s',
+              'validated', i, i + 9999)
+FROM generate_series(1,1000000,10000) i
+\gexec
+SQL
+test "$(sql -Atc "SELECT count(*) FROM users WHERE status='validated'")" = 1000000
+test "$(signature)" = "$before"
+pg_ctl -w -m immediate stop >/dev/null
+start
+test "$(sql -Atc "SELECT count(*) FROM users WHERE status='validated'")" = 1000000
+test "$(signature)" = "$before"
+printf 'Recovery preserved one million updated rows and their indexed data signature %s\n' "$before"

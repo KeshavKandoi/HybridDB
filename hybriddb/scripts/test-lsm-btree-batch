@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+set -euo pipefail
+scratch=$(mktemp -d)
+export PGDATA="$scratch/data" PGHOST="$scratch"
+cleanup() {
+    local status=$?
+    pg_ctl -w -m immediate stop >/dev/null 2>&1 || true
+    if [ "$status" -ne 0 ]; then tail -60 "$scratch/server.log" >&2 || true; fi
+    rm -rf -- "$scratch"
+}
+trap cleanup EXIT
+sql() { psql -X -v ON_ERROR_STOP=1 -At -d postgres "$@"; }
+start() {
+    pg_ctl -w -l "$scratch/server.log" -o "-k $PGHOST -c listen_addresses='' -c lsm.shared_bloom=on" start >/dev/null
+}
+indexed() {
+    PGOPTIONS='-c enable_seqscan=off -c enable_bitmapscan=off' sql "$@"
+}
+initdb --no-sync --data-checksums --locale=C -A trust >/dev/null
+start
+sql -c 'CREATE TABLE users (id int PRIMARY KEY, tag int, name text COLLATE "C") USING lsm' \
+    -c 'CREATE INDEX users_tag ON users(tag DESC NULLS FIRST)' \
+    -c 'CREATE INDEX users_name ON users(name)' \
+    -c 'CREATE TABLE heap_users (LIKE users INCLUDING ALL) USING heap'
+sql -c "BEGIN READ ONLY; SELECT lsm_bloom_prepare('users_name', 200, 3); COMMIT"
+sql -c "COPY (SELECT i, CASE WHEN i%11=0 THEN NULL ELSE i%23 END, 'user-'||i
+              FROM generate_series(1,500) i ORDER BY md5(i::text)) TO STDOUT" >"$scratch/rows"
+sql -c 'COPY heap_users FROM STDIN' <"$scratch/rows"
+if pg_config --configure | grep -q -- '--enable-injection-points'; then
+    sql -c 'CREATE EXTENSION injection_points' \
+        -c "SELECT injection_points_attach('lsm-copy-before-index-batch', 'error')"
+    if sql -c 'COPY users FROM STDIN' <"$scratch/rows" >"$scratch/injected" 2>&1; then exit 1; fi
+    grep -q 'error triggered for injection point lsm-copy-before-index-batch' "$scratch/injected"
+    sql -c "SELECT injection_points_detach('lsm-copy-before-index-batch')"
+    test "$(sql -c 'SELECT count(*) FROM users')" = 0
+fi
+indexed -c BEGIN -c 'COPY users FROM STDIN' \
+    -c "SELECT count(*) FROM users WHERE name='user-442'" -c COMMIT <"$scratch/rows" >"$scratch/immediate"
+grep -x 1 "$scratch/immediate" >/dev/null || { cat "$scratch/immediate" >&2; exit 1; }
+compare() {
+    indexed -c 'SELECT id FROM users WHERE tag >= 4 AND tag <= 9 ORDER BY tag DESC, id LIMIT 37' \
+        -c 'SELECT tag FROM users ORDER BY tag DESC NULLS FIRST LIMIT 49' \
+        -c "SELECT id FROM users WHERE name='user-442'" >"$scratch/lsm"
+    indexed -c 'SELECT id FROM heap_users WHERE tag >= 4 AND tag <= 9 ORDER BY tag DESC, id LIMIT 37' \
+        -c 'SELECT tag FROM heap_users ORDER BY tag DESC NULLS FIRST LIMIT 49' \
+        -c "SELECT id FROM heap_users WHERE name='user-442'" | diff "$scratch/lsm" -
+}
+compare
+if sql -c 'COPY users FROM STDIN' <"$scratch/rows" >"$scratch/duplicate" 2>&1; then exit 1; fi
+grep -q 'duplicate key value violates unique constraint' "$scratch/duplicate"
+test "$(sql -c 'SELECT count(*) FROM users')" = 500
+pg_ctl -w -m immediate stop >/dev/null
+start
+compare
+echo 'Sorted COPY index batches preserved indexed visibility, ordering, uniqueness and crash recovery'

@@ -24,10 +24,13 @@
 #include <unistd.h>
 #include <sys/stat.h>
 
+#include "access/genam.h"
 #include "access/heapam.h"
+#include "access/nbtree.h"
 #include "access/tableam.h"
 #include "access/xact.h"
 #include "catalog/namespace.h"
+#include "catalog/pg_am_d.h"
 #include "commands/copy.h"
 #include "commands/copyfrom_internal.h"
 #include "commands/progress.h"
@@ -45,6 +48,8 @@
 #include "rewrite/rewriteHandler.h"
 #include "storage/fd.h"
 #include "tcop/tcopprot.h"
+#include "utils/fmgroids.h"
+#include "utils/injection_point.h"
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
 #include "utils/portal.h"
@@ -297,6 +302,130 @@ CopyMultiInsertInfoIsEmpty(CopyMultiInsertInfo *miinfo)
 	return miinfo->bufferedTuples == 0;
 }
 
+typedef struct CopyBtreeEntry
+{
+	Datum		value;
+	ItemPointerData tid;
+	int			row;
+	bool		isnull;
+} CopyBtreeEntry;
+
+typedef struct CopyBtreeOrder
+{
+	FmgrInfo   *compare;
+	Oid			collation;
+	int16		options;
+} CopyBtreeOrder;
+
+static int
+CopyCompareBtreeEntries(const void *left, const void *right, void *arg)
+{
+	const CopyBtreeEntry *a = left;
+	const CopyBtreeEntry *b = right;
+	const CopyBtreeOrder *order = arg;
+	int32		cmp;
+
+	if (a->isnull != b->isnull)
+	{
+		bool		nulls_first = (order->options & INDOPTION_NULLS_FIRST) != 0;
+
+		return a->isnull == nulls_first ? -1 : 1;
+	}
+	if (!a->isnull)
+	{
+		cmp = DatumGetInt32(FunctionCall2Coll(order->compare, order->collation,
+											 a->value, b->value));
+		if (cmp)
+		{
+			bool		descending = (order->options & INDOPTION_DESC) != 0;
+
+			return (cmp < 0) != descending ? -1 : 1;
+		}
+	}
+	return (a->row > b->row) - (a->row < b->row);
+}
+
+static Bitmapset *
+CopyBufferedIndexes(ResultRelInfo *result, int nrows)
+{
+	Bitmapset  *indexes = NULL;
+
+	if (nrows < 16 || result->ri_TrigDesc != NULL ||
+		result->ri_RelationDesc->rd_rel->relam != LSM_TABLE_AM_OID)
+		return NULL;
+
+	for (int i = 0; i < result->ri_NumIndices; i++)
+	{
+		Relation	index = result->ri_IndexRelationDescs[i];
+		IndexInfo  *info = result->ri_IndexRelationInfo[i];
+		Oid			compare;
+
+		if (!index)
+			continue;
+		if (index->rd_rel->relam != BTREE_AM_OID ||
+			info->ii_ExclusionOps || info->ii_Predicate != NIL ||
+			info->ii_Expressions != NIL || info->ii_NumIndexAttrs != 1 ||
+			info->ii_IndexAttrNumbers[0] <= 0 ||
+			(index->rd_index->indisunique && !index->rd_index->indimmediate))
+		{
+			bms_free(indexes);
+			return NULL;
+		}
+
+		compare = index_getprocid(index, 1, BTORDER_PROC);
+		if (compare != F_BTINT4CMP && compare != F_BTINT8CMP && compare != F_BTTEXTCMP)
+		{
+			bms_free(indexes);
+			return NULL;
+		}
+		if (!index->rd_index->indisunique && info->ii_ReadyForInserts)
+			indexes = bms_add_member(indexes, i);
+	}
+	return indexes;
+}
+
+static void
+CopyFlushBufferedIndexes(CopyFromState cstate, CopyMultiInsertBuffer *buffer,
+						 const Bitmapset *indexes)
+{
+	ResultRelInfo *result = buffer->resultRelInfo;
+	CopyBtreeEntry *entries;
+	int			member = -1;
+
+	if (indexes == NULL)
+		return;
+
+	INJECTION_POINT("lsm-copy-before-index-batch");
+	entries = palloc(sizeof(*entries) * buffer->nused);
+	while ((member = bms_next_member(indexes, member)) >= 0)
+	{
+		Relation	index = result->ri_IndexRelationDescs[member];
+		IndexInfo  *info = result->ri_IndexRelationInfo[member];
+		CopyBtreeOrder order = {index_getprocinfo(index, 1, BTORDER_PROC),
+			index->rd_indcollation[0], index->rd_indoption[0]};
+
+		for (int i = 0; i < buffer->nused; i++)
+		{
+			TupleTableSlot *slot = buffer->slots[i];
+
+			entries[i].value = slot_getattr(slot, info->ii_IndexAttrNumbers[0],
+										   &entries[i].isnull);
+			entries[i].tid = slot->tts_tid;
+			entries[i].row = i;
+		}
+		qsort_arg(entries, buffer->nused, sizeof(*entries), CopyCompareBtreeEntries, &order);
+		for (int i = 0; i < buffer->nused; i++)
+		{
+			CHECK_FOR_INTERRUPTS();
+			cstate->cur_lineno = buffer->linenos[entries[i].row];
+			index_insert(index, &entries[i].value, &entries[i].isnull,
+						 &entries[i].tid, result->ri_RelationDesc,
+						 UNIQUE_CHECK_NO, false, info);
+		}
+	}
+	pfree(entries);
+}
+
 /*
  * Write the tuples stored in 'buffer' out to the table.
  */
@@ -398,6 +527,7 @@ CopyMultiInsertBufferFlush(CopyMultiInsertInfo *miinfo,
 		bool		line_buf_valid = cstate->line_buf_valid;
 		uint64		save_cur_lineno = cstate->cur_lineno;
 		MemoryContext oldcontext;
+		Bitmapset  *bufferedIndexes = CopyBufferedIndexes(resultRelInfo, nused);
 
 		Assert(buffer->bistate != NULL);
 
@@ -426,7 +556,12 @@ CopyMultiInsertBufferFlush(CopyMultiInsertInfo *miinfo,
 			 * If there are any indexes, update them for all the inserted
 			 * tuples, and run AFTER ROW INSERT triggers.
 			 */
-			if (resultRelInfo->ri_NumIndices > 0)
+			if (bufferedIndexes != NULL)
+			{
+				cstate->cur_lineno = buffer->linenos[i];
+				ExecInsertCopyIndexTuples(resultRelInfo, slots[i], estate, bufferedIndexes);
+			}
+			else if (resultRelInfo->ri_NumIndices > 0)
 			{
 				List	   *recheckIndexes;
 
@@ -455,7 +590,16 @@ CopyMultiInsertBufferFlush(CopyMultiInsertInfo *miinfo,
 									 cstate->transition_capture);
 			}
 
-			ExecClearTuple(slots[i]);
+			if (bufferedIndexes == NULL)
+				ExecClearTuple(slots[i]);
+		}
+
+		if (bufferedIndexes != NULL)
+		{
+			CopyFlushBufferedIndexes(cstate, buffer, bufferedIndexes);
+			for (i = 0; i < nused; i++)
+				ExecClearTuple(slots[i]);
+			bms_free(bufferedIndexes);
 		}
 
 		/* Update the row counter and progress of the COPY command */

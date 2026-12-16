@@ -638,6 +638,9 @@ extern List *ExecInsertIndexTuples(ResultRelInfo *resultRelInfo,
 								   bool noDupErr,
 								   bool *specConflict, List *arbiterIndexes,
 								   bool onlySummarizing);
+extern void ExecInsertCopyIndexTuples(ResultRelInfo *resultRelInfo,
+									 TupleTableSlot *slot, EState *estate,
+									 const Bitmapset *bufferedIndexes);
 extern bool ExecCheckIndexConstraints(ResultRelInfo *resultRelInfo,
 									  TupleTableSlot *slot,
 									  EState *estate, ItemPointer conflictTid,
