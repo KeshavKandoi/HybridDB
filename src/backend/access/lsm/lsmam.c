@@ -1492,7 +1492,8 @@ lsm_relation_vacuum(Relation rel, struct VacuumParams *params,
 		limit <= LSM_BACKGROUND_COMPACT_MAX_BLOCKS && runs >= 16 &&
 		(empty_blocks >= limit / 4 ||
 		 (reclaimed >= 64 && reclaimed >= (live + dead) / 4)))
-		LsmStageScheduleCompaction(rel);
+		LsmStageScheduleCompaction(rel, empty_blocks >= limit / 2 ||
+								   (reclaimed >= 64 && reclaimed >= (live + dead) / 2));
 	UnlockRelationOid(relid, AccessExclusiveLock);
 }
 

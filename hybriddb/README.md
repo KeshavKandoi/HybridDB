@@ -15,9 +15,16 @@ directory or append tail, then apply PostgreSQL snapshot visibility.
 
 Background compaction copies under a writer-compatible lock, reconciles
 bounded changes, and conditionally acquires the exclusive lock to publish
-the replacement. COPY sorts eligible nonunique B-tree batches before
-native insertion. Shared Bloom coverage supports OFF, SINGLE, DUAL and
-AUTO on eligible equality lookups.
+the replacement. With `lsm.buffered_btree=on`, eligible nonunique
+`int4` and `int8` single-column indexes retain pending keys in a WAL-backed
+fork. Ordinary ordered MVCC scans merge both sources. Primary and unique
+indexes remain synchronous. Shared Bloom coverage includes pending keys
+and supports OFF, SINGLE, DUAL and AUTO on eligible equality lookups.
+
+`lsm.adaptive_writes=on` uses write spacing, queue pressure and measured
+worker service time to choose write and drain policies. Set
+`lsm.async_runs=on` and `lsm.pending_worker=on` to enable the adaptive
+staging path.
 
 The engine supports INSERT, COPY, SELECT, UPDATE, DELETE, MERGE,
 ON CONFLICT, native primary and secondary B-trees, PostgreSQL row-lock
@@ -65,19 +72,26 @@ WAL, CPU, memory, storage, and maintenance-inclusive throughput.
 hybriddb/scripts/benchmark-core 10000 100000 500000 1000000
 ```
 
+The matrix uses the same age index on both engines to exercise buffered
+integer indexes. For ablation, set `HYBRIDDB_BUFFERED_BTREE=0`,
+`HYBRIDDB_ADAPTIVE_WRITES=0`, or `HYBRIDDB_BLOOM_MODE=0|1|2|3` for
+OFF, SINGLE, DUAL and AUTO respectively. Set one variable per run and
+keep the other settings and dataset fixed.
+
 The one-million-user fixture loaded, indexed, updated, and recovered
-all rows. The recorded short release comparison measured median
-maintenance-inclusive throughput of 26,496 TPS for PostgreSQL and
-15,318 TPS for HybridDB at that scale. The results and workload
+all rows. The latest three-run smoke comparison measured median
+maintenance-inclusive throughput of 27,356 TPS for PostgreSQL and
+15,940 TPS for HybridDB at that scale. The results and workload
 regressions are documented in the [research report](docs/research-report.md)
 and [development report](DEVELOPMENT.md).
 
 ## Limitations and research
 
-Durable pending secondary entries and merged scans remain open.
-Interrupted compaction restarts from the source, and background
-scheduling retains its 4,096-block cap. A cluster-wide workload
-controller remains open. Large write transactions consume shared
+Buffered scans use the native path after draining for parallel,
+mark/restore, scrollable, bitmap, index-only and unsupported scan-key
+shapes. LSM table access limitations still apply. Interrupted compaction
+restarts from the source, and background scheduling retains its
+4,096-block cap. Physical locator reuse remains disabled. Large write transactions consume shared
 row-lock memory. Serializable isolation, standby reads, external
 TOAST, index-only and bitmap scans, and cross-partition row moves
 remain unsupported for LSM tables.

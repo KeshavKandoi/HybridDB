@@ -62,7 +62,7 @@ test "$(pending_count)" -eq "$((before + 1))"
 if pg_config --configure | grep -q -- '--enable-injection-points'; then
     sql -c 'CREATE EXTENSION injection_points' \
         -c "SELECT injection_points_attach('lsm-btree-after-pending-insert', 'wait')"
-    PGOPTIONS='-c lsm.buffered_btree=on -c lsm.pending_worker=on' \
+    PGOPTIONS='-c lsm.buffered_btree=on -c lsm.pending_worker=on -c lsm.adaptive_writes=on' \
         sql -c 'INSERT INTO users VALUES (142,7)'
     sql -c 'INSERT INTO reference_users VALUES (142,7)'
     for attempt in {1..240}; do
@@ -120,4 +120,32 @@ indexed -c 'BEGIN; DECLARE tags SCROLL CURSOR FOR SELECT tag FROM wide_keys ORDE
     FETCH FORWARD 3 FROM tags; FETCH BACKWARD 2 FROM tags; COMMIT' >"$scratch/cursor"
 grep -qx -- '-9223372036854775808' "$scratch/cursor"
 test "$(grep -c '^-[01]$' "$scratch/cursor")" = 2
+sql -c 'CREATE TABLE adaptive_keys(id int PRIMARY KEY, tag int) USING lsm' \
+    -c 'CREATE INDEX adaptive_tag ON adaptive_keys(tag)' \
+    -c 'INSERT INTO adaptive_keys SELECT i, 7 FROM generate_series(1,1000) i'
+PGOPTIONS='-c lsm.buffered_btree=on -c lsm.adaptive_writes=on -c lsm.stage_flush_delay=1000' \
+    sql -c 'INSERT INTO adaptive_keys SELECT i, 7 FROM generate_series(1001,1300) i'
+index_path=$(sql -c "SELECT pg_relation_filepath('adaptive_tag')")
+for attempt in {1..80}; do
+    if [ "$(pending_count)" = 0 ]; then break; fi
+    sleep .025
+done
+test "$attempt" -lt 80
+test "$(indexed -c 'SELECT count(*) FROM adaptive_keys WHERE tag=7')" = 1300
+for worker in 0 1 2 3; do
+    PGOPTIONS='-c lsm.buffered_btree=on -c lsm.adaptive_writes=on' sql -c "BEGIN;
+        UPDATE adaptive_keys SET tag=8 WHERE id=1000+$worker;
+        DELETE FROM adaptive_keys WHERE id=1010+$worker;
+        SAVEPOINT discard;
+        UPDATE adaptive_keys SET tag=9 WHERE id=1020+$worker;
+        DELETE FROM adaptive_keys WHERE id=1030+$worker;
+        ROLLBACK TO discard;
+        INSERT INTO adaptive_keys VALUES (1400+$worker,8);
+        COMMIT" >"$scratch/mixed-$worker" &
+    writers[$worker]=$!
+done
+for writer in "${writers[@]}"; do wait "$writer"; done
+test "$(indexed -c 'SELECT count(*) FROM adaptive_keys WHERE tag=7')" = 1292
+test "$(indexed -c 'SELECT count(*) FROM adaptive_keys WHERE tag=8')" = 8
+test "$(indexed -c 'SELECT count(*) FROM adaptive_keys WHERE tag=9')" = 0
 echo 'Durable pending B-trees preserved ordered scans, Bloom coverage and crash-safe batch application'

@@ -307,25 +307,27 @@ bt_pending_compare(const void *left, const void *right, void *arg)
 	return ItemPointerCompare((ItemPointer) &a->tid, (ItemPointer) &b->tid);
 }
 
-static void
+static uint32
 bt_pending_drain_locked(Relation index, Relation heap)
 {
 	Buffer		buffer;
 	BTPendingPage *pending;
 	BTPendingEntry entries[BT_PENDING_CAPACITY];
+	bool		heapkeyspace;
+	bool		allequalimage;
 	uint32		count;
 	GenericXLogState *state;
 	Page		image;
 
 	if (!smgrexists(RelationGetSmgr(index), BTREE_PENDING_FORKNUM) ||
 		smgrnblocks(RelationGetSmgr(index), BTREE_PENDING_FORKNUM) == 0)
-		return;
+		return 0;
 	buffer = ReadBufferExtended(index, BTREE_PENDING_FORKNUM, 0, RBM_NORMAL, NULL);
 	LockBuffer(buffer, BUFFER_LOCK_SHARE);
 	if (PageIsNew(BufferGetPage(buffer)))
 	{
 		UnlockReleaseBuffer(buffer);
-		return;
+		return 0;
 	}
 	pending = bt_pending_page(index, buffer);
 	count = pending->count;
@@ -334,13 +336,14 @@ bt_pending_drain_locked(Relation index, Relation heap)
 	if (count == 0)
 	{
 		ReleaseBuffer(buffer);
-		return;
+		return 0;
 	}
 	if (RecoveryInProgress())
 		ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				 errmsg("pending LSM B-tree entries require a writable primary")));
 
+	_bt_metaversion(index, &heapkeyspace, &allequalimage);
 	qsort_arg(entries, count, sizeof(*entries), bt_pending_compare, index);
 	for (uint32 i = 0; i < count; i++)
 	{
@@ -349,11 +352,15 @@ bt_pending_drain_locked(Relation index, Relation heap)
 		IndexTuple	tuple;
 
 		CHECK_FOR_INTERRUPTS();
-		if (bt_pending_exists(index, &entries[i]))
-			continue;
 		value = bt_pending_datum(index, entries[i].key);
 		tuple = index_form_tuple(RelationGetDescr(index), &value, &isnull);
 		tuple->t_tid = entries[i].tid;
+		if (heapkeyspace ? _bt_tuple_exists(index, heap, tuple) :
+			bt_pending_exists(index, &entries[i]))
+		{
+			pfree(tuple);
+			continue;
+		}
 		_bt_doinsert(index, tuple, UNIQUE_CHECK_NO, false, heap);
 		pfree(tuple);
 		INJECTION_POINT("lsm-btree-after-pending-insert");
@@ -367,24 +374,27 @@ bt_pending_drain_locked(Relation index, Relation heap)
 		MAXALIGN(SizeOfPageHeaderData) + offsetof(BTPendingPage, entries);
 	GenericXLogFinish(state);
 	UnlockReleaseBuffer(buffer);
+	return count;
 }
 
-void
+uint32
 LsmBtreeDrainPending(Relation index)
 {
 	Relation	heap;
+	uint32		count;
 
 	if (!bt_pending_supported(index) ||
 		!smgrexists(RelationGetSmgr(index), BTREE_PENDING_FORKNUM))
-		return;
+		return 0;
 	heap = table_open(index->rd_index->indrelid, AccessShareLock);
 	LockPage(index, BT_PENDING_LOCK, ExclusiveLock);
-	bt_pending_drain_locked(index, heap);
+	count = bt_pending_drain_locked(index, heap);
 	UnlockPage(index, BT_PENDING_LOCK, ExclusiveLock);
 	table_close(heap, AccessShareLock);
+	return count;
 }
 
-static void
+static uint32
 bt_pending_append(Relation index, Relation heap, Datum value, ItemPointer tid)
 {
 	SMgrRelation storage;
@@ -393,6 +403,7 @@ bt_pending_append(Relation index, Relation heap, Datum value, ItemPointer tid)
 	GenericXLogState *state;
 	Page		image;
 	bool		initialize;
+	uint32		count;
 
 	LockPage(index, BT_PENDING_LOCK, ExclusiveLock);
 	storage = RelationGetSmgr(index);
@@ -431,12 +442,14 @@ bt_pending_append(Relation index, Relation heap, Datum value, ItemPointer tid)
 		TupleDescAttr(RelationGetDescr(index), 0)->atttypid == INT4OID ?
 		DatumGetInt32(value) : DatumGetInt64(value);
 	pending->entries[pending->count++].tid = *tid;
+	count = pending->count;
 	((PageHeader) image)->pd_lower =
 		MAXALIGN(SizeOfPageHeaderData) + offsetof(BTPendingPage, entries) +
 		pending->count * sizeof(BTPendingEntry);
 	GenericXLogFinish(state);
 	UnlockReleaseBuffer(buffer);
 	UnlockPage(index, BT_PENDING_LOCK, ExclusiveLock);
+	return count;
 }
 
 /*
@@ -461,8 +474,9 @@ btinsert(Relation rel, Datum *values, bool *isnull,
 		RelationNeedsWAL(rel) && rel->rd_index->indisvalid &&
 		rel->rd_index->indisready && bt_pending_supported(rel))
 	{
-		bt_pending_append(rel, heapRel, values[0], ht_ctid);
-		if (lsm_pending_worker && !LsmStageScheduleIndexDrain(rel))
+		uint32		count = bt_pending_append(rel, heapRel, values[0], ht_ctid);
+
+		if (lsm_pending_worker && !LsmStageScheduleIndexDrain(rel, count, BT_PENDING_CAPACITY))
 			LsmBtreeDrainPending(rel);
 		return true;
 	}

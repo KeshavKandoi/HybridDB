@@ -1171,7 +1171,7 @@ extern bool btinsert(Relation rel, Datum *values, bool *isnull,
 					 bool indexUnchanged,
 					 struct IndexInfo *indexInfo);
 extern PGDLLIMPORT bool lsm_buffered_btree;
-extern void LsmBtreeDrainPending(Relation index);
+extern uint32 LsmBtreeDrainPending(Relation index);
 extern IndexScanDesc btbeginscan(Relation rel, int nkeys, int norderbys);
 extern Size btestimateparallelscan(int nkeys, int norderbys);
 extern void btinitparallelscan(void *target);
@@ -1288,6 +1288,7 @@ extern Buffer _bt_get_endpoint(Relation rel, uint32 level, bool rightmost);
 /*
  * prototypes for functions in nbtutils.c
  */
+extern bool _bt_tuple_exists(Relation rel, Relation heap, IndexTuple tuple);
 extern BTScanInsert _bt_mkscankey(Relation rel, IndexTuple itup);
 extern void _bt_freestack(BTStack stack);
 extern bool _bt_start_prim_scan(IndexScanDesc scan, ScanDirection dir);

@@ -11,7 +11,7 @@ cleanup() {
 trap cleanup EXIT
 sql() { psql -X -v ON_ERROR_STOP=1 -d postgres "$@"; }
 start() {
-    pg_ctl -w -l "$scratch/server.log" -o "-k $PGHOST -c listen_addresses='' -c shared_buffers=256MB -c fsync=on -c synchronous_commit=on -c full_page_writes=on -c autovacuum=off -c lsm.compact_inserts=on" start >/dev/null
+    pg_ctl -w -l "$scratch/server.log" -o "-k $PGHOST -c listen_addresses='' -c shared_buffers=256MB -c fsync=on -c synchronous_commit=on -c full_page_writes=on -c autovacuum=off -c lsm.compact_inserts=on -c lsm.pending_worker=on -c lsm.shared_bloom=on -c lsm.buffered_btree=on -c lsm.async_runs=on -c lsm.adaptive_writes=on" start >/dev/null
 }
 signature() {
     PGOPTIONS='-c enable_seqscan=off -c enable_bitmapscan=off' sql -Atc         "SELECT count(*), sum(id), sum(hashtextextended(ROW(id,name,email,age,city,country,created_at,updated_at)::text,0)::numeric)
@@ -20,9 +20,14 @@ signature() {
 initdb --locale=C --data-checksums -A trust >/dev/null
 start
 sql -v am=lsm -f /repo/hybriddb/benchmarks/schema.sql
+sql -c 'CREATE INDEX users_age_idx ON users(age)'
 sql -c "\copy users FROM '/repo/hybriddb/data/users-1000000.csv' WITH (FORMAT CSV, HEADER)"
 before=$(signature)
 [[ "$before" = 1000000\|500000500000\|* ]]
+sql -c "BEGIN READ ONLY; SELECT lsm_bloom_prepare('users_pkey',1000000,3); COMMIT"
+age_before=$(PGOPTIONS='-c enable_seqscan=off -c enable_bitmapscan=off -c enable_indexonlyscan=off' \
+    sql -Atc 'SELECT count(*), sum(id) FROM users WHERE age BETWEEN 35 AND 39')
+[[ "$age_before" = *\|* && "$age_before" != 0\|* ]]
 echo "Loaded and scanned one million indexed rows"
 sql <<'SQL'
 SET enable_seqscan=off;
@@ -38,4 +43,6 @@ pg_ctl -w -m immediate stop >/dev/null
 start
 test "$(sql -Atc "SELECT count(*) FROM users WHERE status='validated'")" = 1000000
 test "$(signature)" = "$before"
+test "$(PGOPTIONS='-c enable_seqscan=off -c enable_bitmapscan=off -c enable_indexonlyscan=off' \
+    sql -Atc 'SELECT count(*), sum(id) FROM users WHERE age BETWEEN 35 AND 39')" = "$age_before"
 printf 'Recovery preserved one million updated rows and their indexed data signature %s\n' "$before"

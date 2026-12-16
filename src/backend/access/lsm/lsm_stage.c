@@ -88,12 +88,21 @@ typedef struct LsmWritePolicy
 	bool		asynchronous;
 } LsmWritePolicy;
 
+typedef struct LsmIndexPolicy
+{
+	RelFileLocator locator;
+	uint32		target;
+	uint32		ceiling;
+	uint64		entry_us;
+} LsmIndexPolicy;
+
 struct LsmStage
 {
 	LWLockPadded mutex;
 	LWLockPadded publication;
 	int			published;
 	LsmWritePolicy policy;
+	LsmIndexPolicy index_policy;
 	uint64		mutation_epoch;
 	LsmCompactionMutation mutations[LSM_COMPACTION_MAX_MUTATIONS];
 	LsmStageGeneration generations[2];
@@ -226,7 +235,12 @@ lsm_pending_enqueue(Relation rel, BlockNumber manifest, bool materialize, int de
 			RelFileLocatorEquals(queue->jobs[i].locator, rel->rd_locator))
 		{
 			if (!BlockNumberIsValid(manifest) && materialize)
+			{
 				queue->jobs[i].request_serial++;
+				queue->jobs[i].measure_maintenance |= lsm_adaptive_writes;
+				if (queue->count >= LSM_PENDING_QUEUE_CAPACITY / 2)
+					delay_ms = 0;
+			}
 			if (delay_ms == 0)
 				queue->jobs[i].ready_at = 0;
 			LWLockRelease(&queue->mutex.lock);
@@ -242,10 +256,10 @@ lsm_pending_enqueue(Relation rel, BlockNumber manifest, bool materialize, int de
 		job->relid = RelationGetRelid(rel);
 		job->manifest = manifest;
 		job->materialize = materialize;
-		job->measure_maintenance = lsm_adaptive_writes && materialize &&
-			BlockNumberIsValid(manifest);
+		job->measure_maintenance = lsm_adaptive_writes && materialize;
 		job->request_serial = 0;
-		job->ready_at = delay_ms > 0 && queue->count < LSM_PENDING_QUEUE_CAPACITY / 2 ?
+		job->ready_at = delay_ms > 0 &&
+			(!materialize || queue->count < LSM_PENDING_QUEUE_CAPACITY / 2) ?
 			lsm_stage_time_us() + (uint64) delay_ms * 1000 : 0;
 		queued = true;
 	}
@@ -311,19 +325,84 @@ LsmStageLaunchPendingWorker(void)
 }
 
 void
-LsmStageScheduleCompaction(Relation rel)
+LsmStageScheduleCompaction(Relation rel, bool urgent)
 {
-	if (lsm_pending_enqueue(rel, InvalidBlockNumber, false, 0))
+	int			delay_ms = 0;
+
+	if (lsm_adaptive_writes && !urgent)
+	{
+		uint32		seed;
+		LsmStage   *stage = lsm_stage_for_locator(rel->rd_locator, &seed);
+		uint64		now = lsm_stage_time_us();
+		uint64		window = (uint64) lsm_stage_flush_delay * 1000;
+
+		LWLockAcquire(&stage->mutex.lock, LW_SHARED);
+		if (RelFileLocatorEquals(stage->policy.locator, rel->rd_locator) &&
+			stage->policy.asynchronous && now - stage->policy.last_write < window)
+			delay_ms = lsm_stage_flush_delay;
+		LWLockRelease(&stage->mutex.lock);
+	}
+	if (lsm_pending_enqueue(rel, InvalidBlockNumber, false, delay_ms))
 		LsmStageLaunchPendingWorker();
 }
 
 bool
-LsmStageScheduleIndexDrain(Relation index)
+LsmStageScheduleIndexDrain(Relation index, uint32 count, uint32 capacity)
 {
-	if (!lsm_pending_enqueue(index, InvalidBlockNumber, true, lsm_stage_flush_delay))
+	int			delay_ms = lsm_stage_flush_delay;
+
+	if (lsm_adaptive_writes)
+	{
+		uint32		seed;
+		LsmStage   *stage = lsm_stage_for_locator(index->rd_locator, &seed);
+		LsmIndexPolicy *policy = &stage->index_policy;
+
+		LWLockAcquire(&stage->mutex.lock, LW_EXCLUSIVE);
+		if (!RelFileLocatorEquals(policy->locator, index->rd_locator))
+		{
+			policy->locator = index->rd_locator;
+			policy->target = capacity / 2;
+			policy->ceiling = capacity * 3 / 4;
+			policy->entry_us = 0;
+		}
+		if (count >= policy->target)
+			delay_ms = 0;
+		LWLockRelease(&stage->mutex.lock);
+	}
+
+	if (!lsm_pending_enqueue(index, InvalidBlockNumber, true, delay_ms))
 		return false;
 	LsmStageLaunchPendingWorker();
 	return true;
+}
+
+static void
+lsm_pending_drain_index(Relation index, bool measure)
+{
+	uint64		started = measure ? lsm_stage_time_us() : 0;
+	uint32		count = LsmBtreeDrainPending(index);
+
+	if (measure && count > 0)
+	{
+		uint64		elapsed = lsm_stage_time_us() - started;
+		uint64		per_entry = Max(elapsed / count, 1);
+		uint32		seed;
+		LsmStage   *stage = lsm_stage_for_locator(index->rd_locator, &seed);
+		LsmIndexPolicy *policy = &stage->index_policy;
+
+		LWLockAcquire(&stage->mutex.lock, LW_EXCLUSIVE);
+		if (RelFileLocatorEquals(policy->locator, index->rd_locator))
+		{
+			policy->entry_us = policy->entry_us ?
+				(7 * policy->entry_us + per_entry) / 8 : per_entry;
+			if (policy->entry_us * policy->target > 4000)
+				policy->target = Max(16, policy->target * 3 / 4);
+			else if (count >= policy->target &&
+					 policy->entry_us * policy->target < 2000)
+				policy->target = Min(policy->ceiling, policy->target + 16);
+		}
+		LWLockRelease(&stage->mutex.lock);
+	}
 }
 
 /* Read only manifest pages in the ordinary append suffix. */
@@ -603,7 +682,7 @@ LsmPendingWorkerMain(Datum arg)
 		if (index >= 0)
 		{
 			job = queue->jobs[index];
-			if (queue->count >= LSM_PENDING_QUEUE_CAPACITY / 2)
+			if (job.materialize && queue->count >= LSM_PENDING_QUEUE_CAPACITY / 2)
 				job.ready_at = 0;
 		}
 		LWLockRelease(&queue->mutex.lock);
@@ -614,7 +693,8 @@ LsmPendingWorkerMain(Datum arg)
 			long		timeout = (long) ((job.ready_at - now + 999) / 1000);
 
 			WaitLatch(MyLatch, WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH,
-					  Max(1L, Min(1000L, timeout)), wait_event);
+					  Max(1L, Min(!BlockNumberIsValid(job.manifest) &&
+									 job.materialize ? 10L : 1000L, timeout)), wait_event);
 			ResetLatch(MyLatch);
 			continue;
 		}
@@ -642,7 +722,7 @@ LsmPendingWorkerMain(Datum arg)
 				RelFileLocatorEquals(job.locator, rel->rd_locator))
 			{
 				if (ConditionalLockRelationOid(rel->rd_index->indrelid, AccessShareLock))
-					LsmBtreeDrainPending(rel);
+					lsm_pending_drain_index(rel, job.measure_maintenance);
 				else
 					retry = true;
 			}

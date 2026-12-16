@@ -1013,3 +1013,55 @@ the existing 4,096-block cap until large interrupted copies pass recovery
 and publication tests. The next controller integration is measuring
 per-index drain cost and compaction debt in `lsm_stage.c` before using
 them to select buffering and compaction policies.
+
+## Release validation with adaptive maintenance
+
+The index worker uses measured elapsed time per drained entry to adjust
+its target within one pending page. A 2–4 ms timing band prevents
+adjustments for small fluctuations. The queue can make a batch ready
+before its deadline, and the existing full-queue and full-page
+synchronous drains bound outstanding work. Vacuum uses measured
+fragmentation and reclaimed versions to identify urgent compaction.
+Moderate debt can wait for one staging window during a recent write
+burst. Exact key and logical TID probes descend directly to the native
+leaf during batch application, including duplicate-key posting lists.
+
+The buffered-index fixture exercised concurrent inserts, updates,
+deletes and savepoint rollback, interrupted application, Bloom coverage
+for a new key, and an adaptive drain of duplicate keys. The assertion
+build passed all 20 HybridDB engine fixtures, 229 PostgreSQL SQL tests,
+and 131 isolation tests. The full PostgreSQL recovery matrix reported
+628 assertions across 52 files. Its shared-memory fixture returned a
+Docker postmaster cleanup error after its TAP output and passed
+separately with `docker run --init`. The pinned upstream baseline also
+passed its 229 SQL regression tests and baseline SQL fixture.
+
+The optimized release build loaded and updated all one million user
+rows with buffered indexing, adaptive writes and AUTO Bloom enabled.
+Indexed retrieval by primary key and an age range matched after
+immediate shutdown and restart. The full indexed data signature was
+`1000000|500000500000|4807624670889271551867`.
+
+Resumable compaction remains open. `RelationGetRewritePublications` in
+`catalog/storage.c` requires the replacement creator and the publishing
+transaction to match. Simply committing the reservation before copying
+would bypass that publication proof, and changing it in isolation would
+leave cleanup unable to distinguish an abandoned replacement from a
+resumable job. The next implementation must record the handoff in
+transaction outcome WAL, tie it to the source locator and generation,
+and protect the durable copy cursor and its mutation WAL horizon before
+allowing restart. Existing compaction and the 4,096-block cap remain
+in force, with physical locator reuse disabled.
+
+The four-scale smoke comparison completed three optimized rounds at
+10,000, 100,000, 500,000 and 1,000,000 rows. At one million rows it
+measured median maintenance-inclusive throughput of 27,356 PostgreSQL
+TPS and 15,940 HybridDB TPS.
+The changed index mix and one-second samples limit comparison with the
+historical results. See the [research report](docs/research-report.md#four-scale-integrated-smoke-comparison).
+
+The 10,000-row ablation separately disabled buffered indexing and
+adaptive writes and tested all four Bloom modes. The million-row
+control disabled both write features while retaining AUTO Bloom and the
+same indexes. It measured 15,200 maintenance-inclusive TPS in one run,
+compared with 15,940 TPS across the integrated median.

@@ -22,21 +22,35 @@ if [ "$am" = lsm ] && [ "${HYBRIDDB_LSM_CRUD:-0}" != 1 ]; then
 fi
 for workload in "$@"; do
     case $workload in
-        read|miss|range|secondary|name|name-miss|mixed90|mixed50|mixed10|update|delete|delete-rollback|insert|insert-random|insert-random-disjoint|insert-bulk|read-insert|update-indexed|delete-reinsert) ;;
+        read|miss|range|age|secondary|name|name-miss|mixed90|mixed50|mixed10|update|delete|delete-rollback|insert|insert-random|insert-random-disjoint|insert-bulk|read-insert|update-indexed|delete-reinsert) ;;
         *) echo "Unknown workload: $workload" >&2; exit 2 ;;
     esac
     if [ "$insert_only" = 1 ]; then
         case $workload in
-            read|miss|range|secondary|name|name-miss|insert|insert-random|insert-random-disjoint|insert-bulk|read-insert) ;;
+            read|miss|range|age|secondary|name|name-miss|insert|insert-random|insert-random-disjoint|insert-bulk|read-insert) ;;
             *) echo "Unsupported in insert-only mode: $workload" >&2; exit 2 ;;
         esac
     fi
 done
+buffered=${HYBRIDDB_BUFFERED_BTREE:-0}
+adaptive=${HYBRIDDB_ADAPTIVE_WRITES:-0}
+age_index=${HYBRIDDB_AGE_INDEX:-0}
+bloom=${HYBRIDDB_BLOOM_MODE:-0}
+[[ $buffered =~ ^[01]$ && $adaptive =~ ^[01]$ && $age_index =~ ^[01]$ && $bloom =~ ^[0-3]$ ]]
+if [[ $am = lsm && ( $buffered != 0 || $adaptive != 0 || $bloom != 0 ) &&
+      ${HYBRIDDB_BENCH_SCRATCH:-0} != 1 ]]; then
+    echo 'Buffered, adaptive and shared Bloom benchmarks require scratch servers' >&2
+    exit 2
+fi
 compose=("$project/scripts/compose")
 run_id=$(date -u +%Y%m%dT%H%M%SZ)
 out=$(mktemp -d "$project/results/$service-$rows-$run_id.XXXXXX")
 printf 'Saving benchmark output in %s\n' "$out"
 environment=(
+    -e "HYBRIDDB_BUFFERED_BTREE=$buffered"
+    -e "HYBRIDDB_ADAPTIVE_WRITES=$adaptive"
+    -e "HYBRIDDB_AGE_INDEX=$age_index"
+    -e "HYBRIDDB_BLOOM_MODE=$bloom"
     -e "HYBRIDDB_INSERT_ONLY=$insert_only"
     -e "HYBRIDDB_WARMUP=$warmup"
     -e "HYBRIDDB_COMPACT_BEFORE_WORKLOAD=${HYBRIDDB_COMPACT_BEFORE_WORKLOAD:-0}"
@@ -56,8 +70,17 @@ if [ "${HYBRIDDB_BENCH_SCRATCH:-0}" = 1 ]; then
             export PGDATA=/tmp/hybriddb-data PGHOST=/tmp/hybriddb-socket
             mkdir -p "$PGHOST"
             initdb --locale=C --encoding=UTF8 --auth-local=trust --auth-host=reject >/dev/null
+            extra=
+            if [[ $1 = lsm ]]; then
+                if [[ $HYBRIDDB_BUFFERED_BTREE = 1 || $HYBRIDDB_ADAPTIVE_WRITES = 1 ]]; then
+                    extra+=" -c lsm.pending_worker=on"
+                fi
+                if [[ $HYBRIDDB_BLOOM_MODE != 0 ]]; then
+                    extra+=" -c lsm.shared_bloom=on"
+                fi
+            fi
             pg_ctl -w -l /tmp/bench-postgres.log \
-                -o "-k $PGHOST -c listen_addresses= -c shared_buffers=256MB -c fsync=on -c synchronous_commit=on -c full_page_writes=on" start >/dev/null
+                -o "-k $PGHOST -c listen_addresses= -c shared_buffers=256MB -c fsync=on -c synchronous_commit=on -c full_page_writes=on $extra" start >/dev/null
             trap "pg_ctl -w -m fast stop >/dev/null" EXIT
             bash /project/benchmarks/run.sh "$@"
         ' bash "$am" "$rows" "$duration" "$clients" "$@" 2>&1 | tee "$out/benchmark.log"

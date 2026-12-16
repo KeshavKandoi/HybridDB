@@ -24,6 +24,14 @@ if [ "${HYBRIDDB_COMPACT_INSERTS:-0}" = 1 ]; then
     fi
     export PGOPTIONS="${PGOPTIONS:+$PGOPTIONS }-c lsm.compact_inserts=on"
 fi
+if [ "$am" = lsm ]; then
+    if [ "${HYBRIDDB_BUFFERED_BTREE:-0}" = 1 ]; then
+        export PGOPTIONS="${PGOPTIONS:+$PGOPTIONS }-c lsm.buffered_btree=on"
+    fi
+    if [ "${HYBRIDDB_ADAPTIVE_WRITES:-0}" = 1 ]; then
+        export PGOPTIONS="${PGOPTIONS:+$PGOPTIONS }-c lsm.async_runs=on -c lsm.adaptive_writes=on"
+    fi
+fi
 db="hybriddb_benchmark_$(date +%s)_$$"
 scratch=$(mktemp -d)
 createdb "$db"
@@ -39,6 +47,12 @@ if [ "${HYBRIDDB_COMPACT_INSERTS:-0}" = 1 ]; then
     "${sql[@]}" -c 'SHOW lsm.compact_inserts'
 fi
 "${sql[@]}" -v am="$am" -f "$base/schema.sql"
+if [ "${HYBRIDDB_AGE_INDEX:-0}" = 1 ]; then
+    "${sql[@]}" -c 'CREATE INDEX users_age_idx ON users(age)'
+fi
+printf 'Features buffered=%s adaptive=%s bloom=%s age_index=%s\n' \
+    "${HYBRIDDB_BUFFERED_BTREE:-0}" "${HYBRIDDB_ADAPTIVE_WRITES:-0}" \
+    "${HYBRIDDB_BLOOM_MODE:-0}" "${HYBRIDDB_AGE_INDEX:-0}"
 "${sql[@]}" -c 'CREATE SEQUENCE insert_ids' -c "CREATE SEQUENCE delete_ids MAXVALUE $rows"
 wal_before=$("${sql[@]}" -Atc 'SELECT pg_current_wal_insert_lsn()')
 time "${sql[@]}" -c "\\copy users FROM '/project/data/users-$rows.csv' WITH (FORMAT csv, HEADER)"
@@ -58,6 +72,16 @@ if [ "$insert_only" = 1 ]; then
     "${sql[@]}" -c 'VACUUM (ANALYZE, INDEX_CLEANUP OFF) users'
 else
     "${sql[@]}" -c 'VACUUM (ANALYZE) users'
+fi
+if [ "$am" = lsm ] && [ "${HYBRIDDB_BLOOM_MODE:-0}" != 0 ]; then
+    printf 'Bloom build time and allocated bytes\n'
+    time "${sql[@]}" -v bloom="$HYBRIDDB_BLOOM_MODE" -v rows="$rows" <<'SQL'
+BEGIN READ ONLY;
+SELECT lsm_bloom_prepare('users_pkey', :rows, :bloom),
+       lsm_bloom_prepare('users_name_idx', :rows, :bloom),
+       lsm_bloom_prepare('users_email_idx', :rows, :bloom);
+COMMIT;
+SQL
 fi
 "${sql[@]}" -c "SELECT count(*), pg_table_size('users') AS table_bytes, pg_indexes_size('users') AS index_bytes FROM users"
 "${sql[@]}" -c 'EXPLAIN (ANALYZE, BUFFERS) SELECT * FROM users WHERE id = 42' \

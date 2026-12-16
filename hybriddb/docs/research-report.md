@@ -3,8 +3,9 @@
 HybridDB implements a native PostgreSQL 17 table access method for
 log-structured row storage. The current prototype validates asynchronous
 staging, bounded online compaction, native B-tree access, and adaptive
-Bloom filtering. Durable deferred secondary-index maintenance, resumable
-large-relation compaction, and a workload controller remain open.
+Bloom filtering. The working tree also implements durable buffered
+integer secondary indexes and adaptive maintenance scheduling.
+Resumable large-relation compaction remains open.
 
 ## Architecture
 
@@ -16,6 +17,9 @@ flowchart LR
     Raw --> Worker[Background materialization]
     Worker --> Runs
     SQL --> Index[Native B-tree]
+    SQL --> Pending[WAL-managed pending index entries]
+    Pending --> Index
+    Pending --> Filter
     Index --> Filter[Optional Bloom equality check]
     Filter --> Fetch[Logical TID resolution and MVCC]
     Fetch --> Raw
@@ -41,12 +45,19 @@ transactionally. The copy cursor and retention horizon are still
 process-local, so a restart starts a new copy when work is scheduled
 again. Physical locator reuse stays disabled.
 
-COPY sorts batches for supported simple nonunique secondary B-trees.
-Primary and unique entries go through synchronous native checks. The
-sorted batch uses native B-tree WAL and updates shared Bloom coverage
-through the native insertion path. Committed entries are in the native
-tree. An across-transaction pending store and merged index readers
-remain open.
+COPY sorts eligible B-tree batches. Opt-in deferred maintenance
+uses a single bounded WAL-backed pending page for eligible nonunique
+single-column int4 and int8 B-trees. A committed entry is searchable
+through an ordered merge with the native tree, which deduplicates by
+logical TID before applying normal MVCC visibility. Unsupported merge
+shapes drain through the native tree before scanning. Primary and
+unique indexes remain synchronous.
+
+The worker sorts each batch in native key and TID order. It can
+reapply an interrupted batch by looking up the exact key and TID,
+including TIDs inside posting lists. It retires pending entries only
+after native application. Bloom key publication precedes the WAL
+append, and AUTO samples outcomes from the merged lookup.
 
 ## Read and write costs
 
@@ -72,8 +83,12 @@ rebuilding maintains an active and a building generation. AUTO evaluates
 OFF, SINGLE and DUAL using exact sampled B-tree outcomes, the observed
 joint false-positive rate, and measured costs. Hysteresis avoids switching
 on a single sample window. Unsupported or uncertain coverage uses the
-exact B-tree path. The current controller governs Bloom selection.
-Staging uses bounded queue pressure and deadline policies.
+exact B-tree path. The maintenance policies use observed write spacing, staged
+bytes, queue pressure, and background service time. Index drain
+targets change within a page-sized bound. A two-threshold timing band
+keeps the target stable between adjustments. Moderate compaction debt
+can wait for one staging window during an active write burst. Severe
+fragmentation remains eligible for immediate dispatch.
 
 ## Measurements
 
@@ -141,15 +156,112 @@ HYBRIDDB_BENCH_SECONDS=1 HYBRIDDB_BENCH_ROUNDS=3 HYBRIDDB_WARMUP=0 \
   hybriddb/scripts/benchmark-core 10000 100000 500000 1000000
 ```
 
-Run `test-lsm-million` in the release image with the repository mounted
-at `/repo`. Installation commands and supported SQL are in the
-[project README](../README.md).
+Run the integrated million-record recovery fixture on the optimized
+build with the same Docker resource limits.
+
+```sh
+docker run --rm --network none --platform linux/arm64 --cpus 4 --memory 4g \
+  --shm-size 512m -v "$PWD:/repo:ro" hybriddb-modified:local \
+  /repo/hybriddb/scripts/test-lsm-million
+```
+
+Use `--init` for recovery TAP containers so the harness can reap the
+postmaster killed by the shared-memory fixture. Installation commands
+and supported SQL are in the [project README](../README.md).
+
+## Current release correctness validation
+
+The optimized build loaded, indexed, updated and recovered one million
+rows with buffered indexing, adaptive writes and AUTO Bloom enabled.
+The indexed data signature was unchanged after the crash, and an
+eligible secondary age range returned the same count and ID sum.
+The assertion build passed 20 HybridDB engine fixtures, 229 PostgreSQL
+SQL tests and 131 isolation tests. The upstream recovery run covered
+52 TAP files and 628 assertions. The shared-memory test passed on a
+separate run with Docker's init process after a postmaster cleanup
+error in the original container.
+
+## Four-scale integrated smoke comparison
+
+Three optimized runs per configuration used four clients, one second
+per workload, identical durability settings, and the same primary key and
+name, email, and age indexes. HybridDB used buffered indexing, adaptive
+writes, and AUTO Bloom. These are screening measurements. The extra age
+index and age-range workload differ from the historical comparison.
+
+| Loaded users | PostgreSQL maintenance-inclusive TPS | HybridDB maintenance-inclusive TPS |
+| ---: | ---: | ---: |
+| 10,000 | 31,915 | 23,330 |
+| 100,000 | 30,502 | 21,025 |
+| 500,000 | 28,542 | 19,009 |
+| 1,000,000 | 27,356 | 15,940 |
+
+At one million rows, HybridDB was 41.7% behind on median
+maintenance-inclusive throughput. Primary-key misses were 1.7% faster,
+and singleton inserts were 9.5% slower. The largest measured deficits
+were existing-name reads and 32-row inserts, followed by age ranges and
+mixed reads and updates. The tables report medians across the three runs.
+
+| One-million-row workload | PostgreSQL TPS | HybridDB TPS | PostgreSQL P50/P95/P99 (ms) | HybridDB P50/P95/P99 (ms) |
+| --- | ---: | ---: | --- | --- |
+| Primary-key miss | 57,705 | 58,672 | 0.064 / 0.102 / 0.131 | 0.064 / 0.102 / 0.134 |
+| Existing name | 221 | 26 | 16.516 / 36.775 / 42.180 | 146.373 / 195.886 / 195.930 |
+| Age range with LIMIT | 44,927 | 8,880 | 0.091 / 0.124 / 0.154 | 0.410 / 0.752 / 0.830 |
+| Singleton insert | 12,872 | 11,647 | 0.300 / 0.374 / 0.487 | 0.312 / 0.469 / 0.769 |
+| 32-row insert | 4,582 | 869 | 0.734 / 1.122 / 1.980 | 4.511 / 5.148 / 6.743 |
+| Mixed reads and updates | 17,546 | 9,320 | 0.205 / 0.419 / 0.511 | 0.394 / 0.803 / 1.294 |
+
+| One-million-row resource measurement | PostgreSQL | HybridDB |
+| --- | ---: | ---: |
+| COPY WAL bytes | 441,211,552 | 577,779,680 |
+| Maintenance WAL bytes | 63,354,032 | 196,469,768 |
+| Workload container CPU seconds | 32.405 | 37.364 |
+| Peak container memory bytes | 1,429,008,384 | 1,715,609,600 |
+| Pre-maintenance table bytes | 151,904,256 | 218,202,112 |
+| Pre-maintenance index bytes | 144,900,096 | 126,967,808 |
+| Maintenance wall seconds | 1.198 | 3.391 |
+
+Maintenance included VACUUM and CHECKPOINT on both engines and manual
+compaction on HybridDB. Workload-created row counts differed because
+these were fixed-duration tests. The raw output is in
+`results/core-matrix.6AKOjZ` and `results/core-matrix.gALxqd`.
+
+### 10,000-row feature ablation
+
+Each row changed one setting from the integrated HybridDB configuration
+and ran the same workload sequence. These one-second samples screen for
+large effects. The small differences do not establish a stable policy
+ranking.
+
+| Configuration | Maintenance-inclusive TPS |
+| --- | ---: |
+| Buffered indexes, adaptive writes, AUTO Bloom | 23,771 |
+| Synchronous secondary indexes | 22,941 |
+| Adaptive writes disabled | 23,104 |
+| Bloom OFF | 23,086 |
+| Bloom SINGLE | 22,283 |
+| Bloom DUAL | 23,973 |
+
+The baseline for this ablation is the first integrated 10,000-row run.
+All five variants used the same integer age index and durability
+settings. The raw logs are under `results/modified-10000-20261216T0601*`
+and `results/modified-10000-20261216T060226Z.5z2JrG`.
+
+At one million rows, a separate control kept AUTO Bloom and the same
+four indexes while disabling both buffered indexing and adaptive writes.
+It measured 15,200 maintenance-inclusive TPS, against a median of
+15,940 with both features enabled. The integrated runs ranged from
+15,935 to 16,150 TPS. The control suggests a modest combined benefit,
+with one control run insufficient to isolate the gains or estimate their
+variance. The log is in
+`results/modified-1000000-20261216T060807Z.yV05Pd/benchmark.log`.
 
 ## Completion status
 
-The prototype demonstrates indexed LSM recovery at one million rows and
-a benefit for some miss-heavy probes. The comparison also shows a
-substantial mixed-workload and maintenance deficit. The completion
-criteria still require durable deferred index entries and merged scans,
-resumable compaction, and workload-wide policy selection before a final
-integrated comparison.
+The historical comparison shows a mixed-workload and maintenance
+deficit. The current index and workload paths can be benchmarked with
+the same age index on both engines. Those results use a different index
+set from the historical comparison. Resumable compaction still
+requires durable replacement ownership across worker transactions, a
+persisted copy cursor and a retained mutation WAL horizon. The
+4,096-block scheduling cap remains in force.

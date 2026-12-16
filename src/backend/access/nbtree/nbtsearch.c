@@ -651,6 +651,53 @@ _bt_binsrch_posting(BTScanInsert key, Page page, OffsetNumber offnum)
 	return low;
 }
 
+bool
+_bt_tuple_exists(Relation rel, Relation heap, IndexTuple tuple)
+{
+	BTScanInsert key = _bt_mkscankey(rel, tuple);
+	BTInsertStateData state = {0};
+	BTStack		stack;
+	Buffer		buffer;
+	bool		found = false;
+
+	Assert(key->scantid != NULL);
+	stack = _bt_search(rel, heap, key, &buffer, BT_READ);
+	if (stack)
+		_bt_freestack(stack);
+	if (BufferIsValid(buffer))
+	{
+		Page		page = BufferGetPage(buffer);
+		OffsetNumber offset;
+
+		state.itup_key = key;
+		state.buf = buffer;
+		offset = _bt_binsrch_insert(rel, &state);
+		if (offset <= PageGetMaxOffsetNumber(page) &&
+			_bt_compare(rel, key, page, offset) == 0)
+		{
+			IndexTuple	match = (IndexTuple) PageGetItem(page, PageGetItemId(page, offset));
+
+			if (!BTreeTupleIsPosting(match))
+				found = true;
+			else if (state.postingoff >= 0)
+				found = state.postingoff < BTreeTupleGetNPosting(match) &&
+					ItemPointerEquals(key->scantid, BTreeTupleGetPostingN(match, state.postingoff));
+			else
+			{
+				for (int i = 0; i < BTreeTupleGetNPosting(match); i++)
+					if (ItemPointerEquals(key->scantid, BTreeTupleGetPostingN(match, i)))
+					{
+						found = true;
+						break;
+					}
+			}
+		}
+		_bt_relbuf(rel, buffer);
+	}
+	pfree(key);
+	return found;
+}
+
 /*----------
  *	_bt_compare() -- Compare insertion-type scankey to tuple on a page.
  *
