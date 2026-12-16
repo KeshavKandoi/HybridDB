@@ -69,12 +69,19 @@ typedef struct LsmStageGeneration
 	char		arena[LSM_STAGE_KB * 1024] pg_attribute_aligned(MAXIMUM_ALIGNOF);
 } LsmStageGeneration;
 
+typedef struct LsmCompactionMutation
+{
+	RelFileLocator locator;
+	uint64		key;
+} LsmCompactionMutation;
+
 struct LsmStage
 {
 	LWLockPadded mutex;
 	LWLockPadded publication;
 	int			published;
 	uint64		mutation_epoch;
+	LsmCompactionMutation mutations[LSM_COMPACTION_MAX_MUTATIONS];
 	LsmStageGeneration generations[2];
 };
 
@@ -660,6 +667,51 @@ LsmStageReadCompactionState(Relation rel, LsmCompactionState *state)
 	LWLockRelease(&stage->mutex.lock);
 }
 
+void
+LsmStageRecordMutation(LsmStage *stage, RelFileLocator locator, uint64 key)
+{
+	LsmCompactionMutation *mutation;
+
+	mutation = &stage->mutations[stage->mutation_epoch % LSM_COMPACTION_MAX_MUTATIONS];
+	mutation->locator = locator;
+	mutation->key = key;
+	stage->mutation_epoch++;
+}
+
+int
+LsmStageCompactionMutations(Relation rel, uint64 since, uint64 *keys)
+{
+	uint32		seed;
+	LsmStage   *stage = lsm_stage_for_locator(rel->rd_locator, &seed);
+	int			count = 0;
+
+	LWLockAcquire(&stage->mutex.lock, LW_SHARED);
+	if (stage->mutation_epoch - since > LSM_COMPACTION_MAX_MUTATIONS)
+		count = -1;
+	else
+	{
+		for (uint64 epoch = since; epoch != stage->mutation_epoch; epoch++)
+		{
+			const LsmCompactionMutation *mutation =
+				&stage->mutations[epoch % LSM_COMPACTION_MAX_MUTATIONS];
+			bool		seen = false;
+
+			if (!RelFileLocatorEquals(rel->rd_locator, mutation->locator))
+				continue;
+			for (int i = 0; i < count; i++)
+				if (keys[i] == mutation->key)
+				{
+					seen = true;
+					break;
+				}
+			if (!seen)
+				keys[count++] = mutation->key;
+		}
+	}
+	LWLockRelease(&stage->mutex.lock);
+	return count;
+}
+
 LsmStage *
 LsmStageAcquire(Relation rel, bool append_only)
 {
@@ -670,7 +722,6 @@ LsmStageAcquire(Relation rel, bool append_only)
 	LWLockAcquire(&stage->mutex.lock, LW_EXCLUSIVE);
 	if (!append_only)
 	{
-		stage->mutation_epoch++;
 		LWLockAcquire(&stage->publication.lock, LW_EXCLUSIVE);
 		stage->generations[stage->published].state = LSM_STAGE_EMPTY;
 		LWLockRelease(&stage->publication.lock);

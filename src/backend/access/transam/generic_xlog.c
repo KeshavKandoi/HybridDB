@@ -336,6 +336,12 @@ GenericXLogRegisterBuffer(GenericXLogState *state, Buffer buffer, int flags)
 XLogRecPtr
 GenericXLogFinish(GenericXLogState *state)
 {
+	return GenericXLogFinishWithKey(state, 0);
+}
+
+XLogRecPtr
+GenericXLogFinishWithKey(GenericXLogState *state, uint64 key)
+{
 	XLogRecPtr	lsn;
 	int			i;
 
@@ -396,7 +402,9 @@ GenericXLogFinish(GenericXLogState *state)
 		}
 
 		/* Insert xlog record */
-		lsn = XLogInsert(RM_GENERIC_ID, 0);
+		if (key)
+			XLogRegisterData((char *) &key, sizeof(key));
+		lsn = XLogInsert(RM_GENERIC_ID, key ? XLOG_GENERIC_LOGICAL_TID : 0);
 
 		/* Set LSN */
 		for (i = 0; i < MAX_GENERIC_XLOG_PAGES; i++)

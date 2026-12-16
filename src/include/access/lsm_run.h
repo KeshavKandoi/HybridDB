@@ -82,7 +82,7 @@ extern uint32 LsmRunReadBlock(Relation rel, const LsmRun *run, uint32 ordinal,
 						   char *bytes);
 extern uint32 LsmRunSampleBuffer(Relation rel, Buffer buffer, char *bytes);
 extern void LsmRunRewriteBlock(Relation rel, const LsmRun *run,
-							  uint32 ordinal, const char *bytes);
+							  uint32 ordinal, const char *bytes, uint64 mutation_key);
 /* Returns the candidate data block or run->nblocks for a key in a gap. */
 extern uint32 LsmRunFindBlock(const LsmRun *run, uint64 key);
 

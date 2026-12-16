@@ -50,24 +50,22 @@ if pg_config --configure | grep -q -- '--enable-injection-points'; then
     pg_ctl -w -m immediate stop >/dev/null
     start
     test "$(sql -c "SELECT pg_relation_filenode('compact_rows')")" = "$old"
-    sql -c "SELECT injection_points_attach('lsm-generation-after-run', 'wait')"
+
+    sql -c "SELECT injection_points_attach('lsm-generation-before-root', 'wait')"
     PGOPTIONS='-c lsm.background_compaction=on' sql -c 'VACUUM compact_rows'
-    wait_for_worker lsm-generation-after-run
-    sql -c "SET lock_timeout='500ms'; INSERT INTO compact_rows VALUES (129,3);
-        UPDATE compact_rows SET tag=3 WHERE id=128; DELETE FROM compact_rows WHERE id=127"
-    sql -c "SELECT injection_points_detach('lsm-generation-after-run')" \
-        -c "SELECT injection_points_wakeup('lsm-generation-after-run')"
+    wait_for_worker lsm-generation-before-root
+    sql -c 'BEGIN; SAVEPOINT burst;
+        DELETE FROM compact_rows; ROLLBACK TO burst;
+        DELETE FROM compact_rows; ROLLBACK TO burst;
+        DELETE FROM compact_rows; ROLLBACK TO burst; COMMIT'
+    sql -c "SELECT injection_points_detach('lsm-generation-before-root')" \
+        -c "SELECT injection_points_wakeup('lsm-generation-before-root')"
     for attempt in {1..240}; do
-        if [ "$(sql -c "SELECT EXISTS (SELECT FROM pg_stat_activity
-            WHERE backend_type = 'HybridDB pending batch worker')")" = f ]; then break; fi
+        if [ "$(sql -c "SELECT count(*) FROM pg_stat_activity
+            WHERE backend_type='HybridDB pending batch worker'")" = 0 ]; then break; fi
         sleep .05
     done
     test "$attempt" -lt 240
-    test "$(sql -c "SELECT pg_relation_filenode('compact_rows')")" = "$old"
-    test "$(sql -c 'SELECT count(*) FROM compact_rows WHERE id=129 OR (id=128 AND tag=3)')" = 2
-    test "$(sql -c 'SELECT count(*) FROM compact_rows WHERE id=127')" = 0
-    pg_ctl -w -m immediate stop >/dev/null
-    start
     test "$(sql -c "SELECT pg_relation_filenode('compact_rows')")" = "$old"
     test "$(sql -c 'SELECT count(*) FROM compact_rows')" = 32
 fi
@@ -76,13 +74,24 @@ if pg_config --configure | grep -q -- '--enable-injection-points'; then
     sql -c "SELECT injection_points_attach('lsm-generation-before-root', 'wait')"
     PGOPTIONS='-c lsm.background_compaction=on' sql -c 'VACUUM compact_rows'
     wait_for_worker lsm-generation-before-root
-    sql -c 'INSERT INTO compact_rows VALUES (130,3)'
+    mutation_start=$(sql -c 'SELECT pg_current_wal_insert_lsn()')
+    sql -c "SET lock_timeout='500ms'; INSERT INTO compact_rows VALUES (130,3) ON CONFLICT (id) DO NOTHING;
+        UPDATE compact_rows SET tag=3 WHERE id=128; DELETE FROM compact_rows WHERE id=127"
+    sql -c "BEGIN; SAVEPOINT before_change; UPDATE compact_rows SET tag=1 WHERE id=126;
+        DELETE FROM compact_rows WHERE id=125; ROLLBACK TO before_change; COMMIT"
+    sql -c "INSERT INTO compact_rows VALUES (130,1) ON CONFLICT (id) DO NOTHING"
+    mutation_end=$(sql -c 'SELECT pg_current_wal_insert_lsn()')
+    pg_waldump -p "$PGDATA/pg_wal" -s "$mutation_start" -e "$mutation_end" -r Generic >"$scratch/mutations"
+    for tid in 125 126 127 128; do
+        grep -Eq "logical_tid $tid([^0-9]|$)" "$scratch/mutations" ||
+            { tail -30 "$scratch/mutations" >&2; exit 1; }
+    done
     rolled_back=$(sql -c 'BEGIN; INSERT INTO compact_rows VALUES (131,3) RETURNING ctid; ROLLBACK' |
         sed -n '/^(/p')
     test -n "$rolled_back"
     sql -c "SELECT injection_points_detach('lsm-generation-before-root')" \
         -c "SELECT injection_points_wakeup('lsm-generation-before-root')"
-    expected_rows=33
+    expected_rows=32
 else
     PGOPTIONS='-c lsm.background_compaction=on' sql -c 'VACUUM compact_rows'
 fi
@@ -93,8 +102,12 @@ for attempt in {1..240}; do
 done
 test "$old" != "$new"
 test "$(sql -c 'SELECT count(*) FROM compact_rows')" = "$expected_rows"
-if [ "$expected_rows" = 33 ]; then
+if [ -n "${rolled_back:-}" ]; then
     test "$(sql -c 'SELECT id FROM compact_rows WHERE id=130')" = 130
+    test "$(sql -c 'SELECT tag FROM compact_rows WHERE id=128')" = 3
+    test "$(sql -c 'SELECT count(*) FROM compact_rows WHERE id=127')" = 0
+    test "$(sql -c 'SELECT tag FROM compact_rows WHERE id=126')" = 2
+    test "$(sql -c 'SELECT tag FROM compact_rows WHERE id=125')" = 1
     test "$(sql -c 'SELECT count(*) FROM compact_rows WHERE id=131')" = 0
     next_tid=$(sql -c 'INSERT INTO compact_rows VALUES (131,3) RETURNING ctid' | sed -n '/^(/p')
     test -n "$next_tid"

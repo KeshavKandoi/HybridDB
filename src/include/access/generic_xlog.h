@@ -20,6 +20,8 @@
 #include "storage/bufpage.h"
 #include "utils/rel.h"
 
+#define XLOG_GENERIC_LOGICAL_TID 0x10
+
 #define MAX_GENERIC_XLOG_PAGES	XLR_NORMAL_MAX_BLOCK_ID
 
 /* Flag bits for GenericXLogRegisterBuffer */
@@ -34,6 +36,7 @@ extern GenericXLogState *GenericXLogStart(Relation relation);
 extern Page GenericXLogRegisterBuffer(GenericXLogState *state, Buffer buffer,
 									  int flags);
 extern XLogRecPtr GenericXLogFinish(GenericXLogState *state);
+extern XLogRecPtr GenericXLogFinishWithKey(GenericXLogState *state, uint64 key);
 extern void GenericXLogAbort(GenericXLogState *state);
 
 /* functions defined for rmgr */

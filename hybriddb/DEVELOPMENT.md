@@ -805,21 +805,26 @@ up to 32 source blocks of concurrent appends during that cutover. The
 catch-up retains all appended versions so an aborted insert still
 advances the durable TID high-water mark.
 
-The staging shard tracks in-place mutations. A changed mutation
-counter, a busy publication lock, or a larger appended suffix causes
-the worker to abort the replacement. A later VACUUM can rediscover
-persistent empty-page debt and schedule another attempt. The old
-generation stays accessible until the exclusive lock drains its
-readers. Publication reuses the transactional catalog update and
-storage lifecycle from manual compaction. Physical locator reuse
-remains disabled.
+UPDATE, DELETE, and speculative completion include the logical TID
+in the same Generic WAL record that writes the tuple change.
+The block reference identifies the source locator. The running worker
+uses a bounded in-memory ring of 64 mutation notifications per staging
+shard to find changed TIDs. It deduplicates them and rereads the latest
+source record under the exclusive cutover lock. It copies the physical
+MVCC state into the replacement, including the headers left by
+rolled-back changes.
+
+Journal overflow, a busy publication lock, or an appended suffix above
+the cutover cap aborts the attempt. A later VACUUM can rediscover
+persistent empty-page debt and schedule another copy. Publication uses
+the transactional catalog update and storage lifecycle from manual
+compaction. Readers drain through the exclusive lock, and physical
+locator reuse remains disabled.
 
 The compaction fixture verifies reads during the copy, a crash before
-publication, concurrent UPDATE and DELETE forcing a retry, and
-catch-up of committed and rolled-back appends without logical TID
-reuse. Indexed TIDs survive publication and restart. The generation
-suite, 229 core SQL tests, 131 isolation tests and 28 recovery TAP
-assertions passed.
+publication, committed updates and deletes, savepoint rollback,
+append catch-up, and journal overflow. It checks the logical TID tags
+with pg_waldump and verifies stable indexed TIDs after restart.
 
 ### Remaining implementation boundaries
 
@@ -832,14 +837,13 @@ assertions passed.
   collect per-relation append byte rates, time to freeze, and materialize
   latency. Use those measurements to allocate queue capacity and select
   coalescing targets within the configured age bound.
-- `LsmCompactRelationOnline` copies under a writer-compatible lock and
-  handles bounded concurrent appends. UPDATE, DELETE and speculative
-  completion can force a fresh copy. To publish with those changes,
-  journal source mutations and replay them into the replacement before
-  cutover. Checkpoint the copy cursor and mutation horizon before
-  removing the 4,096-block cap. Catalog publication still drains readers
-  via the exclusive lock. Retaining multiple visible run generations
-  requires explicit reader tracking and a safe reclaim horizon.
+- `LsmCompactRelationOnline` replays bounded live mutations and
+  appends. Persist the copy cursor and the WAL horizon, retain the WAL
+  needed by the copy, and rebuild the changed-TID set from retained WAL
+  before resuming an interrupted generation. Keep the 4,096-block cap
+  until the large-relation path is validated. Publication still drains
+  readers via an exclusive lock. Multiple readable generations require
+  reader tracking and a reclaim horizon.
 - `LsmBloomPublishIndexKey` currently covers native B-tree insertion.
   Before enabling deferred secondary maintenance, publish the pending
   key under the same coverage contract and sample exact outcomes from

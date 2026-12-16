@@ -35,7 +35,10 @@ typedef struct LsmCompactionState
 	BlockNumber tail_start;
 } LsmCompactionState;
 
+#define LSM_COMPACTION_MAX_MUTATIONS 64
 extern void LsmStageReadCompactionState(Relation rel, LsmCompactionState *state);
+extern void LsmStageRecordMutation(LsmStage *stage, RelFileLocator locator, uint64 key);
+extern int LsmStageCompactionMutations(Relation rel, uint64 since, uint64 *keys);
 extern void LsmStageLaunchPendingWorker(void);
 extern void LsmPendingLauncherRegister(void);
 extern PGDLLEXPORT void LsmPendingLauncherMain(Datum arg);

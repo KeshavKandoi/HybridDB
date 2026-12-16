@@ -902,7 +902,7 @@ LsmRunSampleBuffer(Relation rel, Buffer buffer, char *bytes)
  */
 void
 LsmRunRewriteBlock(Relation rel, const LsmRun *run, uint32 ordinal,
-				   const char *bytes)
+				   const char *bytes, uint64 mutation_key)
 {
 	GenericXLogState *state = GenericXLogStart(rel);
 	Buffer		buffer = ReadBuffer(rel, LsmRunDataBlock(run, ordinal));
@@ -926,6 +926,6 @@ LsmRunRewriteBlock(Relation rel, const LsmRun *run, uint32 ordinal,
 		image_header->crc = lsm_run_crc(image_header);
 	}
 	INJECTION_POINT("lsm-before-block-rewrite-wal");
-	GenericXLogFinish(state);
+	GenericXLogFinishWithKey(state, mutation_key);
 	UnlockReleaseBuffer(buffer);
 }

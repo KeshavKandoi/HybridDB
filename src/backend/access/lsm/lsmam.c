@@ -836,7 +836,8 @@ lsm_tuple_complete_speculative(Relation rel,
 	memcpy((char *) data, &record, sizeof(record));
 	memcpy((char *) data + sizeof(record), &header, SizeofHeapTupleHeader);
 	LsmBlockRefreshChecksum(lookup.bytes, lookup.view.size);
-	LsmRunRewriteBlock(rel, &lookup.run, lookup.block, lookup.bytes);
+	LsmStageRecordMutation(stage, rel->rd_locator, key);
+	LsmRunRewriteBlock(rel, &lookup.run, lookup.block, lookup.bytes, key);
 	LsmStageRelease(stage);
 	INJECTION_POINT("lsm-after-speculative-completion");
 }
@@ -1039,7 +1040,8 @@ lsm_mark_version(Relation rel, ItemPointer tid, ItemPointer successor,
 	memcpy((char *) data, &record, sizeof(record));
 	memcpy((char *) data + sizeof(record), &header, SizeofHeapTupleHeader);
 	LsmBlockRefreshChecksum(lookup->bytes, lookup->view.size);
-	LsmRunRewriteBlock(rel, &lookup->run, lookup->block, lookup->bytes);
+	LsmStageRecordMutation(stage, rel->rd_locator, key);
+	LsmRunRewriteBlock(rel, &lookup->run, lookup->block, lookup->bytes, key);
 	LsmStageRelease(stage);
 	INJECTION_POINT("lsm-after-version-mark");
 }
@@ -1448,7 +1450,7 @@ lsm_relation_vacuum(Relation rel, struct VacuumParams *params,
 			if (changed)
 			{
 				LsmBlockSeal(&builder);
-				LsmRunRewriteBlock(rel, &run, block, rewrite);
+				LsmRunRewriteBlock(rel, &run, block, rewrite, 0);
 				INJECTION_POINT("lsm-vacuum-after-rewrite");
 				rewrote = true;
 			}
@@ -1693,6 +1695,23 @@ lsm_tableam_handler(PG_FUNCTION_ARGS)
  * Stream the two live ranges of the old file into dense replacement runs.
  * Only aborted versions are removed; survivor bytes and keys are retained.
  */
+static bool
+lsm_compaction_removable(const void *data, const LsmTupleRecord *record,
+						  GlobalVisState *visibility)
+{
+	HeapTupleHeaderData header;
+	TransactionId xmax;
+
+	if (record->version == LSM_CANCELED_TUPLE_VERSION ||
+		(TransactionIdIsNormal(record->xmin) && TransactionIdDidAbort(record->xmin)))
+		return true;
+
+	lsm_record_header(data, &header);
+	xmax = lsm_record_xmax(&header);
+	return TransactionIdIsValid(xmax) && TransactionIdDidCommit(xmax) &&
+		GlobalVisTestIsRemovableXid(visibility, xmax);
+}
+
 static void
 lsm_compact_copy(Relation oldrel, Relation newrel, BlockNumber next,
 				 BlockNumber limit, uint64 after_key, uint64 highwater,
@@ -1729,8 +1748,6 @@ lsm_compact_copy(Relation oldrel, Relation newrel, BlockNumber next,
 				uint32		len;
 				const void *data = LsmBlockRecord(&view, i, &key, &len);
 				LsmBlockAppendResult result;
-				HeapTupleHeaderData header;
-				TransactionId xmax;
 
 				if (key > highwater)
 					break;
@@ -1739,14 +1756,7 @@ lsm_compact_copy(Relation oldrel, Relation newrel, BlockNumber next,
 				if (!retain_versions)
 				{
 					lsm_read_record(data, len, &record);
-					if (record.version == LSM_CANCELED_TUPLE_VERSION ||
-						(TransactionIdIsNormal(record.xmin) &&
-						 TransactionIdDidAbort(record.xmin)))
-						continue;
-					lsm_record_header(data, &header);
-					xmax = lsm_record_xmax(&header);
-					if (TransactionIdIsValid(xmax) && TransactionIdDidCommit(xmax) &&
-						GlobalVisTestIsRemovableXid(visibility, xmax))
+					if (lsm_compaction_removable(data, &record, visibility))
 						continue;
 				}
 
@@ -1824,6 +1834,59 @@ lsm_compact_relation(Relation rel)
 	return previous + 1;
 }
 
+static bool
+lsm_compact_replay_mutations(Relation source, Relation target,
+							 const LsmCompactionState *initial)
+{
+	uint64		keys[LSM_COMPACTION_MAX_MUTATIONS];
+	int			count = LsmStageCompactionMutations(source, initial->mutation_epoch, keys);
+	GlobalVisState *visibility = GlobalVisTestFor(source);
+
+	if (count < 0)
+		return false;
+	for (int i = 0; i < count; i++)
+	{
+		ItemPointerData tid;
+		LsmLookup	source_lookup = {0};
+		LsmLookup	target_lookup = {0};
+		LsmTupleRecord source_record;
+		LsmTupleRecord target_record;
+		uint64		key;
+		const void *source_data;
+		const void *target_data;
+		uint32		source_len;
+		uint32		target_len;
+
+		if (keys[i] > initial->highwater)
+			continue;
+		lsm_set_tid(&tid, keys[i]);
+		source_data = lsm_find_record(source, &tid, &source_lookup, &key, &source_record);
+		if (!source_data)
+			return false;
+		target_data = lsm_find_record(target, &tid, &target_lookup, &key, &target_record);
+		if (!target_data)
+		{
+			if (!lsm_compaction_removable(source_data, &source_record, visibility))
+				return false;
+			continue;
+		}
+
+		LsmBlockRecord(&source_lookup.view, LsmBlockLowerBound(&source_lookup.view, key),
+					   &key, &source_len);
+		LsmBlockRecord(&target_lookup.view, LsmBlockLowerBound(&target_lookup.view, key),
+					   &key, &target_len);
+		if (source_len != target_len)
+			return false;
+		if (memcmp(target_data, source_data, source_len) == 0)
+			continue;
+
+		memcpy((char *) target_data, source_data, source_len);
+		LsmBlockRefreshChecksum(target_lookup.bytes, target_lookup.view.size);
+		LsmRunRewriteBlock(target, &target_lookup.run, target_lookup.block, target_lookup.bytes, 0);
+	}
+	return true;
+}
+
 #define LSM_COMPACTION_CATCHUP_BLOCKS 32
 
 bool
@@ -1865,9 +1928,9 @@ LsmCompactRelationOnline(Relation rel)
 		if (ConditionalLockRelationOid(RelationGetRelid(rel), AccessExclusiveLock))
 		{
 			LsmStageReadCompactionState(rel, &current);
-			if (initial.mutation_epoch == current.mutation_epoch &&
-				(initial.highwater == current.highwater ||
-				 current.blocks - initial.tail_start <= LSM_COMPACTION_CATCHUP_BLOCKS))
+			if ((initial.highwater == current.highwater ||
+				 current.blocks - initial.tail_start <= LSM_COMPACTION_CATCHUP_BLOCKS) &&
+				lsm_compact_replay_mutations(rel, target, &initial))
 			{
 				if (initial.highwater != current.highwater)
 					lsm_compact_copy(rel, target, initial.tail_start, current.blocks,
