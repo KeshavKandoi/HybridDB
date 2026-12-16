@@ -405,7 +405,13 @@ bt_pending_append(Relation index, Relation heap, Datum value, ItemPointer tid)
 	bool		initialize;
 	uint32		count;
 
-	LockPage(index, BT_PENDING_LOCK, ExclusiveLock);
+	if (lsm_adaptive_writes && lsm_pending_worker)
+	{
+		if (!ConditionalLockPage(index, BT_PENDING_LOCK, ExclusiveLock))
+			return 0;
+	}
+	else
+		LockPage(index, BT_PENDING_LOCK, ExclusiveLock);
 	storage = RelationGetSmgr(index);
 	if (!smgrexists(storage, BTREE_PENDING_FORKNUM))
 		smgrcreate(storage, BTREE_PENDING_FORKNUM, false);
@@ -476,9 +482,12 @@ btinsert(Relation rel, Datum *values, bool *isnull,
 	{
 		uint32		count = bt_pending_append(rel, heapRel, values[0], ht_ctid);
 
-		if (lsm_pending_worker && !LsmStageScheduleIndexDrain(rel, count, BT_PENDING_CAPACITY))
-			LsmBtreeDrainPending(rel);
-		return true;
+		if (count > 0)
+		{
+			if (lsm_pending_worker && !LsmStageScheduleIndexDrain(rel, count, BT_PENDING_CAPACITY))
+				LsmBtreeDrainPending(rel);
+			return true;
+		}
 	}
 
 	/* generate an index tuple */

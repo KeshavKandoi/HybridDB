@@ -22,7 +22,9 @@ indexes remain synchronous. Shared Bloom coverage includes pending keys
 and supports OFF, SINGLE, DUAL and AUTO on eligible equality lookups.
 
 `lsm.adaptive_writes=on` uses write spacing, queue pressure and measured
-worker service time to choose write and drain policies. Set
+worker service time to choose write and drain policies. Under contention,
+eligible adaptive writers can insert directly into the native B-tree
+while a worker drains the pending page. Set
 `lsm.async_runs=on` and `lsm.pending_worker=on` to enable the adaptive
 staging path.
 
@@ -65,7 +67,9 @@ SELECT lsm_compact('users');
 ## Benchmarks
 
 Run the existing four-scale comparison using the release images built
-above. The harness generates missing datasets and records TPS, latency,
+above. The harness defaults to three 60-second measurements per
+workload with 10 seconds of warmup. It generates missing datasets and
+records TPS, latency,
 WAL, CPU, memory, storage, and maintenance-inclusive throughput.
 
 ```sh

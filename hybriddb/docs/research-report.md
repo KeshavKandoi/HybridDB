@@ -152,7 +152,7 @@ matrix from the repository root.
 ```sh
 hybriddb/scripts/build baseline
 hybriddb/scripts/build modified
-HYBRIDDB_BENCH_SECONDS=1 HYBRIDDB_BENCH_ROUNDS=3 HYBRIDDB_WARMUP=0 \
+HYBRIDDB_BENCH_SECONDS=60 HYBRIDDB_BENCH_ROUNDS=3 HYBRIDDB_WARMUP=10 \
   hybriddb/scripts/benchmark-core 10000 100000 500000 1000000
 ```
 
@@ -255,6 +255,92 @@ It measured 15,200 maintenance-inclusive TPS, against a median of
 with one control run insufficient to isolate the gains or estimate their
 variance. The log is in
 `results/modified-1000000-20261216T060807Z.yV05Pd/benchmark.log`.
+
+## Targeted release profiling
+
+At one million rows, the diagnostic name lookup for user ID 42
+returned 52,926 rows. PostgreSQL used a bitmap heap scan. HybridDB used
+a sequential scan, filtering 947,074 rows. The only logical TID lookup
+reported by HybridDB was the primary-key lookup in the subquery. It
+examined 13 suffix probe pages, 13 manifests and one data block.
+This profile puts the bulk of the work in the scan and filtering path
+for this name frequency.
+
+A scan-local cache for the insertion visibility of a committed XID
+was tested on the same data, with eight warm executions per image.
+The execution-time medians were 154.69 ms before and 153.79 ms with the
+cache. The change was discarded because the 0.6% difference did not
+justify a change to the visibility path.
+
+In a single 32-row insert immediately after a checkpoint, PostgreSQL
+logged 44,425 WAL bytes and HybridDB logged 57,474. PostgreSQL logged
+six full-page images and HybridDB logged nine. The plans took 0.58 ms
+and 2.34 ms respectively. The isolated sample shows higher page and WAL
+cost with the existing indexes and does not identify how much time
+concurrent clients spend waiting for locks.
+
+Separate four-client wait sampling found no wait event in 707 of 717
+active-backend samples for HybridDB name reads. For 32-row inserts,
+392 of 712 active-backend samples were waiting on a heavyweight page
+lock. WALWrite and WalSync accounted for 110 samples between them.
+PostgreSQL's equivalent insert sample was dominated by WALWrite,
+WalSync and BufferContent waits. The sampling run was separate from
+the throughput trials.
+
+Adaptive writers now use the synchronous native insertion path when
+the pending-index page is locked, while the worker can continue
+draining earlier pending entries. A matched 12-second test moved
+32-row insert throughput from 720 to 1,344 TPS. Heavyweight page waits
+fell from 392 samples to zero. Relation extension became the largest
+recorded wait, with 255 samples. These are focused measurements under
+sampling, so the sustained benchmark below records its build and
+results separately. Fault injection held the pending lock in the
+worker and verified visibility and crash recovery for a direct insert.
+The fallback build passed 20 HybridDB fixtures, 229 PostgreSQL SQL
+tests, 131 isolation tests, and 632 recovery TAP assertions. Its optimized
+million-row fixture again loaded, indexed, updated, and crash-recovered
+all rows with the same indexed data signature.
+
+### Sustained million-row comparison
+
+One matched trial on revision `62aa42cee7` before the contention fallback measured each targeted
+workload for 60 seconds after 10 seconds of warmup. Both images used four
+clients, the same indexes, seed, and durability settings. This trial
+covers the two largest regressions from the smoke matrix.
+
+| Workload | PostgreSQL TPS | HybridDB TPS | PostgreSQL P50/P95/P99 (ms) | HybridDB P50/P95/P99 (ms) |
+| --- | ---: | ---: | --- | --- |
+| Existing name | 189.95 | 20.71 | 18.335 / 41.947 / 53.362 | 183.553 / 233.136 / 359.765 |
+| 32-row insert | 2,633.79 | 470.87 | 1.059 / 3.371 / 7.732 | 6.660 / 14.108 / 42.562 |
+
+The insert workload generated 16,051 WAL bytes per PostgreSQL transaction
+and 25,756 per HybridDB transaction. The two workloads plus maintenance
+averaged 1,371 and 226 TPS respectively. Maintenance took 3.54 seconds
+for PostgreSQL and 10.08 seconds for HybridDB, including the latter's
+manual compaction. These fixed-duration runs created different numbers
+of rows, so total storage, memory, and WAL should be read with the row
+counts in the raw logs.
+
+The fallback build repeated both workloads under the same conditions.
+
+| Workload | HybridDB with fallback TPS | P50/P95/P99 (ms) |
+| --- | ---: | --- |
+| Existing name | 25.56 | 149.222 / 180.444 / 264.626 |
+| 32-row insert | 1,256.20 | 2.907 / 4.758 / 7.685 |
+
+Insert throughput increased 167% from the pre-change HybridDB run and
+was 52% below PostgreSQL. WAL averaged about 25,005 bytes per insert
+transaction. The two workloads plus maintenance averaged 568 TPS.
+Maintenance took 15.17 seconds after the faster workload inserted
+more rows. The fallback only changes writes, so the difference in
+name-lookup scores is not attributed to the patch.
+
+The raw results are in
+`results/baseline-1000000-20261216T125844Z.T421RQ/benchmark.log`,
+`results/modified-1000000-20261216T130118Z.vh26p5/benchmark.log`,
+and `results/modified-1000000-20261216T131442Z.ygCYPP/benchmark.log`.
+The full sustained four-scale matrix and repeated feature ablations
+remain pending.
 
 ## Completion status
 

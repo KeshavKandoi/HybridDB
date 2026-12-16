@@ -71,11 +71,16 @@ if pg_config --configure | grep -q -- '--enable-injection-points'; then
         sleep .025
     done
     test "$attempt" -lt 240
+    PGOPTIONS='-c lsm.buffered_btree=on -c lsm.pending_worker=on -c lsm.adaptive_writes=on -c lock_timeout=500' \
+        sql -c 'INSERT INTO users VALUES (145,9997)'
+    sql -c 'INSERT INTO reference_users VALUES (145,9997)'
+    test "$(indexed -c 'SELECT id FROM users WHERE tag=9997')" = 145
     check_rows
     sql -c 'CREATE TABLE barrier (i int)' -c 'INSERT INTO barrier VALUES (1)'
     pg_ctl -w -m immediate stop >/dev/null
     start
     check_rows
+    test "$(indexed -c 'SELECT id FROM users WHERE tag=9997')" = 145
 fi
 
 sql -c 'VACUUM users'

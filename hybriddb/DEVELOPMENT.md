@@ -1065,3 +1065,54 @@ adaptive writes and tested all four Bloom modes. The million-row
 control disabled both write features while retaining AUTO Bloom and the
 same indexes. It measured 15,200 maintenance-inclusive TPS in one run,
 compared with 15,940 TPS across the integrated median.
+
+
+## Sustained release protocol
+
+`benchmark-core` now defaults to 60 measured seconds per workload,
+10 seconds of warmup and three rounds. The four-scale, two-engine
+matrix includes 288 measured workload windows before warmup, loading,
+maintenance and feature ablation. Earlier one-second measurements
+remain labeled as smoke results.
+
+The million-row name profile used a sequential scan in HybridDB and
+a bitmap heap scan in PostgreSQL. A scan-local insertion visibility
+cache was removed after a matched warm comparison showed only a 0.6%
+median difference. The 32-row insert profile showed greater WAL and
+page costs on HybridDB. Wait sampling found the pending-index page lock
+to be the dominant heavyweight wait. Adaptive writers now try that
+lock conditionally and use synchronous native insertion when it is
+busy. The focused crash fixture held it in the worker and verified
+that the direct insert was visible before and after restart.
+
+The capped compactor still uses transaction-scoped ownership.
+`RelationGetRewritePublications` obtains its candidates from the
+abort-deletion array. Adding an existing durable replacement to that
+array would let publisher rollback unlink its data. Removing the
+array entry would omit the candidate from commit WAL. The next code
+change must carry an explicit publication candidate separate from
+the deletion lists, including through prepared transactions, and
+give recovery and reclamation durable evidence to distinguish an
+active cross-transaction owner, a published owner and a retired
+job. The replacement must remain unpublished until the cursor and
+mutation horizon survive crash recovery. Locator reuse remains
+disabled and the 4,096-block cap remains in force.
+
+One matched 60-second trial per engine at one million rows confirmed
+the existing-name and 32-row insert deficits. Existing-name TPS was
+189.95 on PostgreSQL and 20.71 on HybridDB. Insert TPS was 2,633.79
+and 470.87 respectively. The full three-round sustained matrix and
+repeated feature ablations remain pending. See the
+[research report](docs/research-report.md#sustained-million-row-comparison).
+
+The contention fallback passed all 20 HybridDB engine fixtures,
+229 PostgreSQL SQL tests, 131 isolation tests and 632 assertions in
+52 recovery TAP files. The optimized build revalidated all one million
+updated rows after immediate shutdown with indexed data signature
+`1000000|500000500000|4807624670889271551867`.
+
+The patched 60-second insert trial reached 1,256 TPS, up from 471 TPS
+on the earlier build and below the matched PostgreSQL result of
+2,634 TPS. The patched run processed more writes and incurred higher
+total maintenance work. These are single targeted trials. The full
+sustained matrix and repeated ablations remain unfinished.
