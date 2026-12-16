@@ -105,3 +105,16 @@ includes preparation before the timed SQL loop.
 Use `BLOOM_BENCH_KEY=id`, `name`, or `email` with the benchmark
 script. The benchmark ran before the follow-up speculative uniqueness
 race fix. It uses a read-only transaction and never invokes that path.
+
+## Shared AUTO memory budget
+
+With shared coverage enabled, AUTO divides the same total filter byte
+budget as SINGLE and DUAL across two candidate layouts. It maintains
+both candidates online and samples exact outcomes before selecting a
+mode. Each active or building generation has a 2 MiB payload cap.
+The four-slot registry reserves 16 MiB of generation payload capacity.
+
+In the equal-memory release email trial, SINGLE, DUAL and AUTO each
+used 119,812 filter bytes. AUTO selected SINGLE in all three rounds.
+The measured lookup times and joint false positives are recorded in
+the [development report](../DEVELOPMENT.md).

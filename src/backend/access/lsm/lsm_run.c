@@ -119,11 +119,8 @@ lsm_run_write_page(Page page, Oid relid, BlockNumber manifest, uint32 ordinal,
 	LsmRunPageHeader *header;
 
 	PageInit(page, BLCKSZ, 0);
-	/*
-	 * This is a packed page without a PostgreSQL line pointer array.
-	 * Keep the entire payload outside the Generic WAL page hole.
-	 */
-	((PageHeader) page)->pd_lower = BLCKSZ;
+	((PageHeader) page)->pd_lower = ordinal == 0 ?
+		MAXALIGN(SizeOfPageHeaderData) + sizeof(*header) + len : BLCKSZ;
 	header = lsm_run_header(page);
 	header->magic = LSM_RUN_MAGIC;
 	header->version = LSM_RUN_VERSION;
@@ -160,6 +157,10 @@ lsm_run_check_page(Relation rel, Buffer buffer, BlockNumber manifest,
 		lower = MAXALIGN(SizeOfPageHeaderData) + sizeof(*header) +
 			sizeof(*inline_run) + inline_run->used;
 	}
+
+	else if (header->version == LSM_RUN_VERSION && ordinal == 0 &&
+			 ((PageHeader) page)->pd_lower != BLCKSZ)
+		lower = MAXALIGN(SizeOfPageHeaderData) + sizeof(*header) + sizeof(LsmRunManifest);
 
 	if (((PageHeader) page)->pd_lower != lower ||
 		((PageHeader) page)->pd_upper != BLCKSZ ||

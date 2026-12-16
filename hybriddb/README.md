@@ -7,25 +7,24 @@ versions in its own relation files and exposes ordinary SQL.
 
 ## Storage architecture
 
-Rows pass through a bounded staging arena into WAL-managed sorted
-runs or a compact persistent tail. Each tuple version has a stable
-logical TID. Native B-tree scans resolve the TID against the run
-directory or the append-ordered tail, then apply PostgreSQL snapshot
-visibility. Compaction packs surviving versions into a replacement
-relation file and publishes it through a transactional catalog
-update under an exclusive table lock.
+Rows pass through bounded staging into WAL-managed sorted runs or a
+persistent append tail. Optional asynchronous staging records tuples
+durably before a worker materializes them. Each version has a stable
+logical TID. Native secondary indexes resolve it through the run
+directory or append tail, then apply PostgreSQL snapshot visibility.
 
-The engine supports INSERT, COPY, SELECT, UPDATE, DELETE, MERGE and
-ON CONFLICT, native
-primary and secondary B-trees, PostgreSQL row-lock strengths,
-Read Committed and Repeatable Read, VACUUM, ANALYZE, and manual
-compaction. See the [storage design](docs/storage.md) and
-[mutation WAL notes](docs/mutation-wal.md). Manual compaction records a
-[durable rewrite reservation](docs/storage-ownership.md) before creating
-replacement storage. WAL can reconstruct the reservation during
-physical restore. The [transaction-local Bloom path](docs/bloom-filters.md) supports
-opt-in integer and deterministic text equality scans. The [shared tail cache](docs/shared-tail-cache.md)
-can accelerate index fetches from the most recently published staging batch.
+Background compaction copies under a writer-compatible lock, reconciles
+bounded changes, and conditionally acquires the exclusive lock to publish
+the replacement. COPY sorts eligible nonunique B-tree batches before
+native insertion. Shared Bloom coverage supports OFF, SINGLE, DUAL and
+AUTO on eligible equality lookups.
+
+The engine supports INSERT, COPY, SELECT, UPDATE, DELETE, MERGE,
+ON CONFLICT, native primary and secondary B-trees, PostgreSQL row-lock
+strengths, Read Committed, Repeatable Read, VACUUM and ANALYZE.
+See the [storage design](docs/storage.md),
+[Bloom filters](docs/bloom-filters.md), and
+[research report](docs/research-report.md).
 
 ## Build and run
 
@@ -58,40 +57,30 @@ SELECT lsm_compact('users');
 
 ## Benchmarks
 
-Generate the deterministic datasets and compare workloads in fresh,
-resource-limited clusters. Logs include measured throughput, latency,
-WAL, CPU, and memory.
+Run the existing four-scale comparison using the release images built
+above. The harness generates missing datasets and records TPS, latency,
+WAL, CPU, memory, storage, and maintenance-inclusive throughput.
 
 ```sh
-hybriddb/scripts/generate_users.py hybriddb/data
-HYBRIDDB_BENCH_SCRATCH=1 hybriddb/scripts/benchmark baseline 1000000 5 4 name name-miss
-HYBRIDDB_BENCH_SCRATCH=1 HYBRIDDB_COMPACT_INSERTS=1 HYBRIDDB_COMPACT_BEFORE_WORKLOAD=1 \
-  hybriddb/scripts/benchmark modified 1000000 5 4 name name-miss
+hybriddb/scripts/benchmark-core 10000 100000 500000 1000000
 ```
 
-In historical one-million-row matched 60-second trials of 50% reads
-and 50% updates, median throughput was 17,062 TPS for heap and 12,020
-TPS for compact-mutation LSM. The median WAL rates were 95 and 823
-bytes per transaction. See [mutation performance](results/mutation-performance.md),
-[compaction results](results/generation-compaction.md), and
-[the upstream baseline](results/baseline.md) for methodology and maintenance
-costs. The [duplicate-key read comparison](results/indexed-duplicate-reads.md)
-measures indexed name hits and misses separately. See
-[development commands](DEVELOPMENT.md) for testing and historical builds.
+The one-million-user fixture loaded, indexed, updated, and recovered
+all rows. The recorded short release comparison measured median
+maintenance-inclusive throughput of 26,496 TPS for PostgreSQL and
+15,318 TPS for HybridDB at that scale. The results and workload
+regressions are documented in the [research report](docs/research-report.md)
+and [development report](DEVELOPMENT.md).
 
 ## Limitations and research
 
-The durable tail remains authoritative. Writes publish synchronously
-and maintain native B-trees before commit. Shared active and frozen
-MemTables, background flush workers, online compaction, and automatic
-crash-orphan cleanup remain research work. Compaction requires temporary
-disk space and an exclusive lock. Large write transactions consume
-shared row-lock memory. Serializable isolation, standby reads, external
-TOAST, index-only and bitmap scans, and cross-partition row moves are unsupported.
-
-Future work includes durable rewrite ownership, concurrent buffering,
-batched secondary-index maintenance, adaptive Bloom filters, and
-distributed coordination.
+Durable pending secondary entries and merged scans remain open.
+Interrupted compaction restarts from the source, and background
+scheduling retains its 4,096-block cap. A cluster-wide workload
+controller remains open. Large write transactions consume shared
+row-lock memory. Serializable isolation, standby reads, external
+TOAST, index-only and bitmap scans, and cross-partition row moves
+remain unsupported for LSM tables.
 
 HybridDB builds on the PostgreSQL Global Development Group's work
 and uses the [PostgreSQL License](../COPYRIGHT). The upstream

@@ -720,10 +720,12 @@ recorded during the scan and publishes under the registry lock. Abort
 and invalidation discard the affected generation. Lookups use complete
 active coverage or exact lookup. Serializable scans use exact lookup.
 
-The four fixed registry slots each reserve two generations, each with
-space for two 2 MiB candidate budgets. AUTO maintains one full-sized
-SINGLE candidate and a DUAL pair of halves. Both candidates use the same
-number of bits. A restart restores exact lookup until explicit
+The four fixed registry slots each reserve two generations with a
+2 MiB total payload cap per generation. Fixed modes can use the whole
+budget. AUTO splits the same budget across a SINGLE candidate and a
+DUAL candidate, each using half of the total. This reduces shared
+registry payload capacity from 32 MiB to 16 MiB and caps each
+backend's temporary filter build at 2 MiB. A restart restores exact lookup until explicit
 preparation. The preparing session can use `lsm_bloom_stats()` to
 observe the selected mode, sample counts and joint false positives.
 
@@ -904,6 +906,39 @@ The sorted COPY ablation compared three paired release-build loads of
 three pairs. Sorted batches reduced median WAL from 48,793,240 to
 48,764,640 bytes and index size from 11,411,456 to 11,370,496 bytes.
 The short runs show the workload trade-offs on these images.
+
+### WAL and equal-memory Bloom follow-up
+
+New conventional manifests mark their unused page tail as a WAL hole.
+The current reader accepts both the previous and compact manifest
+layouts. Older HybridDB binaries require the previous manifest
+layout. The WAL record test isolates the Generic page record from
+catalog WAL. An exploratory suffix-probe reuse change was dropped
+after paired read and mixed trials failed to show a throughput gain.
+
+Three paired optimized 100,000-user COPY runs reduced WAL from
+48,764,640 to 42,907,928 bytes, about 12.0%. Median throughput moved
+from 187,791 to 183,131 rows/s. Index size stayed at 11,370,496 bytes.
+A separate three-pair, 100,000-row exploratory trial combined the
+manifest change with probe reuse. The mixed workload emitted 4.56 MB
+of WAL versus 6.41 MB in its control. Median mixed TPS fell from
+14,041 to 12,106 and maintenance-inclusive TPS fell from 20,758
+to 20,159. The probe change was removed, so those throughput
+measurements describe the exploratory build.
+
+Three email trials compared the Bloom modes at 100,000 users and 90%
+misses. SINGLE, DUAL and AUTO each allocated 119,812 filter bytes.
+Each AUTO candidate used half of that total. OFF allocated no filter
+bits. Median lookup time was 451.6 ms OFF, 378.5 ms SINGLE, 376.4 ms
+DUAL and 383.5 ms AUTO. AUTO selected SINGLE in each trial and
+observed 283–317 joint false positives from about 2,800 sampled
+physical misses per run. Concurrent write overhead and pending-key
+coverage remain separate validation requirements.
+
+All 19 HybridDB scripts, 229 core SQL tests, 131 isolation tests,
+and 28 upstream recovery TAP assertions passed during integration.
+The final manifest and Bloom build also ran targeted WAL, async,
+Bloom, B-tree batch, physical backup and PITR checks.
 
 ### Remaining implementation boundaries
 

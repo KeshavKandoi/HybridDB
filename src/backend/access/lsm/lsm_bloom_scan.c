@@ -94,7 +94,7 @@ typedef struct LsmBloomGeneration
 	pg_atomic_uint64 tested;
 	pg_atomic_uint64 rejected[2];
 	LsmBloomController controller;
-	uint8		bits[2 * BLOOM_TOTAL_BYTES];
+	uint8		bits[BLOOM_TOTAL_BYTES];
 } LsmBloomGeneration;
 
 typedef struct LsmSharedBloom
@@ -674,8 +674,11 @@ lsm_bloom_prepare(PG_FUNCTION_ARGS)
 				 errmsg("Bloom preparation requires an integer key or a text key with deterministic collation")));
 
 	/* Give both candidates the same total bit budget. */
-	bytes &= ~1U;
-	if (stages == 2)
+	if (lsm_shared_bloom)
+		bytes = Max(4U, bytes & ~3U);
+	else
+		bytes &= ~1U;
+	if (stages == 2 || stages == BLOOM_AUTO)
 	{
 		bytes /= 2;
 		hashes = (hashes + 1) / 2;

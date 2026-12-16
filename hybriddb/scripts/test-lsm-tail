@@ -53,6 +53,20 @@ CREATE TABLE wal_barrier (payload text) USING heap;
 INSERT INTO packed_rows VALUES (1, 'first run');
 CHECKPOINT;
 SQL
+sql -c 'CREATE TABLE manifest_wal (id int) USING lsm' -c CHECKPOINT
+manifest_start=$(sql -Atc 'SELECT pg_current_wal_insert_lsn()')
+PGOPTIONS='-c lsm.compact_inserts=off -c lsm.pending_runs=off -c lsm.async_runs=off' \
+    sql -c 'INSERT INTO manifest_wal VALUES (1)'
+manifest_end=$(sql -Atc 'SELECT pg_current_wal_insert_lsn()')
+pg_waldump -p "$PGDATA/pg_wal" -s "$manifest_start" -e "$manifest_end" -r Generic >"$scratch/manifest-wal"
+awk '/rmgr: Generic/ {
+         count++;
+         split($0, fields, "len [(]rec/tot[)]:");
+         split(fields[2], sizes, "/");
+         if (sizes[2] + 0 < 12000) compact++;
+     }
+     END { exit !(count == 1 && compact == 1) }' "$scratch/manifest-wal" ||
+    { cat "$scratch/manifest-wal" >&2; exit 1; }
 sql -c "EXPLAIN (ANALYZE, WAL) INSERT INTO packed_rows VALUES (2, 'first change after checkpoint')" |
     tee "$scratch/full-page.log"
 awk '/WAL: / { for (i=1; i<=NF; i++) if ($i ~ /^fpi=/) full += substr($i,5) }

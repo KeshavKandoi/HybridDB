@@ -250,6 +250,13 @@ SQL
 
 fi
 
+for mode in 1 2 3; do
+    sql -Atc "BEGIN READ ONLY; SELECT lsm_bloom_prepare('text_index', 1000000, $mode); COMMIT" |
+        sed -n '/^[0-9][0-9]*$/p' >"$scratch/memory-$mode"
+done
+test -s "$scratch/memory-1"
+cmp "$scratch/memory-1" "$scratch/memory-2"
+cmp "$scratch/memory-1" "$scratch/memory-3"
 sql -At >"$scratch/auto.log" <<'SQL'
 BEGIN READ ONLY;
 SELECT lsm_bloom_prepare('text_index', 64, 3);
