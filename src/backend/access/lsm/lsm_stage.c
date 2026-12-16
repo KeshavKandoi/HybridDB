@@ -74,6 +74,7 @@ struct LsmStage
 	LWLockPadded mutex;
 	LWLockPadded publication;
 	int			published;
+	uint64		mutation_epoch;
 	LsmStageGeneration generations[2];
 };
 
@@ -543,6 +544,7 @@ LsmPendingWorkerMain(Datum arg)
 		Relation	rel;
 		uint64		now = lsm_stage_time_us();
 		int			index = -1;
+		bool		publish = true;
 
 		CHECK_FOR_INTERRUPTS();
 		LWLockAcquire(&queue->mutex.lock, LW_SHARED);
@@ -576,9 +578,7 @@ LsmPendingWorkerMain(Datum arg)
 		work++;
 
 		StartTransactionCommand();
-		if (!ConditionalLockRelationOid(job.relid,
-										BlockNumberIsValid(job.manifest) ?
-										ShareUpdateExclusiveLock : AccessExclusiveLock))
+		if (!ConditionalLockRelationOid(job.relid, ShareUpdateExclusiveLock))
 		{
 			AbortCurrentTransaction();
 			/* Keep the hint, but let later relations make progress. */
@@ -603,7 +603,7 @@ LsmPendingWorkerMain(Datum arg)
 						RelationGetNumberOfBlocks(rel) <= LSM_BACKGROUND_COMPACT_MAX_BLOCKS)
 					{
 						PushActiveSnapshot(GetTransactionSnapshot());
-						LsmCompactRelation(rel);
+						publish = LsmCompactRelationOnline(rel);
 						PopActiveSnapshot();
 					}
 				}
@@ -624,7 +624,10 @@ LsmPendingWorkerMain(Datum arg)
 			}
 			relation_close(rel, NoLock);
 		}
-		CommitTransactionCommand();
+		if (publish)
+			CommitTransactionCommand();
+		else
+			AbortCurrentTransaction();
 		progress = true;
 
 		LWLockAcquire(&queue->mutex.lock, LW_EXCLUSIVE);
@@ -642,6 +645,21 @@ LsmPendingWorkerMain(Datum arg)
 	proc_exit(0);
 }
 
+void
+LsmStageReadCompactionState(Relation rel, LsmCompactionState *state)
+{
+	uint32		seed;
+	LsmStage   *stage = lsm_stage_for_locator(rel->rd_locator, &seed);
+	LsmRun		tail;
+
+	LWLockAcquire(&stage->mutex.lock, LW_SHARED);
+	state->highwater = LsmRunLastKey(rel, &tail);
+	state->blocks = RelationGetNumberOfBlocks(rel);
+	state->tail_start = tail.nblocks ? tail.manifest : state->blocks;
+	state->mutation_epoch = stage->mutation_epoch;
+	LWLockRelease(&stage->mutex.lock);
+}
+
 LsmStage *
 LsmStageAcquire(Relation rel, bool append_only)
 {
@@ -652,6 +670,7 @@ LsmStageAcquire(Relation rel, bool append_only)
 	LWLockAcquire(&stage->mutex.lock, LW_EXCLUSIVE);
 	if (!append_only)
 	{
+		stage->mutation_epoch++;
 		LWLockAcquire(&stage->publication.lock, LW_EXCLUSIVE);
 		stage->generations[stage->published].state = LSM_STAGE_EMPTY;
 		LWLockRelease(&stage->publication.lock);

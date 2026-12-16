@@ -797,18 +797,28 @@ empty blocks and the fraction of versions reclaimed. Empty blocks remain
 observable after restart, so VACUUM can reschedule a lost hint. Start the
 server with `lsm.pending_worker=on` to retry jobs that find a busy table.
 
-The worker revalidates the locator and size and conditionally acquires
-the exclusive relation lock. It uses the same transactional file
-replacement as manual compaction. Indexed TIDs and remaining versions
-survive the rewrite. The copy and publication still hold the exclusive
-lock, and interrupted copies restart from the source. Physical locator
-reuse remains disabled.
+The worker copies the source into a WAL-logged, reserved replacement
+under ShareUpdateExclusiveLock. Reads and ordinary writes can continue
+during the copy. The worker builds the replacement directory before it
+conditionally takes AccessExclusiveLock for publication. It can copy
+up to 32 source blocks of concurrent appends during that cutover. The
+catch-up retains all appended versions so an aborted insert still
+advances the durable TID high-water mark.
 
-The compaction fixture interrupted the worker after it wrote replacement
-runs, then checked that startup retained the original locator and
-indexed rows. A later VACUUM queued a new attempt, which published and
-survived crash recovery with stable indexed TIDs. The generation suite,
-229 core SQL tests, 131 isolation tests, and 28 upstream recovery TAP
+The staging shard tracks in-place mutations. A changed mutation
+counter, a busy publication lock, or a larger appended suffix causes
+the worker to abort the replacement. A later VACUUM can rediscover
+persistent empty-page debt and schedule another attempt. The old
+generation stays accessible until the exclusive lock drains its
+readers. Publication reuses the transactional catalog update and
+storage lifecycle from manual compaction. Physical locator reuse
+remains disabled.
+
+The compaction fixture verifies reads during the copy, a crash before
+publication, concurrent UPDATE and DELETE forcing a retry, and
+catch-up of committed and rolled-back appends without logical TID
+reuse. Indexed TIDs survive publication and restart. The generation
+suite, 229 core SQL tests, 131 isolation tests and 28 recovery TAP
 assertions passed.
 
 ### Remaining implementation boundaries
@@ -822,13 +832,14 @@ assertions passed.
   collect per-relation append byte rates, time to freeze, and materialize
   latency. Use those measurements to allocate queue capacity and select
   coalescing targets within the configured age bound.
-- Both compaction entry points in `lsmam.c` hold the exclusive relation
-  lock during physical copy. To allow online compaction, prepare a
-  replacement while the source stays readable, retain concurrent
-  mutations until publication, and add a durable run-set switch in
-  `lsm_directory.c` with reader generation tracking and conservative
-  reclamation. Worker hints currently restart from durable page debt
-  on a later VACUUM.
+- `LsmCompactRelationOnline` copies under a writer-compatible lock and
+  handles bounded concurrent appends. UPDATE, DELETE and speculative
+  completion can force a fresh copy. To publish with those changes,
+  journal source mutations and replay them into the replacement before
+  cutover. Checkpoint the copy cursor and mutation horizon before
+  removing the 4,096-block cap. Catalog publication still drains readers
+  via the exclusive lock. Retaining multiple visible run generations
+  requires explicit reader tracking and a safe reclaim horizon.
 - `LsmBloomPublishIndexKey` currently covers native B-tree insertion.
   Before enabling deferred secondary maintenance, publish the pending
   key under the same coverage contract and sample exact outcomes from

@@ -26,7 +26,16 @@ extern PGDLLIMPORT bool lsm_pending_worker;
 extern PGDLLIMPORT bool lsm_background_compaction;
 #define LSM_BACKGROUND_COMPACT_MAX_BLOCKS 4096
 extern void LsmStageScheduleCompaction(Relation rel);
-extern uint64 LsmCompactRelation(Relation rel);
+extern bool LsmCompactRelationOnline(Relation rel);
+typedef struct LsmCompactionState
+{
+	uint64		mutation_epoch;
+	uint64		highwater;
+	BlockNumber blocks;
+	BlockNumber tail_start;
+} LsmCompactionState;
+
+extern void LsmStageReadCompactionState(Relation rel, LsmCompactionState *state);
 extern void LsmStageLaunchPendingWorker(void);
 extern void LsmPendingLauncherRegister(void);
 extern PGDLLEXPORT void LsmPendingLauncherMain(Datum arg);

@@ -23,6 +23,7 @@
 #include "access/xact.h"
 #include "access/xlog.h"
 #include "access/xlogutils.h"
+#include "catalog/catalog.h"
 #include "catalog/pg_am_d.h"
 #include "catalog/pg_class_d.h"
 #include "catalog/index.h"
@@ -1693,10 +1694,10 @@ lsm_tableam_handler(PG_FUNCTION_ARGS)
  * Only aborted versions are removed; survivor bytes and keys are retained.
  */
 static void
-lsm_compact_copy(Relation oldrel, Relation newrel)
+lsm_compact_copy(Relation oldrel, Relation newrel, BlockNumber next,
+				 BlockNumber limit, uint64 after_key, uint64 highwater,
+				 bool retain_versions)
 {
-	BlockNumber limit = smgrnblocks(RelationGetSmgr(oldrel), MAIN_FORKNUM);
-	BlockNumber next = 0;
 	GlobalVisState *visibility = GlobalVisTestFor(newrel);
 	LsmRun		run;
 	LsmBlockBuilder builder;
@@ -1731,16 +1732,23 @@ lsm_compact_copy(Relation oldrel, Relation newrel)
 				HeapTupleHeaderData header;
 				TransactionId xmax;
 
-				lsm_read_record(data, len, &record);
-				if (record.version == LSM_CANCELED_TUPLE_VERSION ||
-					(TransactionIdIsNormal(record.xmin) &&
-					 TransactionIdDidAbort(record.xmin)))
+				if (key > highwater)
+					break;
+				if (key <= after_key)
 					continue;
-				lsm_record_header(data, &header);
-				xmax = lsm_record_xmax(&header);
-				if (TransactionIdIsValid(xmax) && TransactionIdDidCommit(xmax) &&
-					GlobalVisTestIsRemovableXid(visibility, xmax))
-					continue;
+				if (!retain_versions)
+				{
+					lsm_read_record(data, len, &record);
+					if (record.version == LSM_CANCELED_TUPLE_VERSION ||
+						(TransactionIdIsNormal(record.xmin) &&
+						 TransactionIdDidAbort(record.xmin)))
+						continue;
+					lsm_record_header(data, &header);
+					xmax = lsm_record_xmax(&header);
+					if (TransactionIdIsValid(xmax) && TransactionIdDidCommit(xmax) &&
+						GlobalVisTestIsRemovableXid(visibility, xmax))
+						continue;
+				}
 
 				result = LsmBlockAppend(&builder, key, data, len);
 				if (result == LSM_BLOCK_FULL)
@@ -1777,8 +1785,8 @@ lsm_compact_copy(Relation oldrel, Relation newrel)
  * ordinary relfilenumber lifecycle retains the old file until commit and
  * discards the new file on abort. Existing indexes contain logical TIDs.
  */
-uint64
-LsmCompactRelation(Relation rel)
+static uint64
+lsm_compact_relation(Relation rel)
 {
 	Oid			relid = RelationGetRelid(rel);
 	Relation	oldrel;
@@ -1802,7 +1810,9 @@ LsmCompactRelation(Relation rel)
 	PG_TRY();
 	{
 		LsmDirectoryReserve(rel);
-		lsm_compact_copy(oldrel, rel);
+		lsm_compact_copy(oldrel, rel, 0,
+						 smgrnblocks(RelationGetSmgr(oldrel), MAIN_FORKNUM),
+						 0, highwater, false);
 		LsmDirectoryPublish(rel, previous, highwater);
 	}
 	PG_FINALLY();
@@ -1812,6 +1822,69 @@ LsmCompactRelation(Relation rel)
 	}
 	PG_END_TRY();
 	return previous + 1;
+}
+
+#define LSM_COMPACTION_CATCHUP_BLOCKS 32
+
+bool
+LsmCompactRelationOnline(Relation rel)
+{
+	const LsmDirectory *directory = LsmDirectoryGet(rel);
+	uint64		previous = directory ? directory->generation : 0;
+	RelFileLocator replacement = rel->rd_locator;
+	LsmCompactionState initial;
+	LsmCompactionState current;
+	volatile bool published = false;
+	Relation	target;
+	SMgrRelation storage;
+
+	if (previous >= PG_INT64_MAX)
+		elog(ERROR, "LSM generation identifier exhausted");
+	LsmStageReadCompactionState(rel, &initial);
+	if (initial.blocks > LSM_BACKGROUND_COMPACT_MAX_BLOCKS)
+		return false;
+
+	replacement.relNumber = GetNewRelFileNumber(rel->rd_rel->reltablespace,
+											   NULL, RELPERSISTENCE_PERMANENT);
+	RelationReserveRewrite(rel, replacement, previous);
+	storage = RelationCreateStorage(replacement, RELPERSISTENCE_PERMANENT, true);
+	smgrclose(storage);
+	INJECTION_POINT("lsm-rewrite-after-create");
+
+	target = CreateFakeRelcacheEntry(replacement);
+	target->rd_id = RelationGetRelid(rel);
+	target->rd_rel->relkind = RELKIND_RELATION;
+	target->rd_rel->relam = LSM_TABLE_AM_OID;
+	target->rd_tableam = rel->rd_tableam;
+	PG_TRY();
+	{
+		LsmDirectoryReserve(target);
+		lsm_compact_copy(rel, target, 0, initial.blocks, 0, initial.highwater, false);
+		LsmDirectoryPublish(target, previous, initial.highwater);
+
+		if (ConditionalLockRelationOid(RelationGetRelid(rel), AccessExclusiveLock))
+		{
+			LsmStageReadCompactionState(rel, &current);
+			if (initial.mutation_epoch == current.mutation_epoch &&
+				(initial.highwater == current.highwater ||
+				 current.blocks - initial.tail_start <= LSM_COMPACTION_CATCHUP_BLOCKS))
+			{
+				if (initial.highwater != current.highwater)
+					lsm_compact_copy(rel, target, initial.tail_start, current.blocks,
+									 initial.highwater, current.highwater, true);
+				RelationPublishRewrite(rel, replacement.relNumber);
+				published = true;
+			}
+		}
+	}
+	PG_FINALLY();
+	{
+		LsmDirectoryForget(target);
+		FreeFakeRelcacheEntry(target);
+	}
+	PG_END_TRY();
+
+	return published;
 }
 
 Datum
@@ -1838,7 +1911,7 @@ lsm_compact(PG_FUNCTION_ARGS)
 		aclcheck_error(ACLCHECK_NOT_OWNER, OBJECT_TABLE, RelationGetRelationName(rel));
 	CheckTableNotInUse(rel, "lsm_compact");
 
-	generation = LsmCompactRelation(rel);
+	generation = lsm_compact_relation(rel);
 	relation_close(rel, NoLock);
 	PG_RETURN_INT64(generation);
 }

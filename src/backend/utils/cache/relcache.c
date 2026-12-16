@@ -3824,7 +3824,8 @@ RelationBuildLocalRelation(const char *relname,
 
 
 static void relation_set_new_relfilenumber(Relation relation, char persistence,
-										   bool preserve_horizons, uint64 source_generation);
+										   bool preserve_horizons, uint64 source_generation,
+									   RelFileNumber prepared_file);
 
 /*
  * RelationSetNewRelfilenumber
@@ -3843,7 +3844,7 @@ static void relation_set_new_relfilenumber(Relation relation, char persistence,
 void
 RelationSetNewRelfilenumber(Relation relation, char persistence)
 {
-	relation_set_new_relfilenumber(relation, persistence, false, 0);
+	relation_set_new_relfilenumber(relation, persistence, false, 0, InvalidRelFileNumber);
 }
 
 /*
@@ -3854,12 +3855,21 @@ void
 RelationRewriteRelfilenumber(Relation relation, uint64 source_generation)
 {
 	relation_set_new_relfilenumber(relation, relation->rd_rel->relpersistence,
-								  true, source_generation);
+								  true, source_generation, InvalidRelFileNumber);
+}
+
+void
+RelationPublishRewrite(Relation relation, RelFileNumber file)
+{
+	Assert(RelFileNumberIsValid(file));
+	relation_set_new_relfilenumber(relation, relation->rd_rel->relpersistence,
+								  true, 0, file);
 }
 
 static void
 relation_set_new_relfilenumber(Relation relation, char persistence,
-							   bool preserve_horizons, uint64 source_generation)
+							   bool preserve_horizons, uint64 source_generation,
+							   RelFileNumber prepared_file)
 {
 	RelFileNumber newrelfilenumber;
 	Relation	pg_class;
@@ -3870,7 +3880,9 @@ relation_set_new_relfilenumber(Relation relation, char persistence,
 	TransactionId freezeXid = InvalidTransactionId;
 	RelFileLocator newrlocator;
 
-	if (!IsBinaryUpgrade)
+	if (RelFileNumberIsValid(prepared_file))
+		newrelfilenumber = prepared_file;
+	else if (!IsBinaryUpgrade)
 	{
 		/* Allocate a new relfilenumber */
 		newrelfilenumber = GetNewRelFileNumber(relation->rd_rel->reltablespace,
@@ -3955,30 +3967,31 @@ relation_set_new_relfilenumber(Relation relation, char persistence,
 	 * NOTE: If relevant for the AM, any conflict in relfilenumber value will
 	 * be caught here, if GetNewRelFileNumber messes up for any reason.
 	 */
-	newrlocator = relation->rd_locator;
-	newrlocator.relNumber = newrelfilenumber;
-	if (preserve_horizons)
-		RelationReserveRewrite(relation, newrlocator, source_generation);
+	if (!RelFileNumberIsValid(prepared_file))
+	{
+		newrlocator = relation->rd_locator;
+		newrlocator.relNumber = newrelfilenumber;
+		if (preserve_horizons)
+			RelationReserveRewrite(relation, newrlocator, source_generation);
 
-	if (RELKIND_HAS_TABLE_AM(relation->rd_rel->relkind))
-	{
-		table_relation_set_new_filelocator(relation, &newrlocator,
-										   persistence,
-										   &freezeXid, &minmulti);
-	}
-	else if (RELKIND_HAS_STORAGE(relation->rd_rel->relkind))
-	{
-		/* handle these directly, at least for now */
-		SMgrRelation srel;
+		if (RELKIND_HAS_TABLE_AM(relation->rd_rel->relkind))
+		{
+			table_relation_set_new_filelocator(relation, &newrlocator,
+											   persistence,
+											   &freezeXid, &minmulti);
+		}
+		else if (RELKIND_HAS_STORAGE(relation->rd_rel->relkind))
+		{
+			SMgrRelation srel;
 
-		srel = RelationCreateStorage(newrlocator, persistence, true);
-		smgrclose(srel);
-	}
-	else
-	{
-		/* we shouldn't be called for anything else */
-		elog(ERROR, "relation \"%s\" does not have storage",
-			 RelationGetRelationName(relation));
+			srel = RelationCreateStorage(newrlocator, persistence, true);
+			smgrclose(srel);
+		}
+		else
+		{
+			elog(ERROR, "relation \"%s\" does not have storage",
+				 RelationGetRelationName(relation));
+		}
 	}
 
 	/*
