@@ -1537,3 +1537,70 @@ and recovery, rewrite backup and PITR, and background compaction.
 Local logs are in `results/local-release/demo.log` and
 `results/local-release/tests.log`. The sustained SVGs were checked as
 valid XML and remain linked from the release documentation.
+
+### Append-run directory for indexed reads
+
+The relation access-method cache now holds up to 128 sorted append-run
+descriptors alongside the compacted generation directory. Each entry
+describes one validated manifest and up to three data-block fences.
+Exact record lookup and MVCC still run against the selected data page.
+Keys outside the known ranges use the original physical search, with
+the neighboring descriptors narrowing its bounds. The lower bound
+includes the previous manifest because the last fence can grow in place.
+
+The locator binds both the compacted directory generation and the
+descriptors to the same main fork. Whole-file replacement changes the
+locator, and in-place truncation explicitly forgets the directory. An
+append can extend a fence without moving a covered key. Freezing,
+materializing, and sealing preserve the recorded block offsets. Aborted
+rows stay subject to the usual MVCC checks. Reads learn entries from
+validated manifests. Restart, restore, and eviction use the same
+rebuild path, with no on-disk format change, extra WAL, or writer-side
+publication update.
+
+The optimized build passed the new append-directory fixture and the
+existing asynchronous staging, generation replacement, compact tail,
+pending B-tree, and run recovery fixtures.
+
+The local comparison uses three matched seeds on optimized ARM64
+builds of the starting kernel and the append-directory candidate. Each
+workload starts from a clone of the same million-row fixture within
+its trial. Measurements use four clients, a five-second warmup, and
+30 measured seconds with checksums, `fsync`, `synchronous_commit`, and
+`full_page_writes` enabled. The write runs warm the fixture with reads
+before inserting. The driver alternates image order across pairs and
+inhibits host sleep. Probe traces and directory lookup timing run
+separately from the throughput measurements.
+
+All 30 measured runs passed the elapsed-time and zero-failure checks.
+The values below are medians of three trials per build. Latencies are
+in milliseconds.
+
+| Workload | Starting TPS | Candidate TPS | Change | P95 before → after | P99 before → after |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Primary-key read | 35,503 | 33,614 | −5.3% | 0.152 → 0.175 | 0.264 → 0.287 |
+| Secondary email | 28,743 | 32,094 | +11.7% | 0.210 → 0.173 | 0.396 → 0.293 |
+| Age range with `LIMIT 20` | 7,918 | 25,916 | +227.3% | 0.847 → 0.212 | 1.344 → 0.338 |
+| Singleton insert | 10,646 | 10,025 | −5.8% | 0.574 → 0.596 | 0.952 → 0.970 |
+| 32-row insert | 1,200 | 1,154 | −3.8% | 4.327 → 5.446 | 6.788 → 10.930 |
+
+Separate seeded traces ran 6,144 queries per read workload per build.
+Suffix probe pages fell from 72,134 to 34,211 for both point workloads,
+and from 709,160 to 2,042 for age ranges. Secondary email manifest reads
+fell from 78,278 to 34,211. Data-block counts agreed between the builds.
+Direct hits accounted for 1.8% of primary-key, 50.9% of secondary-email,
+and 99.5% of age directory resolutions, excluding scan-local run reuse.
+The populated directory raised used bytes in the backend cache memory
+context by 8,064 per fixture relation without growing its allocated
+size in these traces. Median WAL bytes per singleton transaction were
+833.19 before and 833.06 after. For 32-row inserts they were 24,987.36
+and 24,994.10. The median throughput regressions remain visible despite
+near-identical write WAL volume. Singleton performance varied by pair,
+and the 32-row insert was slower in each pair.
+
+An otherwise identical instrumented build timed the in-memory search
+separately. Median hit/miss costs including timer overhead were 209/125 ns
+for primary-key reads (26 hits), 125/208 ns for secondary email, and
+42/42 ns for age ranges. The rerun of the expanded append-directory
+fixture and the native B-tree fixture passed. Raw logs, the matched
+driver, and the analysis are under `results/append-directory/`.

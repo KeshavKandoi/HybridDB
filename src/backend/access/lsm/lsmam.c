@@ -625,8 +625,8 @@ lsm_find_record(Relation rel, ItemPointer tid, LsmLookup *lookup, uint64 *key,
 		{
 			/* A failed search can leave a probed manifest in the output. */
 			run->nblocks = 0;
-			elog(DEBUG2, "LSM lookup: %u probe pages, %u manifests, 0 data blocks, 0 records",
-				 stats.probe_pages, stats.manifests);
+			elog(DEBUG2, "LSM lookup: %u probe pages, %u manifests, 0 data blocks, 0 records, %u append directory hits",
+				 stats.probe_pages, stats.manifests, stats.append_hits);
 			return NULL;
 		}
 		lookup->block = run->nblocks;
@@ -635,8 +635,8 @@ lsm_find_record(Relation rel, ItemPointer tid, LsmLookup *lookup, uint64 *key,
 	block = LsmRunFindBlock(run, *key);
 	if (block == run->nblocks)
 	{
-		elog(DEBUG2, "LSM lookup: %u probe pages, %u manifests, 0 data blocks, 0 records",
-			 stats.probe_pages, stats.manifests);
+		elog(DEBUG2, "LSM lookup: %u probe pages, %u manifests, 0 data blocks, 0 records, %u append directory hits",
+			 stats.probe_pages, stats.manifests, stats.append_hits);
 		return NULL;
 	}
 
@@ -651,8 +651,9 @@ lsm_find_record(Relation rel, ItemPointer tid, LsmLookup *lookup, uint64 *key,
 	}
 	data = LsmBlockRecord(&lookup->view, LsmBlockLowerBound(&lookup->view, *key),
 						  &found, &len);
-	elog(DEBUG2, "LSM lookup: %u probe pages, %u manifests, %u data blocks, %d records",
-		 stats.probe_pages, stats.manifests, data_reads, data != NULL && found == *key);
+	elog(DEBUG2, "LSM lookup: %u probe pages, %u manifests, %u data blocks, %d records, %u append directory hits",
+		 stats.probe_pages, stats.manifests, data_reads, data != NULL && found == *key,
+		 stats.append_hits);
 	if (!data || found != *key)
 		return NULL;
 	lsm_read_record(data, len, record);

@@ -810,23 +810,15 @@ LsmRunFind(Relation rel, uint64 key, LsmRun *run, LsmRunLookupStats *stats,
 	BlockNumber lo = directory ? directory->suffix_start : 0;
 	BlockNumber hi;
 	BlockNumber limit;
-	BlockNumber hint;
 
 	if (directory && key <= directory->highwater)
 		return LsmDirectoryFind(rel, directory, key, run, stats, cache);
-	limit = RelationGetNumberOfBlocks(rel);
-	hi = limit;
-	hint = LsmDirectorySuffixHint(rel, key);
-	if (hint >= lo && hint < limit)
-	{
-		BlockNumber next = hint;
-		BlockNumber bound = hint + Min(limit - hint, LSM_RUN_MAX_BLOCKS + 1);
+	hi = InvalidBlockNumber;
+	if (LsmDirectoryFindAppend(rel, key, run, &lo, &hi, stats))
+		return true;
 
-		stats->manifests++;
-		if (LsmRunNext(rel, bound, &next, run) && run->manifest == hint &&
-			key >= run->fences[0].first && key <= run->fences[run->nblocks - 1].last)
-			return true;
-	}
+	limit = RelationGetNumberOfBlocks(rel);
+	hi = Min(hi, limit);
 
 	while (lo < hi)
 	{
@@ -881,7 +873,7 @@ LsmRunFind(Relation rel, uint64 key, LsmRun *run, LsmRunLookupStats *stats,
 			lo = Max(next, probe + 1);
 		else
 		{
-			LsmDirectoryRememberSuffix(rel, run);
+			LsmDirectoryRecordAppend(rel, run);
 			return true;
 		}
 	}

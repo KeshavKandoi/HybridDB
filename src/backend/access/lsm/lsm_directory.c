@@ -35,13 +35,14 @@ typedef struct LsmDirectoryPage
 
 #define DIRECTORY_PAYLOAD (BLCKSZ - MAXALIGN(SizeOfPageHeaderData) - sizeof(LsmDirectoryPage))
 #define DIRECTORY_RUNS_PER_PAGE (DIRECTORY_PAYLOAD / sizeof(LsmRun))
+#define DIRECTORY_APPEND_RUNS 128
 
 typedef struct LsmDirectoryCache
 {
 	RelFileLocator locator;
 	LsmDirectory directory;
-	LsmRunFence suffix_hint;
-	BlockNumber suffix_manifest;
+	uint32		append_count;
+	LsmRun		append[DIRECTORY_APPEND_RUNS];
 } LsmDirectoryCache;
 
 static void
@@ -162,29 +163,78 @@ LsmDirectoryGet(Relation rel)
 	return directory.generation ? &cache->directory : NULL;
 }
 
-BlockNumber
-LsmDirectorySuffixHint(Relation rel, uint64 key)
+static uint32
+directory_append_position(const LsmDirectoryCache *cache, uint64 key)
+{
+	uint32		lo = 0;
+	uint32		hi = cache->append_count;
+
+	while (lo < hi)
+	{
+		uint32		mid = lo + (hi - lo) / 2;
+
+		if (cache->append[mid].fences[0].first <= key)
+			lo = mid + 1;
+		else
+			hi = mid;
+	}
+	return lo;
+}
+
+bool
+LsmDirectoryFindAppend(Relation rel, uint64 key, LsmRun *run,
+					   BlockNumber *lo, BlockNumber *hi, LsmRunLookupStats *stats)
 {
 	const LsmDirectoryCache *cache = rel->rd_amcache;
+	uint32		pos;
 
-	if (cache && RelFileLocatorEquals(cache->locator, rel->rd_locator) &&
-		cache->suffix_hint.first != 0 &&
-		key >= cache->suffix_hint.first && key <= cache->suffix_hint.last)
-		return cache->suffix_manifest;
-	return InvalidBlockNumber;
+	if (!cache || !RelFileLocatorEquals(cache->locator, rel->rd_locator) ||
+		cache->append_count == 0)
+		return false;
+
+	pos = directory_append_position(cache, key);
+	if (pos > 0)
+	{
+		const LsmRun *previous = &cache->append[pos - 1];
+
+		if (key <= previous->fences[previous->nblocks - 1].last)
+		{
+			*run = *previous;
+			stats->append_hits++;
+			return true;
+		}
+		*lo = Max(*lo, previous->manifest);
+	}
+	if (pos < cache->append_count)
+		*hi = Min(*hi, cache->append[pos].manifest);
+	return false;
 }
 
 void
-LsmDirectoryRememberSuffix(Relation rel, const LsmRun *run)
+LsmDirectoryRecordAppend(Relation rel, const LsmRun *run)
 {
 	LsmDirectoryCache *cache = rel->rd_amcache;
+	uint32		pos;
 
-	if (cache && RelFileLocatorEquals(cache->locator, rel->rd_locator))
+	if (!cache || !RelFileLocatorEquals(cache->locator, rel->rd_locator))
+		return;
+
+	pos = directory_append_position(cache, run->fences[0].first);
+	if (pos > 0 && cache->append[pos - 1].manifest == run->manifest)
 	{
-		cache->suffix_manifest = run->manifest;
-		cache->suffix_hint.first = run->fences[0].first;
-		cache->suffix_hint.last = run->fences[run->nblocks - 1].last;
+		cache->append[pos - 1] = *run;
+		return;
 	}
+	if (cache->append_count == DIRECTORY_APPEND_RUNS)
+	{
+		cache->append[pos == 0 ? 0 : pos - 1] = *run;
+		return;
+	}
+	if (pos < cache->append_count)
+		memmove(&cache->append[pos + 1], &cache->append[pos],
+				(cache->append_count - pos) * sizeof(*run));
+	cache->append[pos] = *run;
+	cache->append_count++;
 }
 
 /* Only the unpublished replacement file can reserve block zero. */

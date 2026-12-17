@@ -68,6 +68,7 @@ typedef struct LsmRunLookupStats
 {
 	uint32		probe_pages;
 	uint32		manifests;
+	uint32		append_hits;
 } LsmRunLookupStats;
 
 typedef struct LsmDirectoryLookup LsmDirectoryLookup;

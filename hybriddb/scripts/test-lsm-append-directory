@@ -1,0 +1,91 @@
+#!/usr/bin/env bash
+set -euo pipefail
+scratch=$(mktemp -d)
+export PGDATA="$scratch/data" PGHOST="$scratch"
+cleanup() {
+    local status=$?
+    pg_ctl -w -m immediate stop >/dev/null 2>&1 || true
+    if (( status != 0 )); then
+        for log in "$scratch"/*.log; do
+            [ ! -f "$log" ] || tail -60 "$log" >&2
+        done
+    fi
+    rm -rf -- "$scratch"
+}
+trap cleanup EXIT
+initdb --data-checksums --locale=C --auth=trust >/dev/null
+start() {
+    pg_ctl -w -l "$scratch/server.log" \
+        -o "-k $PGHOST -c listen_addresses='' -c autovacuum=off -c lsm.pending_worker=off" start >/dev/null
+}
+sql() {
+    psql -XqAt -v ON_ERROR_STOP=1 -d postgres "$@"
+}
+start
+sql <<'SQL'
+CREATE TABLE append_rows (id integer PRIMARY KEY, tag integer NOT NULL) USING lsm;
+CREATE INDEX append_tag ON append_rows(tag);
+SET lsm.async_runs = off;
+SET lsm.compact_inserts = off;
+SELECT format('INSERT INTO append_rows VALUES (%s, %s)', i, i)
+FROM generate_series(1, 170) AS i \gexec
+SQL
+PGOPTIONS='-c enable_seqscan=off -c lsm.async_runs=on' \
+    sql >"$scratch/reader.log" 2>&1 <<'SQL'
+CREATE FUNCTION pg_temp.expect_tag(wanted integer, expected integer) RETURNS void
+LANGUAGE plpgsql AS $$
+DECLARE found_id integer;
+BEGIN
+    SELECT id INTO STRICT found_id FROM append_rows WHERE tag = wanted;
+    IF found_id <> expected THEN
+        RAISE EXCEPTION 'tag % returned %, expected %', wanted, found_id, expected;
+    END IF;
+END
+$$;
+SET client_min_messages = debug2;
+SELECT pg_temp.expect_tag(i, i) FROM generate_series(1, 170) AS i;
+SELECT pg_temp.expect_tag(i, i) FROM generate_series(170, 1, -1) AS i;
+\! PGOPTIONS='-c lsm.async_runs=on -c lsm.stage_batching=on' psql -XqAt -v ON_ERROR_STOP=1 -d postgres -c 'INSERT INTO append_rows VALUES (171,171)'
+SELECT pg_temp.expect_tag(171,171);
+\! PGOPTIONS='-c lsm.async_runs=on -c lsm.stage_batching=on' psql -XqAt -v ON_ERROR_STOP=1 -d postgres -c 'INSERT INTO append_rows VALUES (172,172)' -c 'BEGIN; INSERT INTO append_rows VALUES (173,173); ROLLBACK'
+SELECT pg_temp.expect_tag(172,172);
+SELECT 1 / (count(*) = 0)::int FROM append_rows WHERE tag = 173;
+BEGIN ISOLATION LEVEL REPEATABLE READ;
+SELECT pg_temp.expect_tag(172,172);
+\! PGOPTIONS='-c lsm.async_runs=on -c lsm.stage_batching=on' psql -XqAt -v ON_ERROR_STOP=1 -d postgres -c 'INSERT INTO append_rows VALUES (175,175)'
+SELECT 1 / (count(*) = 0)::int FROM append_rows WHERE tag = 175;
+COMMIT;
+SELECT pg_temp.expect_tag(175,175);
+VACUUM append_rows;
+SELECT pg_temp.expect_tag(171,171);
+SELECT pg_temp.expect_tag(172,172);
+SELECT ctid AS stable_tid FROM append_rows WHERE id = 172 \gset
+SELECT lsm_compact('append_rows');
+SELECT 1 / (ctid = :'stable_tid'::tid)::int FROM append_rows WHERE id = 172;
+SELECT pg_temp.expect_tag(172,172);
+INSERT INTO append_rows VALUES (174,174);
+SELECT pg_temp.expect_tag(174,174);
+SELECT pg_temp.expect_tag(174,174);
+SQL
+grep -q 'LSM lookup: 0 probe pages, 0 manifests, 1 data blocks, 1 records, 1 append directory hits' "$scratch/reader.log"
+pg_ctl -w -m immediate stop >/dev/null
+start
+test "$(PGOPTIONS='-c enable_seqscan=off' sql -c 'SELECT id FROM append_rows WHERE tag IN (173,174) ORDER BY id')" = 174
+sql <<'SQL'
+SET enable_seqscan = off;
+SELECT id FROM append_rows WHERE tag = 174;
+TRUNCATE append_rows;
+INSERT INTO append_rows VALUES (174, -174);
+SELECT 1 / (count(*) = 0)::int FROM append_rows WHERE tag = 174;
+SELECT 1 / (count(*) = 1)::int FROM append_rows WHERE tag = -174 AND id = 174;
+BEGIN;
+CREATE TABLE append_truncate (id integer PRIMARY KEY) USING lsm;
+INSERT INTO append_truncate VALUES (1);
+SELECT id FROM append_truncate WHERE id = 1;
+TRUNCATE append_truncate;
+INSERT INTO append_truncate VALUES (2);
+SELECT 1 / (count(*) = 0)::int FROM append_truncate WHERE id = 1;
+SELECT 1 / (count(*) = 1)::int FROM append_truncate WHERE id = 2;
+ROLLBACK;
+SQL
+echo 'Append directory passed sparse lookup, tail growth, rollback, materialization, replacement and restart checks'
