@@ -1219,3 +1219,77 @@ The assertion build passed the tail, generation, asynchronous staging,
 pending B-tree, and background compaction fixtures. Those cover
 indexed lookup after WAL replay, replacement publication, concurrent
 DML, physical backup, and PITR. Phase 2 has not started.
+
+### V2 existing-name planner investigation
+
+Both optimized million-row fixtures had valid name indexes and 64
+estimated distinct names. The sampled query uses a scalar subquery
+as its equality key. Both planners estimated 15,625 result rows.
+The sampled value, Alex Shah, returned 52,926 rows. A literal equality
+used the most-common-value statistic and estimated 52,267 rows on LSM.
+That query still chose a sequential scan.
+
+The LSM default plan cost was 38,083 and its sampled execution took
+161 ms. A diagnostic forced B-tree scan cost 48,161 and took 287 ms.
+PostgreSQL could choose a bitmap heap scan. The LSM table AM does not
+supply bitmap scan callbacks. These results do not support forcing the
+existing-name index or changing the generic cost estimate on its own.
+
+Earlier query traces remain informative for the other Phase 1 reads.
+The age LIMIT query resolved 20 TIDs, read 14 data blocks and made
+71 suffix probes. The 100-row primary-key range read three data blocks
+and made 23 suffix probes. The email subquery and outer scan resolve
+the same row in separate scans, where the retained manifest hint
+reduced suffix probes from 26 to 13. Sparse age lookups and dense
+primary-key ranges should be profiled separately before changing
+read-ahead or tuple-fetch batching.
+
+A sequential tuple-buffer experiment reused allocation in the heap tuple
+slot, while still copying each packed record into aligned storage.
+The first incremental image failed at initdb after the slot layout
+changed. The clean optimized build initialized successfully and
+completed all three trials. The experiment was removed because it
+did not improve median existing-name throughput.
+
+| Workload | Build | Median TPS | Median p95 ms | Median p99 ms |
+| --- | --- | ---: | ---: | ---: |
+| Existing name | PostgreSQL | 204.362 | 40.263 | 48.776 |
+| Existing name | HybridDB with manifest hint | 27.622 | 158.708 | 192.624 |
+| Existing name | Slot-buffer candidate | 27.587 | 157.392 | 184.447 |
+| Missing name | PostgreSQL | 58,728.734 | 0.103 | 0.141 |
+| Missing name | HybridDB with manifest hint | 62,256.557 | 0.095 | 0.118 |
+| Missing name | Slot-buffer candidate | 59,425.290 | 0.103 | 0.131 |
+
+Each build ran three 30-second windows per workload on the same million
+rows, with the same indexes, four clients, five seconds of warmup and
+host sleep inhibition. No failed transactions were reported. The
+name-miss control uses the index path and is outside the changed
+sequential scan path. The two latency percentiles are medians of
+per-trial measurements.
+
+The one-off Bloom diagnostic forced SINGLE with a budget sized for 64
+expected distinct names. It recorded one rejection for a missing key.
+After inserting that same name, the indexed equality returned row
+1000001 and the rejection count held at one. The separate AUTO diagnostic
+stayed in OFF for its first probe. The benchmark schema has name and
+email indexes and no separate username column. These diagnostics
+establish eligibility and correct publication for the tested text key.
+They do not justify changing the default Bloom mode.
+
+The manifest hint is preserved. The next read experiment should measure
+page-local batched retrieval against the sequential plan for
+high-cardinality hits, first quantifying tuple filtering and index
+rechecks on an identical result set. Avoid forcing an index plan or
+changing planner costs before that evidence exists. Phase 2 remains
+out of scope for this pass.
+
+The benchmark logs are under `results/`. PostgreSQL rounds are the
+million-row directories beginning with 082511Z, 082801Z and 083050Z
+in their UTC timestamp. HybridDB controls are 082632Z, 082922Z and
+083210Z. Clean slot-buffer rounds are 083618Z, 083747Z and 083915Z.
+The full directory names include the date and a unique suffix.
+
+The clean assertion build of the slot-buffer experiment passed LSM SQL,
+CRUD, upsert, asynchronous staging, Bloom, and pending B-tree fixtures,
+plus 229 PostgreSQL SQL tests and 131 isolation tests. The candidate
+passed correctness checks and was discarded on performance evidence.
