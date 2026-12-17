@@ -1714,3 +1714,73 @@ or email disjunction still selected BitmapOr and Bitmap Heap Scan.
 The final build passed the bitmap, buffered B-tree, native B-tree,
 generation, and append-directory fixtures. It also passed all 229
 PostgreSQL SQL regression tests and 131 isolation tests.
+
+### Run-oriented exact bitmap retrieval
+
+Three instrumented executions of the million-row name query returned
+52,926 rows each. The original bitmap path resolved 7,000 runs and
+decoded 17,566 data blocks per execution. The following are median
+exclusive stage times in milliseconds, with the executor row showing
+the residual outside bitmap construction and table fetch. The timers
+run in a disposable build. `EXPLAIN ANALYZE` excludes client transfer.
+
+| Stage | Original bitmap (ms) |
+| --- | ---: |
+| B-tree bitmap construction | 1.12 |
+| Run and manifest lookup | 188.80 |
+| Data-block reads, checksum checks, and decoding | 66.65 |
+| Other logical TID lookup work | 4.17 |
+| MVCC visibility checks | 1.20 |
+| Tuple allocation and copy | 2.70 |
+| Remaining fetch logic and timing overhead | 5.64 |
+| Residual executor work and measurement overhead | 8.72 |
+| Total execution | 278.82 |
+
+The run-oriented path consumes already ordered exact bitmap keys. It
+retains the current run and decoded block, and follows up to eight
+physical pages for nearby keys before falling back to the
+existing directory lookup. It applies the same record and visibility
+checks to matches in the decoded block. Exact scans with an assigned
+transaction ID retain the existing per-TID fetch path for self-mutation
+visibility. Lossy bounds and executor rechecks use the existing path.
+
+The 12-second, four-client million-row screen returned the same
+52,926-row signature in all three modes. All ran with zero failed
+transactions. Original bitmap, run-oriented bitmap and sequential
+throughput were 20.37, 54.20 and 26.61 TPS. The corresponding P99s were
+299.76, 107.42 and 206.86 ms. The targeted fixture passed, including an
+exact bitmap in a read-only repeatable-read transaction across an
+external update and delete, with no transaction ID assigned to the
+reader. The screen justified matched 30-second comparisons.
+
+The follow-up used three matched seeds and rotated the three modes
+across fresh million-row fixtures. All nine runs passed their duration
+checks with zero failed transactions and the same result signature.
+The bitmap arms explicitly selected bitmap scans. The existing
+conservative planner costing remains in effect for ordinary planning.
+
+| Name query mode | Median TPS | Median P50 / P95 / P99 (ms) |
+| --- | ---: | ---: |
+| LSM sequential scan | 27.89 | 141.58 / 157.71 / 173.71 |
+| Original LSM bitmap | 20.65 | 196.16 / 270.11 / 282.28 |
+| Run-oriented LSM bitmap | 55.24 | 71.84 / 98.74 / 104.60 |
+
+The follow-up instrumentation advanced over 7,064 run manifests and
+used the existing fallback once, without physical suffix probes in
+the representative query. It decoded the same 17,566 data blocks and
+returned the same 52,926 records. Median run seeking took 10.95 ms,
+block reading and validation took 71.38 ms, and total execution took
+95.15 ms. In the matched screen's representative plan, shared-buffer
+hits fell from 168,035 to 24,681 while physical reads stayed at 24.
+
+The remaining measured cost is primarily in reading and validating
+the data blocks. `LsmRunReadBlock` validates and copies the run page
+payload, then `LsmBlockOpen` verifies the nested block checksum and
+checks its entry directory. A separate design could use a pinned,
+validated block view and a unified integrity check, with invalidation
+tied to modifications and file replacement. That work would require
+its own recovery and concurrency validation. The current retrieval
+change keeps both validations and the existing storage format.
+
+Local raw logs, instrumentation and matched results are in
+`results/lsm-bitmap-run/`.

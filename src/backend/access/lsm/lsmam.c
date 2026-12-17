@@ -852,6 +852,104 @@ lsm_bitmap_next_lossy(LsmScan *scan, uint64 first, uint64 last,
 }
 
 static bool
+lsm_bitmap_seek_run(LsmScan *scan, uint64 key)
+{
+	Relation	rel = scan->base.rs_rd;
+	LsmLookup  *lookup = scan->bitmap_lookup;
+	LsmRun	   *run = &lookup->run;
+	LsmRunLookupStats stats = {0};
+
+	if (run->nblocks > 0)
+	{
+		uint64		last = run->fences[run->nblocks - 1].last;
+
+		if (key >= run->fences[0].first && key <= last)
+			return true;
+		if (key > last && key - last <= MaxHeapTuplesPerPage)
+		{
+			BlockNumber next = LsmRunDataBlock(run, run->nblocks - 1) + 1;
+
+			if (next < scan->limit)
+			{
+				BlockNumber limit = next + Min(scan->limit - next,
+											   2 * (LSM_RUN_MAX_BLOCKS + 1));
+				LsmRun		candidate;
+
+				while (LsmRunNextLive(rel, limit, &next, &candidate, NULL))
+				{
+					if (key < candidate.fences[0].first)
+						break;
+					if (key <= candidate.fences[candidate.nblocks - 1].last)
+					{
+						*run = candidate;
+						lookup->block = run->nblocks;
+						return true;
+					}
+				}
+			}
+		}
+	}
+
+	if (!LsmRunFind(rel, key, run, &stats, lookup->directory))
+	{
+		run->nblocks = 0;
+		return false;
+	}
+	lookup->block = run->nblocks;
+	return true;
+}
+
+static bool
+lsm_bitmap_next_exact(LsmScan *scan, TBMIterateResult *tbmres, uint64 base,
+					  TupleTableSlot *slot)
+{
+	Relation	rel = scan->base.rs_rd;
+	LsmLookup  *lookup = scan->bitmap_lookup;
+
+	ExecClearTuple(slot);
+	while (scan->bitmap_offset < tbmres->ntuples)
+	{
+		uint64		key = base + tbmres->offsets[scan->bitmap_offset++];
+		uint64		found;
+		uint32		block;
+		uint32		len;
+		const void *data;
+		LsmTupleRecord record;
+
+		CHECK_FOR_INTERRUPTS();
+		if (!lsm_bitmap_seek_run(scan, key))
+			continue;
+		block = lookup->block;
+		if (block == lookup->run.nblocks ||
+			key < lookup->run.fences[block].first ||
+			key > lookup->run.fences[block].last)
+		{
+			uint32		size;
+
+			block = LsmRunFindBlock(&lookup->run, key);
+			if (block == lookup->run.nblocks)
+				continue;
+
+			size = LsmRunReadBlock(rel, &lookup->run, block, lookup->bytes);
+			if (!LsmBlockOpen(&lookup->view, lookup->bytes, size))
+				elog(ERROR, "invalid LSM table data block");
+			lookup->block = block;
+		}
+		data = LsmBlockRecord(&lookup->view, LsmBlockLowerBound(&lookup->view, key),
+							  &found, &len);
+		if (!data || found != key)
+			continue;
+		lsm_read_record(data, len, &record);
+		if (!lsm_version_visible(data, &record, scan->base.rs_snapshot))
+			continue;
+
+		lsm_store_record(rel, key, data, &record, slot);
+		return true;
+	}
+	return false;
+}
+
+static bool
 lsm_scan_bitmap_next_tuple(TableScanDesc descriptor, TBMIterateResult *tbmres,
 						   TupleTableSlot *slot)
 {
@@ -860,6 +958,8 @@ lsm_scan_bitmap_next_tuple(TableScanDesc descriptor, TBMIterateResult *tbmres,
 
 	if (tbmres->ntuples < 0)
 		return lsm_bitmap_next_lossy(scan, base + 1, base + MaxHeapTuplesPerPage, slot);
+	if (!TransactionIdIsValid(GetTopTransactionIdIfAny()))
+		return lsm_bitmap_next_exact(scan, tbmres, base, slot);
 
 	while (scan->bitmap_offset < tbmres->ntuples)
 	{

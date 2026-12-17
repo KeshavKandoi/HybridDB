@@ -58,6 +58,26 @@ check and 16MB 'BitmapAnd' 'a BETWEEN 1 AND 7 AND b BETWEEN 1 AND 7'
 check or 16MB 'BitmapOr' 'a = 4 OR b = 7'
 check lossy_or 64kB 'lossy=[1-9]' 'a < 25 OR b < 25'
 
+PGOPTIONS="$bitmap_options" sql >"$scratch/read-only.log" <<SQL
+BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;
+SET LOCAL enable_seqscan = on;
+SET LOCAL enable_bitmapscan = off;
+\o $scratch/read-only.seq
+SELECT id,ctid,a,b,payload FROM bm_rows WHERE a = 4 ORDER BY id;
+\o
+SET LOCAL enable_seqscan = off;
+SET LOCAL enable_bitmapscan = on;
+\! psql -XqAt -v ON_ERROR_STOP=1 -d postgres -c "BEGIN; UPDATE bm_rows SET a=4,payload='new version' WHERE id=5; DELETE FROM bm_rows WHERE id=105; COMMIT;"
+SELECT 1 / (pg_current_xact_id_if_assigned() IS NULL)::int;
+\o $scratch/read-only.bitmap
+SELECT id,ctid,a,b,payload FROM bm_rows WHERE a = 4 ORDER BY id;
+\o
+COMMIT;
+SQL
+diff -q "$scratch/read-only.seq" "$scratch/read-only.bitmap"
+test "$(sql -c "SELECT payload FROM bm_rows WHERE id = 5")" = 'new version'
+test -z "$(sql -c "SELECT id FROM bm_rows WHERE id = 105")"
+
 PGOPTIONS="$bitmap_options" sql >"$scratch/snapshot.log" <<SQL
 BEGIN ISOLATION LEVEL REPEATABLE READ;
 SET LOCAL work_mem = '64kB';
