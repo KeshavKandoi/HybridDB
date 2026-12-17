@@ -1604,3 +1604,63 @@ for primary-key reads (26 hits), 125/208 ns for secondary email, and
 42/42 ns for age ranges. The rerun of the expanded append-directory
 fixture and the native B-tree fixture passed. Raw logs, the matched
 driver, and the analysis are under `results/append-directory/`.
+
+### Append-directory regression follow-up
+
+The experiment allocated the append array on first indexed admission,
+skipped directory lookups and admission for non-index fetches, reused
+the lookup position on insertion, and decoded a manifest from the
+already-validated buffer when the suffix probe landed directly on it.
+The original directory only learned entries through lookup. Pure inserts
+used the generation header and `LsmRunLastKey` under the MemTable lock.
+They did not maintain the append array per tuple. The eager array
+allocation on first relation access was the direct insert-path change.
+
+Three 30-second trials per build and workload used a million-row
+fixture, identical durable settings, four clients, and rotated build
+order. All 45 measurements passed their duration and zero-failure
+checks. Median TPS were:
+
+| Workload | Original kernel | Current directory | Experiment |
+| --- | ---: | ---: | ---: |
+| Primary-key read | 38,809 | 36,632 | 37,223 |
+| Secondary email | 34,481 | 34,463 | 30,777 |
+| Age range | 9,300 | 27,892 | 25,969 |
+| Singleton insert | 11,053 | 11,452 | 9,970 |
+| 32-row insert | 1,338 | 1,377 | 1,286 |
+
+The experiment increased median primary-key TPS by 1.6% relative to
+the current directory, while raising P99 from 0.189 to 0.209 ms. It
+reduced secondary-email and age-range throughput by 10.7% and 6.9%,
+respectively. The current directory's previous write regressions did
+not reproduce. Bulk P99 was 5.654 ms for the original kernel, 5.543 ms
+for the current directory, and 6.280 ms for the experiment. Median WAL
+per bulk transaction was approximately 25 KB across all three images.
+
+The experiment failed the retention criteria. The working-tree kernel
+was restored to the append-directory candidate at `87b2dca768`.
+The historical and follow-up measurements are preserved under
+`results/append-directory/` and `results/append-directory-followup/`.
+
+The separate instrumented point-read run resolved 8,192 seeded keys per
+build. Median TID-resolution time was 39.83 µs for the original kernel,
+30.71 µs for the current directory, and 28.92 µs for the experiment.
+The directory halved suffix probes. The experiment removed another
+12,158 separate manifest reads. These timings rule out a slowdown in
+median TID resolution as the explanation for the current directory's
+lower end-to-end point-read TPS. The trials did not isolate the rest
+of that difference.
+
+In the separate 12-second bulk profile, original/current/experimental
+transaction P99 was 6.853/8.083/5.508 ms. Average WAL sync time was
+0.266/0.370/0.239 ms per sync. MemTable hold P99 was
+51.17/50.75/47.00 µs and acquisition-wait P99 was
+258.46/237.13/237.96 µs. The higher bulk tail coincided with slower WAL
+sync in that profile. The matched 30-second results did not reproduce
+the earlier bulk regression, and these observations cannot attribute
+the earlier tail to a single cause. Only the corrected disposable
+timer output in `bulk-profile-valid/` is used for these timings.
+
+Focused append-directory, native and pending B-tree, staging,
+generation, tail, and run-recovery fixtures passed on the experiment.
+The append-directory fixture passed again on the restored candidate.

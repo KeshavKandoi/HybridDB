@@ -516,57 +516,6 @@ LsmRunTrySealPending(Relation rel, BlockNumber block)
 }
 
 static bool
-lsm_run_manifest(Relation rel, const LsmRunPageHeader *header, BlockNumber block,
-				 BlockNumber limit, BlockNumber *next, LsmRun *run, bool *pending)
-{
-	const LsmRunManifest *manifest;
-
-	Assert(header->ordinal == 0);
-	if (lsm_run_is_inline(header))
-	{
-		const LsmInlineRun *inline_run = (const LsmInlineRun *) (header + 1);
-
-		if (inline_run->fence.first == 0 ||
-			inline_run->fence.first > inline_run->fence.last ||
-			inline_run->fence.last == LSM_RUN_INLINE_MARKER)
-			lsm_run_corrupt(rel, block);
-		*run = (LsmRun) {0};
-		run->manifest = block;
-		run->nblocks = 1;
-		run->fences[0] = inline_run->fence;
-		run->fences[1].first = LSM_RUN_INLINE_MARKER;
-		if (pending != NULL)
-			*pending = false;
-		return true;
-	}
-	manifest = (const LsmRunManifest *) (header + 1);
-
-	if (manifest->nblocks == 0 || manifest->nblocks > LSM_RUN_MAX_BLOCKS ||
-		manifest->state > LSM_RUN_SEALED)
-		lsm_run_corrupt(rel, block);
-	/* An extension may have been in progress when limit was sampled. */
-	if (manifest->nblocks > limit - *next)
-	{
-		*next = limit;
-		return false;
-	}
-
-	for (uint32 i = 0; i < manifest->nblocks; i++)
-	{
-		if (manifest->fences[i].first > manifest->fences[i].last ||
-			(i > 0 && manifest->fences[i - 1].last >= manifest->fences[i].first))
-			lsm_run_corrupt(rel, block);
-	}
-	run->manifest = block;
-	run->nblocks = manifest->nblocks;
-	if (pending != NULL)
-		*pending = manifest->state == LSM_RUN_PENDING;
-	memcpy(run->fences, manifest->fences, sizeof(run->fences));
-	*next += run->nblocks;
-	return true;
-}
-
-static bool
 lsm_run_next(Relation rel, BlockNumber limit, BlockNumber *next, LsmRun *run,
 			 bool *pending)
 {
@@ -575,7 +524,7 @@ lsm_run_next(Relation rel, BlockNumber limit, BlockNumber *next, LsmRun *run,
 		BlockNumber block = (*next)++;
 		Buffer		buffer = ReadBuffer(rel, block);
 		const LsmRunPageHeader *header;
-		bool		found;
+		const LsmRunManifest *manifest;
 
 		LockBuffer(buffer, BUFFER_LOCK_SHARE);
 		if (PageIsNew(BufferGetPage(buffer)))
@@ -601,9 +550,51 @@ lsm_run_next(Relation rel, BlockNumber limit, BlockNumber *next, LsmRun *run,
 		}
 
 		header = lsm_run_check_page(rel, buffer, block, 0);
-		found = lsm_run_manifest(rel, header, block, limit, next, run, pending);
+		if (lsm_run_is_inline(header))
+		{
+			const LsmInlineRun *inline_run = (const LsmInlineRun *) (header + 1);
+
+			if (inline_run->fence.first == 0 ||
+				inline_run->fence.first > inline_run->fence.last ||
+				inline_run->fence.last == LSM_RUN_INLINE_MARKER)
+				lsm_run_corrupt(rel, block);
+			*run = (LsmRun) {0};
+			run->manifest = block;
+			run->nblocks = 1;
+			run->fences[0] = inline_run->fence;
+			run->fences[1].first = LSM_RUN_INLINE_MARKER;
+			if (pending != NULL)
+				*pending = false;
+			UnlockReleaseBuffer(buffer);
+			return true;
+		}
+		manifest = (const LsmRunManifest *) (header + 1);
+
+		if (manifest->nblocks == 0 || manifest->nblocks > LSM_RUN_MAX_BLOCKS ||
+			manifest->state > LSM_RUN_SEALED)
+			lsm_run_corrupt(rel, block);
+		/* An extension may have been in progress when limit was sampled. */
+		if (manifest->nblocks > limit - *next)
+		{
+			*next = limit;
+			UnlockReleaseBuffer(buffer);
+			return false;
+		}
+
+		for (uint32 i = 0; i < manifest->nblocks; i++)
+		{
+			if (manifest->fences[i].first > manifest->fences[i].last ||
+				(i > 0 && manifest->fences[i - 1].last >= manifest->fences[i].first))
+				lsm_run_corrupt(rel, block);
+		}
+		run->manifest = block;
+		run->nblocks = manifest->nblocks;
+		if (pending != NULL)
+			*pending = manifest->state == LSM_RUN_PENDING;
+		memcpy(run->fences, manifest->fences, sizeof(run->fences));
+		*next += run->nblocks;
 		UnlockReleaseBuffer(buffer);
-		return found;
+		return true;
 	}
 	return false;
 }
@@ -819,12 +810,11 @@ LsmRunFind(Relation rel, uint64 key, LsmRun *run, LsmRunLookupStats *stats,
 	BlockNumber lo = directory ? directory->suffix_start : 0;
 	BlockNumber hi;
 	BlockNumber limit;
-	uint32		position = 0;
 
 	if (directory && key <= directory->highwater)
 		return LsmDirectoryFind(rel, directory, key, run, stats, cache);
 	hi = InvalidBlockNumber;
-	if (cache && LsmDirectoryFindAppend(rel, key, run, &lo, &hi, &position, stats))
+	if (LsmDirectoryFindAppend(rel, key, run, &lo, &hi, stats))
 		return true;
 
 	limit = RelationGetNumberOfBlocks(rel);
@@ -835,8 +825,7 @@ LsmRunFind(Relation rel, uint64 key, LsmRun *run, LsmRunLookupStats *stats,
 		BlockNumber probe = lo + (hi - lo) / 2;
 		BlockNumber block = probe;
 		BlockNumber manifest = InvalidBlockNumber;
-		BlockNumber next = InvalidBlockNumber;
-		bool		found = false;
+		BlockNumber next;
 
 		for (;;)
 		{
@@ -853,12 +842,7 @@ LsmRunFind(Relation rel, uint64 key, LsmRun *run, LsmRunLookupStats *stats,
 				if (header->ordinal > LSM_RUN_MAX_BLOCKS || header->ordinal > block)
 					lsm_run_corrupt(rel, block);
 				manifest = block - header->ordinal;
-				header = lsm_run_check_page(rel, buffer, manifest, header->ordinal);
-				if (header->ordinal == 0)
-				{
-					next = block + 1;
-					found = lsm_run_manifest(rel, header, block, limit, &next, run, NULL);
-				}
+				lsm_run_check_page(rel, buffer, manifest, header->ordinal);
 			}
 			UnlockReleaseBuffer(buffer);
 			if (BlockNumberIsValid(manifest) || block == lo)
@@ -872,13 +856,9 @@ LsmRunFind(Relation rel, uint64 key, LsmRun *run, LsmRunLookupStats *stats,
 			continue;
 		}
 
-		if (!BlockNumberIsValid(next))
-		{
-			next = manifest;
-			stats->manifests++;
-			found = LsmRunNext(rel, limit, &next, run);
-		}
-		if (!found)
+		next = manifest;
+		stats->manifests++;
+		if (!LsmRunNext(rel, limit, &next, run))
 		{
 			/* The sampled relation size can cut off a concurrent append. */
 			hi = manifest;
@@ -893,8 +873,7 @@ LsmRunFind(Relation rel, uint64 key, LsmRun *run, LsmRunLookupStats *stats,
 			lo = Max(next, probe + 1);
 		else
 		{
-			if (cache)
-				LsmDirectoryRecordAppend(rel, run, position);
+			LsmDirectoryRecordAppend(rel, run);
 			return true;
 		}
 	}

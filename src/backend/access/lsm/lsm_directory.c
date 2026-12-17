@@ -42,7 +42,7 @@ typedef struct LsmDirectoryCache
 	RelFileLocator locator;
 	LsmDirectory directory;
 	uint32		append_count;
-	LsmRun		append[FLEXIBLE_ARRAY_MEMBER];
+	LsmRun		append[DIRECTORY_APPEND_RUNS];
 } LsmDirectoryCache;
 
 static void
@@ -156,10 +156,9 @@ LsmDirectoryGet(Relation rel)
 	}
 
 	LsmDirectoryForget(rel);
-	cache = MemoryContextAlloc(CacheMemoryContext, sizeof(*cache));
+	cache = MemoryContextAllocZero(CacheMemoryContext, sizeof(*cache));
 	cache->locator = rel->rd_locator;
 	cache->directory = directory;
-	cache->append_count = 0;
 	rel->rd_amcache = cache;
 	return directory.generation ? &cache->directory : NULL;
 }
@@ -184,8 +183,7 @@ directory_append_position(const LsmDirectoryCache *cache, uint64 key)
 
 bool
 LsmDirectoryFindAppend(Relation rel, uint64 key, LsmRun *run,
-					   BlockNumber *lo, BlockNumber *hi, uint32 *position,
-					   LsmRunLookupStats *stats)
+					   BlockNumber *lo, BlockNumber *hi, LsmRunLookupStats *stats)
 {
 	const LsmDirectoryCache *cache = rel->rd_amcache;
 	uint32		pos;
@@ -195,7 +193,6 @@ LsmDirectoryFindAppend(Relation rel, uint64 key, LsmRun *run,
 		return false;
 
 	pos = directory_append_position(cache, key);
-	*position = pos;
 	if (pos > 0)
 	{
 		const LsmRun *previous = &cache->append[pos - 1];
@@ -214,19 +211,15 @@ LsmDirectoryFindAppend(Relation rel, uint64 key, LsmRun *run,
 }
 
 void
-LsmDirectoryRecordAppend(Relation rel, const LsmRun *run, uint32 pos)
+LsmDirectoryRecordAppend(Relation rel, const LsmRun *run)
 {
 	LsmDirectoryCache *cache = rel->rd_amcache;
+	uint32		pos;
 
 	if (!cache || !RelFileLocatorEquals(cache->locator, rel->rd_locator))
 		return;
 
-	if (cache->append_count == 0)
-	{
-		cache = repalloc(cache, sizeof(*cache) + DIRECTORY_APPEND_RUNS * sizeof(LsmRun));
-		rel->rd_amcache = cache;
-	}
-	Assert(pos <= cache->append_count);
+	pos = directory_append_position(cache, run->fences[0].first);
 	if (pos > 0 && cache->append[pos - 1].manifest == run->manifest)
 	{
 		cache->append[pos - 1] = *run;
