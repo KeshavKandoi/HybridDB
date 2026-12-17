@@ -1351,3 +1351,63 @@ For a future page-local experiment, focus on sparse age lookups and
 measure data blocks per returned row. The dense primary range already
 reuses its decoded block. Preserve index order and MVCC when evaluating
 any bounded batch.
+
+## Local project review and terminal demonstration
+
+The [architecture review](docs/architecture-review.md) traces staging,
+native and buffered B-tree access, logical TID resolution, Bloom
+coverage, adaptation, WAL, and compaction. It links the historical
+experiments and the screened four-scale comparison. The previously
+reported LWLock/extension label was an unnamed tranche, and did not
+identify relation-extension contention. A fresh bulk-insert profile
+registered the HybridDB tranches in its observer and saw 302 MemTable
+lock samples, three pending-batch lock samples, and two DataFileExtend
+samples.
+
+The disposable million-user demo at `scripts/demo-million` verified
+primary and secondary plans, a missing key, INSERT, UPDATE and DELETE,
+and a mixed read and indexed-update workload. In its five-second
+verification run with four clients, it processed 66,301 transactions
+with zero failures at 13,265 TPS. p50/p95/p99 latency was
+0.304 / 0.566 / 0.891 ms. After immediate shutdown, the full row count
+was 1,000,000 and the indexed signature matched the pre-crash signature
+`1000000|500000500000|-5362044280461451069703`. That signature varies
+with the concurrent updates. This is a demo measurement without a
+PostgreSQL comparator.
+
+A clean assertion build of the audited engine passed 20 HybridDB
+fixtures, 229 PostgreSQL SQL tests, 131 isolation tests, and 632
+recovery TAP assertions across 52 files. Local logs are under
+`results/project-audit/`. The established four-scale comparison was
+not repeated during the review.
+
+### Staging-lock experiment
+
+The registered wait names identified the MemTable lock as the largest
+sampled wait in the four-client 32-row insert workload. A single change
+materialized the input slot before acquiring that lock for single-row
+table AM calls. This included the row-at-a-time path through the bulk
+INSERT SELECT workload. The change kept the same key allocation,
+stage publication, tuple visibility, WAL and COPY paths.
+
+| Workload | Control TPS median | Candidate TPS median |
+| --- | ---: | ---: |
+| 32-row INSERT SELECT | 1,322 | 1,258 |
+| Singleton insert | 9,884 | 11,133 |
+| Two-workload maintenance-inclusive | 4,429 | 4,787 |
+
+These are unfiltered medians from two nominal eight-second windows
+per build. The second candidate bulk window took 8.95 seconds by
+completed-transactions/TPS, compared with 8.09–8.16 seconds for the
+other bulk windows. It is not a clean matched timing. The remaining
+candidate bulk window reached 1,320 TPS, within the 1,310–1,333 TPS
+control range. The singleton controls spanned 8,431–11,338 TPS.
+The experiment did not establish a repeatable gain and was removed.
+The next useful profile should break down MemTable lock hold time
+between tail lookup, tuple construction, stage publication and WAL
+before proposing changes to key allocation or concurrency.
+
+The experimental build passed targeted SQL, sorted COPY index batching,
+upsert, CRUD and asynchronous staging fixtures before removal. The
+audited kernel remains the full-regression-tested build with the
+validated batching, B-tree fallback and locator-scoped suffix hint.

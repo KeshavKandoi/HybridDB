@@ -291,8 +291,9 @@ Adaptive writers now use the synchronous native insertion path when
 the pending-index page is locked, while the worker can continue
 draining earlier pending entries. A matched 12-second test moved
 32-row insert throughput from 720 to 1,344 TPS. Heavyweight page waits
-fell from 392 samples to zero. Relation extension became the largest
-recorded wait, with 255 samples. These are focused measurements under
+fell from 392 samples to zero. The next profile recorded 255
+LWLock/extension samples. PostgreSQL uses that label for an unnamed
+extension tranche, so those samples do not identify relation-extension locks. These are focused measurements under
 sampling, so the sustained benchmark below records its build and
 results separately. Fault injection held the pending lock in the
 worker and verified visibility and crash recovery for a direct insert.

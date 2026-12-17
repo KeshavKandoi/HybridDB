@@ -1,8 +1,102 @@
-PostgreSQL Database Management System
-=====================================
+# HybridDB
 
-This checkout also contains [HybridDB](hybriddb/README.md), an experimental
-LSM storage project for PostgreSQL 17.
+HybridDB is a PostgreSQL 17 research engine for measuring the tradeoffs
+between log-structured row storage and native B-tree indexes. It keeps
+PostgreSQL's SQL and transaction model while studying durable staging,
+stable logical row identifiers, and workload-aware index maintenance.
+
+```mermaid
+flowchart LR
+    SQL[PostgreSQL SQL and MVCC] --> Staging[WAL-backed staging]
+    Staging --> Runs[Sorted LSM runs]
+    SQL --> Tree[Native B-tree]
+    Tree --> Bloom[Optional equality Bloom filter]
+    Bloom --> Resolve[Logical TID resolution]
+    Resolve --> Runs
+    Runs --> Compact[Capped transactional compaction]
+```
+
+## Quick start
+
+From the repository root on ARM64 with Docker and Python 3:
+
+```sh
+hybriddb/scripts/build modified
+./hybriddb/scripts/demo-million
+```
+
+The demo starts a disposable local cluster and loads one million
+synthetic users. It shows primary and secondary index plans, performs
+inserts, updates and deletes, and runs concurrent reads and writes with
+four clients by default. It prints measured TPS and latency, then checks
+an indexed data signature after immediate shutdown and WAL recovery.
+One million describes stored rows. Client concurrency is controlled
+separately by `HYBRIDDB_DEMO_CLIENTS`.
+
+For an interactive SQL session and details of the storage and index
+settings, see the [HybridDB guide](hybriddb/README.md).
+
+## Architecture and evidence
+
+- The LSM table access method stores row versions in WAL-managed staging
+  and sorted runs. Logical TIDs allow B-tree entries to refer to rows
+  across transactional file replacement.
+- Native B-tree scans traverse ordered leaf entries. Eligible
+  nonunique integer secondary indexes can buffer entries durably.
+  Primary and unique indexes use synchronous native insertion.
+- Shared Bloom filters support OFF, SINGLE, DUAL and AUTO for eligible
+  equality queries. Coverage checks preserve exact lookup when the filter
+  cannot safely rule out a key.
+- Adaptive write policies consider queue pressure and measured worker
+  costs. The native insertion fallback avoids a contended pending-index
+  page lock.
+
+![Sustained benchmark throughput at four scales](hybriddb/docs/sustained-comparison.svg)
+
+In the retained matched million-row trial, PostgreSQL reached **27,513**
+maintenance-inclusive TPS and HybridDB reached **19,359**. HybridDB
+showed gains on primary-key misses, while common-name scans, bulk
+inserts and indexed updates remained slower. The [timing audit and
+detailed benchmarks](hybriddb/docs/sustained-results.md) identify
+sleep-affected trials and explain the reduced sample sizes.
+
+```sh
+hybriddb/scripts/build baseline
+hybriddb/scripts/build modified
+caffeinate -is hybriddb/scripts/benchmark-core 10000 100000 500000 1000000
+```
+
+The command uses macOS sleep inhibition. On Linux, use the local
+equivalent or keep the host awake. See the [research report](hybriddb/docs/research-report.md)
+for workload definitions, feature ablations and reproduction details.
+
+## Correctness and limitations
+
+The validated research build passed PostgreSQL SQL and isolation
+regressions and recovery TAP tests. The million-user fixture verified
+indexed retrieval, updates and crash recovery with an unchanged data
+signature. See [DEVELOPMENT.md](hybriddb/DEVELOPMENT.md) for the test
+counts and scope.
+
+HybridDB is a research release. LSM bitmap and index-only scans,
+Serializable isolation, and standby reads are unsupported. Resumable
+compaction is deferred, the background compactor retains its 4,096-block
+cap, and physical locator reuse remains disabled. The
+[architecture review](hybriddb/docs/architecture-review.md) distinguishes
+measured bottlenecks from hypotheses.
+
+## Contributing
+
+Include a focused reproduction, before-and-after measurements with
+matching settings, and tests for affected correctness paths. Storage or
+WAL changes should cover restart and transaction behavior. Keep negative
+measurements in the research record and label interrupted trials.
+
+## PostgreSQL attribution
+
+HybridDB builds on PostgreSQL 17 and is distributed under the
+[PostgreSQL License](COPYRIGHT). The original PostgreSQL copyright
+notices and documentation remain part of this distribution.
 
 This directory contains the source code distribution of the PostgreSQL
 database management system.

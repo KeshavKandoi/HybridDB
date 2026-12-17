@@ -98,22 +98,30 @@ variants compare OFF, SINGLE, and DUAL against the AUTO reference.
 
 ### One-million-user demonstration
 
-Run from the repository root. This starts a disposable cluster, loads
-one million users, checks indexed primary-key and age queries, updates
-all rows, and verifies the indexed signature after immediate shutdown.
-
 ```sh
 hybriddb/scripts/build modified
-test -s hybriddb/data/users-1000000.csv || \
-  python3 hybriddb/scripts/generate_users.py hybriddb/data --rows 1000000
+./hybriddb/scripts/demo-million
+```
+
+The demo loads a disposable cluster, shows primary and secondary index
+plans and a missing-key search, inserts, updates and deletes a sample
+row, and runs concurrent reads and indexed updates. It prints measured
+TPS, p50/p95/p99 latency and transaction failures. It checks the same
+indexed data signature after immediate shutdown and WAL recovery.
+Concurrent updates change the signature across runs.
+
+For the deterministic bulk-update recovery fixture, run:
+
+```sh
 docker run --rm --network none --platform linux/arm64 --cpus 4 --memory 4g \
   --shm-size 512m -v "$PWD:/repo:ro" hybriddb-modified:local \
   /repo/hybriddb/scripts/test-lsm-million
 ```
 
-The verified indexed data signature is
-`1000000|500000500000|4807624670889271551867`. The fixture verifies
-the updated status separately from the signature.
+The deterministic fixture verified
+`1000000|500000500000|4807624670889271551867` and checks the updated
+status separately. See the [architecture review](docs/architecture-review.md)
+for component tradeoffs and profiling priorities.
 
 ## Limitations and research
 
