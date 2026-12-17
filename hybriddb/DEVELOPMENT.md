@@ -1504,3 +1504,36 @@ The inline-tail candidate passed six assertion-enabled fixtures covering
 compact tail writes, asynchronous materialization, pending-worker
 recovery, concurrent CRUD, generation replacement and background
 compaction before it was removed. The retained engine code matches HEAD.
+
+### Local release verification
+
+The final publication review traced `LsmStagePublish` through
+`LsmRunAppendStaged` and `GenericXLogFinish`. The staged append already
+WAL-logs multiple tuples per page operation and amortizes page allocation
+across transactions. The 4.46 µs median WAL-finalization measurement
+includes delta or image processing and buffer publication, and excludes
+commit flushing. The measured 8.79 µs publication interval also covers
+work outside that finalizer. Independent relations can use different
+stage shards. A single relation still needs serialized key allocation
+and tail ordering. No candidate from this review justified changing
+these contracts. See the [release architecture decision](docs/research-report.md#completion-status).
+
+On 17 December 2026, a clean optimized ARM64 container build ran
+`HYBRIDDB_DEMO_SECONDS=10 caffeinate -is hybriddb/scripts/demo-million`
+with four clients and checksums, `fsync`, synchronous commits, and full
+page writes enabled. The mixed primary-key read and indexed age update
+workload completed 124,711 transactions at 12,468.13 TPS with zero
+failures. P50, P95, and P99 were 0.294, 0.603, and 0.974 ms. The primary
+and secondary email plans used B-tree indexes. The same indexed count,
+ID sum, and full-row hash sum survived immediate shutdown and WAL
+recovery (`1000000|500000500000|-5640506844478984894710`). This is a
+standalone demonstration. The sustained comparisons and ablations
+remain the evidence for cross-engine performance and component costs.
+
+The assertion-enabled run passed 20 HybridDB fixtures, 229 PostgreSQL
+SQL regression tests, 131 isolation tests, and 632 assertions across 52
+recovery TAP files. HybridDB fixtures included buffered-index concurrency
+and recovery, rewrite backup and PITR, and background compaction.
+Local logs are in `results/local-release/demo.log` and
+`results/local-release/tests.log`. The sustained SVGs were checked as
+valid XML and remain linked from the release documentation.

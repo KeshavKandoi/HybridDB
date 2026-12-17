@@ -9,9 +9,10 @@ stable logical row identifiers, and workload-aware index maintenance.
 flowchart LR
     SQL[PostgreSQL SQL and MVCC] --> Staging[WAL-backed staging]
     Staging --> Runs[Sorted LSM runs]
-    SQL --> Tree[Native B-tree]
-    Tree --> Bloom[Optional equality Bloom filter]
-    Bloom --> Resolve[Logical TID resolution]
+    SQL --> Bloom[Optional equality Bloom filter]
+    Bloom --> Tree[Native B-tree and eligible pending entries]
+    Tree --> Resolve[Logical TID resolution]
+    Resolve --> Staging
     Resolve --> Runs
     Runs --> Compact[Capped transactional compaction]
 ```
@@ -53,6 +54,9 @@ settings, see the [HybridDB guide](hybriddb/README.md).
 
 ![Sustained benchmark throughput at four scales](hybriddb/docs/sustained-comparison.svg)
 
+See the [seven-configuration ablation graph](hybriddb/docs/sustained-ablation.svg)
+for the measured effects of staging, adaptive writes and Bloom modes.
+
 In the retained matched million-row trial, PostgreSQL reached **27,513**
 maintenance-inclusive TPS and HybridDB reached **19,359**. HybridDB
 showed gains on primary-key misses, while common-name scans, bulk
@@ -75,8 +79,11 @@ for workload definitions, feature ablations and reproduction details.
 The validated research build passed PostgreSQL SQL and isolation
 regressions and recovery TAP tests. The million-user fixture verified
 indexed retrieval, updates and crash recovery with an unchanged data
-signature. See [DEVELOPMENT.md](hybriddb/DEVELOPMENT.md) for the test
-counts and scope.
+signature. A fresh local demo processed 124,711 read and update
+transactions at **12,468 TPS** with four clients over ten seconds and
+zero failures. P95 and P99 latency were 0.603 ms and 0.974 ms.
+See [DEVELOPMENT.md](hybriddb/DEVELOPMENT.md#local-release-verification)
+for validation scope and reproduction details.
 
 HybridDB is a research release. LSM bitmap and index-only scans,
 Serializable isolation, and standby reads are unsupported. Resumable

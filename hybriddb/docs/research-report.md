@@ -455,12 +455,43 @@ for the timing method, locality experiment and limits.
 
 ## Completion status
 
+The final architecture review retained the validated engine. Staging
+already combines small writes on a WAL-managed page and defers run
+materialization. Publication includes page preparation, WAL delta or
+image construction, dirty-buffer and LSN updates, and worker scheduling.
+Moving the WAL insert outside the lock would require a protocol that
+preserves page-image order and prevents a later writer from publishing
+against an unpublished tail. Existing stage shards separate relations
+that hash to different shards. Independent lanes within one relation
+would require WAL-backed logical key allocation and a directory capable
+of resolving concurrently published ordered ranges through recovery.
+
+For reads, B-tree candidates carry logical TIDs. The table access
+method resolves them through the current locator, scan-local run and
+data-block state, and generation-validated directory or manifest hints.
+Bitmap support would need a bounded logical-TID grouping pass that pins
+the resolved generation and preserves snapshot qualification, including
+lossy rechecks. Index-only execution also needs a conservative visibility
+contract for logical TIDs across mutation, rollback, and replacement.
+The common-name benchmark projects columns beyond its name index.
+These paths and multiple writer lanes within a relation are future
+research work.
+
 The scoped research release is complete. The validated kernel loaded
 and updated all one million users and recovered the same indexed data
 signature after immediate shutdown. The buffered-index fixtures cover
 concurrent reads and writes, rollback, savepoints, interrupted batch
 application and physical backup. Both sustained suites finished, and
 the release reports the timing anomalies explicitly.
+
+The fresh optimized build's four-client, ten-second demonstration
+completed 124,711 primary-key read and indexed age update transactions
+at 12,468.13 TPS, with zero failures and P50, P95, and P99 latency of
+0.294, 0.603, and 0.974 ms. The indexed full-row signature across one
+million users matched before and after immediate shutdown and WAL
+recovery. This standalone demo is reported separately from the sustained
+cross-engine comparison. The [local verification record](../DEVELOPMENT.md#local-release-verification)
+includes the command and signature.
 
 Resumable compaction remains deferred. Transaction-owned replacement
 storage is published atomically, and the capped compactor restarts

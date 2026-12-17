@@ -47,19 +47,20 @@ and [sustained ablation](sustained-results.md#one-million-user-ablation).
 ## Priorities and evidence gaps
 
 1. **High-match reads.** The common-name query returned 52,926 rows.
-   Tuple-slot reuse was flat across three matched trials. A safe
-   page-local retrieval experiment should compare the same result
-   rows against the sequential plan. Bitmap retrieval would need
-   logical TID rechecks and clear MVCC semantics. Index-only retrieval
-   would require a visibility proof and covering keys, including
-   email for the sampled name projection.
+   Tuple-slot reuse was flat across three matched trials. The forced
+   index trace read 17,566 data blocks, equal to the distinct block
+   count. The sequential plan remained faster. Bitmap retrieval would
+   need bounded, generation-safe logical TID resolution and MVCC
+   rechecks. Index-only retrieval would require a visibility proof and
+   covering keys, including email for the sampled name projection.
 2. **Sparse indexed reads.** Measure probes and data blocks per
    returned age-range row. Keep the already-effective block reuse
    for dense primary-key ranges. The secondary-email query resolves
    the same row from separate scans, so the measured suffix hint is
    useful. The later exact-location cache saved 512 manifest rereads
    in a 1,024-fetch email trace and still failed to improve email
-   throughput across both matched pairs.
+   throughput across both matched pairs. The sampled age query already
+   read each of its 398 data blocks once for 640 results.
 3. **Bulk writes and indexed updates.** Attribute waits to the stage,
    queue, native index and relation extension before changing
    locking. In a fresh observer that registered the HybridDB tranches,
@@ -68,8 +69,11 @@ and [sustained ablation](sustained-results.md#one-million-user-ablation).
    pending-index page lock disappeared after the native fallback.
    The later label LWLock/extension is PostgreSQL's fallback for an
    unnamed extension tranche and cannot establish relation-extension
-   contention on its own. Preserve stage batching while measuring
-   which work survives commit and maintenance.
+   contention on its own. At four clients, publication accounted for
+   8.79 µs of the 11.54 µs median lock hold. Generic WAL finalization
+   accounted for 4.46 µs and excluded commit flushing. Splitting one
+   relation over writer lanes would change logical key allocation,
+   publication ordering and recovery.
 4. **Adaptive routing.** Compare policies using both foreground and
    maintenance-inclusive measurements. Disabling adaptation lowered
    bulk insert TPS by 31.7% but raised mixed TPS by 13.1% in the
