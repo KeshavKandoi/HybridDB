@@ -24,8 +24,9 @@ typedef struct LsmDirectory
 extern const LsmDirectory *LsmDirectoryGet(Relation rel);
 extern void LsmDirectoryForget(Relation rel);
 extern bool LsmDirectoryFindAppend(Relation rel, uint64 key, LsmRun *run,
-								   BlockNumber *lo, BlockNumber *hi, LsmRunLookupStats *stats);
-extern void LsmDirectoryRecordAppend(Relation rel, const LsmRun *run);
+								   BlockNumber *lo, BlockNumber *hi, uint32 *position,
+								   LsmRunLookupStats *stats);
+extern void LsmDirectoryRecordAppend(Relation rel, const LsmRun *run, uint32 pos);
 extern void LsmDirectoryReserve(Relation rel);
 extern void LsmDirectoryPublish(Relation rel, uint64 previous, uint64 highwater);
 extern LsmDirectoryLookup *LsmDirectoryCreateLookup(void);
