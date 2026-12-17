@@ -434,6 +434,25 @@ Relevant code paths are in [lsmam.c](../../src/backend/access/lsm/lsmam.c),
 [lsm_run.c](../../src/backend/access/lsm/lsm_run.c), [lsm_stage.c](../../src/backend/access/lsm/lsm_stage.c)
 and [nbtree.c](../../src/backend/access/nbtree/nbtree.c).
 
+## MemTable timing and read locality follow-up
+
+In the one-million-row bulk insert profile, median MemTable acquisition
+wait was 0.12, 0.38 and 65.56 microseconds at one, four and eight clients.
+At four clients, median lock hold time was 11.54 microseconds.
+Publication took 8.79 microseconds, including 4.46 microseconds of run
+WAL finalization. Tail lookup took 2.46 microseconds. These are sampled
+per-batch timings, and WAL finalization excludes commit-time flushing.
+
+The candidate that avoided reopening a validated inline tail increased
+median TPS from 1,106 to 1,217 at eight clients and reduced it from 1,248
+to 1,160 at four clients. The change was removed. Traces recorded 398
+data-block reads for 640 age results and 17,566 for 52,926 results in
+the forced common-name index plan. Both matched the distinct pages in
+their respective queries. The secondary email trace still read the
+same block in two dependent scans. See the
+[profiling record](../DEVELOPMENT.md#memtable-timing-and-locality-investigation)
+for the timing method, locality experiment and limits.
+
 ## Completion status
 
 The scoped research release is complete. The validated kernel loaded

@@ -85,6 +85,14 @@ cap, and physical locator reuse remains disabled. The
 [architecture review](hybriddb/docs/architecture-review.md) distinguishes
 measured bottlenecks from hypotheses.
 
+Recent profiling found increasing MemTable lock waits as client
+concurrency rose. The inline-tail experiment traded throughput between
+four and eight clients and was discarded. Page traces also found that
+the existing scan already reuses decoded blocks effectively for the
+sampled age and high-match name queries. The
+[development record](hybriddb/DEVELOPMENT.md#memtable-timing-and-locality-investigation)
+contains the measurements.
+
 ## Contributing
 
 Include a focused reproduction, before-and-after measurements with

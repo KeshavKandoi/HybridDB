@@ -1411,3 +1411,96 @@ The experimental build passed targeted SQL, sorted COPY index batching,
 upsert, CRUD and asynchronous staging fixtures before removal. The
 audited kernel remains the full-regression-tested build with the
 validated batching, B-tree fallback and locator-scoped suffix hint.
+
+### MemTable timing and locality investigation
+
+The previously modified directory header is now included in HEAD.
+The two untracked sustained benchmark graphs remain present.
+
+A disposable timing build sampled approximately one in 128 insertion
+batches. Each sample reports microseconds. Acquisition wait includes
+stage lookup before the lock, and hold time runs from acquisition
+through publication. Tuple materialization is included in staging,
+and run WAL finalization is included in publication. WAL here
+measures Generic WAL finalization inside the run path, excluding
+transaction commit and its durability flush.
+
+| Clients | Samples | Acquire p50 / p95 | Hold p50 / p95 | Arena init p50 | Tail p50 | Tuple materialization p50 | Stage loop p50 | Publication p50 | Run WAL p50 |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 1,896 | 0.12 / 0.21 | 7.71 / 13.75 | 0.04 | 1.56 | 0.04 | 0.17 | 5.88 | 2.71 |
+| 4 | 2,655 | 0.38 / 138.29 | 11.54 / 23.42 | 0.08 | 2.46 | 0.04 | 0.21 | 8.79 | 4.46 |
+| 8 | 2,582 | 65.56 / 461.67 | 12.04 / 24.25 | 0.12 | 2.79 | 0.08 | 0.33 | 9.08 | 4.75 |
+
+The profile used 32-row INSERT SELECT transactions on a one-million-user
+load. The engine assigns relation locators to 16 shared shards. Distinct
+relations can proceed independently when their hashes land on different
+shards. A single relation deliberately shares the lock across tail-based
+TID allocation and WAL-backed publication. More shards would not split
+that single-relation workload. Shortening validated work inside the lock
+is a smaller experiment than decoupling the ordered append and key
+allocation contracts. Arena initialization resets metadata and tuple
+materialization was a small part of the sampled hold time.
+
+The inline-tail candidate decoded an inline run from the buffer it had
+already identified and checksummed in LsmRunLastKey. The existing path
+reopened that exact page through LsmRunNext. The candidate kept the page
+identity, checksum and fence checks, TID ordering and publication
+contract. Each build ran two eight-second windows per concurrency
+with four Docker CPUs, the same seed and settings, and sleep inhibition.
+Both started with one million rows. Workload writes accumulated within
+each build in the order 1, 4, 8, 8, 4, 1 clients.
+
+| Clients | Control TPS median | Candidate TPS median | Control / candidate mean latency median (ms) |
+| ---: | ---: | ---: | ---: |
+| 1 | 829.5 | 853.0 | 1.242 / 1.176 |
+| 4 | 1,248.0 | 1,159.8 | 3.210 / 3.449 |
+| 8 | 1,106.0 | 1,217.4 | 7.250 / 6.572 |
+
+All 12 timed windows reported zero failed transactions and were within
+0.01 seconds of the requested duration by transactions divided by TPS.
+The four-client result regressed and the eight-client result improved.
+The mixed result did not justify retaining the kernel change.
+
+#### Page-local trace experiment
+
+A disposable tracing build recorded physical data blocks and whether
+each lookup read a new block. An offline pass counted distinct pages
+within contiguous groups of index hits. It estimates data-page reads
+for idealized batch processing with output restored to index order.
+It does not measure end-to-end performance or include the cost of
+prefetching, resolving future TIDs, buffering tuples or rechecks.
+
+| Trace | Indexed fetches | Actual data-block reads | Ideal distinct blocks within each query |
+| --- | ---: | ---: | ---: |
+| 32 age LIMIT queries | 640 | 398 | 398 |
+| 32 secondary email statements | 64 | 64 | 32 |
+| Forced index plan for one common name, excluding the scalar lookup | 52,926 | 17,566 | 17,566 |
+
+The 100-row primary-key range had already shown reuse with three data
+blocks in the earlier representative plan. For age and common name,
+the existing index order and decoded-block reuse already captured the
+sampled page locality. For email, the ideal combines an inner and
+outer scan with an execution dependency. It is not equivalent to
+ordinary lookahead within one index scan. These traces do not support
+adding executor batching or another location cache.
+
+A bitmap-style path for high-match names remains a possible alternative
+to the sequential plan. Native heap bitmap callbacks operate on
+physical block and offset groups. LSM would need a logical TID to page
+resolution pass, exact-key verification, a lossy recheck contract and
+MVCC visibility for current tuple versions. The forced index trace
+already visits each touched data block once. Any gain must come from
+less key resolution, tuple processing or filtering, alongside a
+comparison against the current sequential plan. No bitmap or planner
+setting was changed.
+
+The sustained Bloom and adaptive-write ablations remain the evidence
+for those policies. This experiment did not change mode selection,
+filter budgets or index buffering. Raw timing and trace logs are in
+`results/lock-and-locality/`. No sustained rerun or new demo result is
+attributed to these discarded changes.
+
+The inline-tail candidate passed six assertion-enabled fixtures covering
+compact tail writes, asynchronous materialization, pending-worker
+recovery, concurrent CRUD, generation replacement and background
+compaction before it was removed. The retained engine code matches HEAD.
