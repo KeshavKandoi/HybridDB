@@ -1293,3 +1293,61 @@ The clean assertion build of the slot-buffer experiment passed LSM SQL,
 CRUD, upsert, asynchronous staging, Bloom, and pending B-tree fixtures,
 plus 229 PostgreSQL SQL tests and 131 isolation tests. The candidate
 passed correctness checks and was discarded on performance evidence.
+
+### V2 direct logical-record location experiment
+
+The control already caches a run and decoded data block per index
+scan, a directory page per directory lookup, and one locator-scoped
+suffix manifest hint per relation. The prototype added 256 exact
+positive locations to that relation cache, about 6 KiB on ARM64.
+Each entry held a stable key, manifest block, data-page ordinal and
+record ordinal. A hit reread the current data page, checked the
+page identity and checksum, and confirmed the exact key before
+applying normal MVCC visibility. Stale candidates fell back to the
+existing lookup. The map held no tuple bytes and required no WAL or
+recovery rebuild. The existing relcache lifetime and locator check
+bounded its ownership.
+
+| Profile | Fetches | Suffix probes control → candidate | Manifest reads control → candidate | Data blocks control → candidate | Location hits |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Primary key | 512 | 5,997 → 5,997 | 5,997 → 5,997 | 512 → 512 | 0 / 512 |
+| Secondary email | 1,024 | 5,997 → 5,997 | 6,509 → 5,997 | 1,024 → 1,024 | 512 / 1,024 |
+| Age range | 10,240 | 58,016 → 56,427 | 58,016 → 56,427 | 7,245 → 7,329 | 305 / 10,240 |
+
+Hit denominators include fetches served by preexisting scan caches.
+All three result sets had identical SHA-256 output checksums. The
+second email fetch skipped one manifest reread already covered by the
+suffix hint. The age workload read 84 more blocks despite fewer
+probes. The sampled 100-row primary-key range resolved three data
+blocks with 23 suffix probes in both builds. The sampled existing-name
+query still performed a full sequential scan and one indexed fetch
+for its scalar subquery.
+
+| Workload | Control / candidate median TPS | Control / candidate p95 ms | Control / candidate p99 ms |
+| --- | ---: | ---: | ---: |
+| Primary key | 35,462 / 23,883 | 0.179 / 0.422 | 0.317 / 1.587 |
+| Secondary email | 29,340 / 27,407 | 0.234 / 0.241 | 0.443 / 0.474 |
+| Age range | 8,653 / 10,003 | 0.804 / 0.690 | 1.065 / 0.861 |
+| Existing name | 24.84 / 25.39 | 189.918 / 183.640 | 216.363 / 230.873 |
+| Singleton insert | 11,134 / 11,778 | 0.526 / 0.461 | 0.782 / 0.682 |
+
+These are two six-second trials per build with one million rows, four
+clients, identical schema, indexes and seed, and sleep inhibition.
+All windows reported zero failed transactions. Per-window container
+memory peaks were similar. For example, email medians were 1,528.4
+and 1,529.0 MiB. Insert WAL was 834 and 832 bytes per transaction.
+These short runs do not isolate write or memory effects. Primary TPS
+varied sharply between candidate trials (11,124 and 36,642), and
+email throughput changed in opposite directions in the two pairs.
+The saved manifest reads did not establish a repeatable end-to-end
+benefit sufficient to retain the generalized cache.
+
+Same-backend probes agreed after update, rollback, delete, vacuum,
+compaction publication and truncate. Seven assertion-enabled LSM
+fixtures passed, including concurrent snapshots, speculative updates,
+generation replacement, backup, PITR and crash recovery. The
+prototype was removed. The locator-scoped suffix hint remains.
+For a future page-local experiment, focus on sparse age lookups and
+measure data blocks per returned row. The dense primary range already
+reuses its decoded block. Preserve index order and MVCC when evaluating
+any bounded batch.
