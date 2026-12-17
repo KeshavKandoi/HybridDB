@@ -640,21 +640,59 @@ lsm_run_read_payload(Relation rel, Buffer buffer, const LsmRunPageHeader *header
 	return LSM_RUN_BLOCK_BYTES;
 }
 
-uint32
-LsmRunReadBlock(Relation rel, const LsmRun *run, uint32 ordinal, char *bytes)
+static Buffer
+lsm_run_lock_block(Relation rel, const LsmRun *run, uint32 ordinal,
+				   const LsmRunPageHeader **header)
 {
 	Buffer		buffer;
-	const LsmRunPageHeader *header;
-	uint32		size;
 
 	Assert(ordinal < run->nblocks);
 	buffer = ReadBuffer(rel, LsmRunDataBlock(run, ordinal));
 	LockBuffer(buffer, BUFFER_LOCK_SHARE);
-	header = lsm_run_check_page(rel, buffer, run->manifest,
-								LsmRunIsInline(run) ? 0 : ordinal + 1);
-	size = lsm_run_read_payload(rel, buffer, header, bytes);
+	*header = lsm_run_check_page(rel, buffer, run->manifest,
+								 LsmRunIsInline(run) ? 0 : ordinal + 1);
+	return buffer;
+}
+
+uint32
+LsmRunReadBlock(Relation rel, const LsmRun *run, uint32 ordinal, char *bytes)
+{
+	const LsmRunPageHeader *header;
+	Buffer		buffer = lsm_run_lock_block(rel, run, ordinal, &header);
+	uint32		size = lsm_run_read_payload(rel, buffer, header, bytes);
+
 	UnlockReleaseBuffer(buffer);
 	return size;
+}
+
+Buffer
+LsmRunOpenBlockLocked(Relation rel, const LsmRun *run, uint32 ordinal,
+					   char *scratch, LsmBlockView *view)
+{
+	const LsmRunPageHeader *header;
+	Buffer		buffer = lsm_run_lock_block(rel, run, ordinal, &header);
+	BlockNumber block = BufferGetBlockNumber(buffer);
+	const char *bytes = (const char *) (header + 1);
+	uint32		size = LSM_RUN_BLOCK_BYTES;
+
+	if (lsm_run_is_inline(header))
+	{
+		const LsmInlineRun *inline_run = (const LsmInlineRun *) (header + 1);
+
+		size = LSM_INLINE_BYTES;
+		if (lsm_run_is_raw(header))
+		{
+			lsm_run_pack_staging(rel, block, inline_run, scratch);
+			UnlockReleaseBuffer(buffer);
+			buffer = InvalidBuffer;
+			bytes = scratch;
+		}
+		else
+			bytes = (const char *) (inline_run + 1);
+	}
+	if (!LsmBlockOpen(view, bytes, size))
+		lsm_run_corrupt(rel, block);
+	return buffer;
 }
 
 uint32

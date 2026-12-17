@@ -1070,7 +1070,7 @@ cost_bitmap_heap_scan(Path *path, PlannerInfo *root, RelOptInfo *baserel,
 		cost_per_page = spc_random_page_cost;
 
 	if (get_rel_relam(planner_rt_fetch(baserel->relid, root)->relid) == LSM_TABLE_AM_OID)
-		cost_per_page *= 2;
+		cost_per_page *= 1.5;
 	run_cost += pages_fetched * cost_per_page;
 
 	/*

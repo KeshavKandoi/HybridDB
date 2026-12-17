@@ -1784,3 +1784,63 @@ change keeps both validations and the existing storage format.
 
 Local raw logs, instrumentation and matched results are in
 `results/lsm-bitmap-run/`.
+
+### Shared-buffer views for exact bitmap retrieval
+
+The run-oriented name query opened 17,566 packed data blocks in each
+of three instrumented million-row executions. Median block-path times
+were 6.17 ms for buffer access, locking and release, 20.35 ms for
+outer-page validation, 29.48 ms for payload copying, 17.95 ms for the
+inner header and checksum, and 0.99 ms for the entry directory.
+
+The exact bitmap path now validates packed blocks from a pinned and
+share-locked buffer and copies only matching visible tuples into a
+scan-local batch. It releases the lock and pin before returning any
+tuple to the executor. Blocks that span bitmap groups keep the existing
+private view, so the next group can reuse it without validation again.
+Raw staging pages still pack into scratch space. If the reader acquires
+a transaction ID, unread batch contents are discarded and the existing
+per-TID path resumes after the last tuple returned. The page and block
+checksums, record-directory checks, and storage format are preserved.
+
+The candidate's path-controlled name screen reached 72.39 TPS against
+53.04 TPS for the copied-block version. The primary-key and age screens
+measured +3.5% and −1.3%, respectively. A separate planner experiment
+priced one additional run-page access per two estimated data pages,
+based on the earlier profile's 7,064 run manifests per 17,566 data
+blocks. This made the million-row prepared name query choose bitmap
+retrieval without a forced scan setting. Its short natural-plan screen
+reached 68.63 TPS.
+
+The three matched 30-second trials used the earlier bitmap implementation
+as the block-copy control and the unforced bitmap plan for the candidate.
+All 18 workload runs passed the timing and zero-failure checks. The name
+query returned the same data signature on both builds.
+
+| Workload | Control TPS | Candidate TPS | P95 before → after (ms) | P99 before → after (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| Existing name | 49.47 | 69.63 | 110.43 → 77.42 | 148.34 → 91.33 |
+| Primary key | 38,172 | 35,839 | 0.139 → 0.146 | 0.184 → 0.228 |
+| Age range | 31,680 | 28,695 | 0.169 → 0.190 | 0.217 → 0.308 |
+
+The candidate profile opened the same 17,566 blocks and borrowed 15,242
+directly. Median payload-copy time fell to 4.05 ms. Buffer access and
+release, outer-page validation, inner checksum and header checks, and
+entry-directory validation took 7.40, 27.56, 18.72 and 1.06 ms. Both
+checksums still execute. The isolated primary-key and age checks use
+ordinary B-tree index scans and alternate binaries on the same fixture
+without a preceding name workload. In that counterbalanced check,
+median primary-key TPS was 36,678 before and 39,804 after. Age-range
+TPS was 30,650 before and 31,670 after. The lower throughput in the
+ordered mixed suite did not reproduce in the isolated check. Its cause
+was not established.
+
+The candidate and the planner adjustment are retained. The bitmap
+fixture verified a concurrent writer could update the same block while
+the reader was paused in an executor expression, plus an executor-side
+write that required abandoning the unread batch. It also verified raw
+staging before and after materialization, lossy and exact results,
+rechecks, and compaction. Both checksum-failure cases were rejected
+independently by the locked block reader. Crash recovery and the
+pending-index fixture passed. Raw files and summaries are in
+`results/lsm-bitmap-block/`.

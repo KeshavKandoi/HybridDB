@@ -4,6 +4,7 @@ scratch=$(mktemp -d)
 export PGDATA="$scratch/data" PGHOST="$scratch"
 cleanup() {
     local status=$?
+    touch "$scratch/advisory-release"
     pg_ctl -w -m immediate stop >/dev/null 2>&1 || true
     if (( status != 0 )); then
         for log in "$scratch"/*.plan "$scratch"/*.log; do
@@ -105,4 +106,80 @@ test "$(sql -c "SELECT lsm_compact('bm_rows')")" = 1
 check compact_exact 16MB 'Heap Blocks: exact=[1-9]' 'a = 4'
 check compact_lossy 64kB 'lossy=[1-9]' 'a < 61'
 check compact_and 16MB 'BitmapAnd' 'a BETWEEN 1 AND 7 AND b BETWEEN 1 AND 7'
+
+sql <<'SQL'
+CREATE TABLE bitmap_pause_rows (id integer PRIMARY KEY, tag integer, payload text) USING lsm;
+INSERT INTO bitmap_pause_rows VALUES (1,1,'original'), (2,1,'original');
+CREATE INDEX bitmap_pause_tag ON bitmap_pause_rows(tag);
+SELECT 1 / (pg_relation_size('bitmap_pause_rows') = 2 * current_setting('block_size')::int)::int;
+CREATE FUNCTION bitmap_pause(i integer) RETURNS integer LANGUAGE plpgsql VOLATILE AS $$
+BEGIN
+    IF i = 1 THEN PERFORM pg_advisory_xact_lock(73119); END IF;
+    RETURN i;
+END
+$$;
+SQL
+sql >"$scratch/lock-holder.log" <<SQL &
+SELECT pg_advisory_lock(73119);
+\! touch "$scratch/advisory-held"
+\! while [ ! -f "$scratch/advisory-release" ]; do sleep .02; done
+SQL
+holder=$!
+for attempt in {1..200}; do
+    [ ! -f "$scratch/advisory-held" ] || break
+    sleep .02
+done
+test -f "$scratch/advisory-held"
+PGOPTIONS="$bitmap_options" sql -c 'EXPLAIN (COSTS OFF) SELECT bitmap_pause(id),payload FROM bitmap_pause_rows WHERE tag=1' >"$scratch/pause.plan"
+grep -q 'Bitmap Heap Scan' "$scratch/pause.plan"
+PGAPPNAME=bitmap_read_pause PGOPTIONS="$bitmap_options" sql \
+    -c 'SELECT bitmap_pause(id),payload FROM bitmap_pause_rows WHERE tag=1' >"$scratch/paused-reader.log" &
+paused_reader=$!
+for attempt in {1..200}; do
+    paused=$(sql -c "SELECT EXISTS (SELECT FROM pg_stat_activity WHERE application_name='bitmap_read_pause' AND lower(wait_event)='advisory')")
+    [ "$paused" != t ] || break
+    sleep .02
+done
+test "$paused" = t
+PGOPTIONS='-c statement_timeout=1500ms' sql -c "UPDATE bitmap_pause_rows SET payload='committed' WHERE id=2" >"$scratch/paused-writer.log" 2>&1 &
+paused_writer=$!
+writer_done=f
+for attempt in {1..125}; do
+    if ! kill -0 "$paused_writer" 2>/dev/null; then writer_done=t; break; fi
+    sleep .02
+done
+touch "$scratch/advisory-release"
+wait "$holder"
+wait "$paused_reader"
+wait "$paused_writer"
+test "$writer_done" = t
+printf '1|original\n2|original\n' | diff - "$scratch/paused-reader.log"
+test "$(sql -c 'SELECT payload FROM bitmap_pause_rows WHERE id=2')" = committed
+
+sql <<'SQL'
+CREATE FUNCTION bitmap_self_write(i integer) RETURNS integer LANGUAGE plpgsql VOLATILE AS $$
+BEGIN
+    IF i = 1 THEN UPDATE bitmap_pause_rows SET payload='self update' WHERE id=2; END IF;
+    RETURN i;
+END
+$$;
+SQL
+PGOPTIONS="$bitmap_options" sql -c 'SELECT bitmap_self_write(id),payload FROM bitmap_pause_rows WHERE tag=1' >"$scratch/self-writer.log"
+printf '1|original\n2|committed\n' | diff - "$scratch/self-writer.log"
+test "$(sql -c 'SELECT payload FROM bitmap_pause_rows WHERE id=2')" = 'self update'
+
+PGOPTIONS="$bitmap_options -c lsm.async_runs=on" sql >"$scratch/staged.log" 2>&1 <<'SQL'
+CREATE TABLE bitmap_staged (id integer PRIMARY KEY, tag integer) USING lsm;
+INSERT INTO bitmap_staged VALUES (1,7), (2,7);
+CREATE INDEX bitmap_staged_tag ON bitmap_staged(tag);
+SELECT 1 / (pg_relation_size('bitmap_staged') = current_setting('block_size')::int)::int;
+EXPLAIN (COSTS OFF) SELECT id FROM bitmap_staged WHERE tag=7;
+SELECT 'before:' || array_agg(id ORDER BY id)::text FROM bitmap_staged WHERE tag=7;
+VACUUM (VERBOSE) bitmap_staged;
+SELECT 'after:' || array_agg(id ORDER BY id)::text FROM bitmap_staged WHERE tag=7;
+SQL
+grep -q 'Bitmap Heap Scan' "$scratch/staged.log"
+grep -q 'materialized .* staged LSM pages' "$scratch/staged.log"
+grep -Fxq 'before:{1,2}' "$scratch/staged.log"
+grep -Fxq 'after:{1,2}' "$scratch/staged.log"
 echo 'LSM bitmap exact and lossy scans, bitmap set operations, snapshot visibility, pending entries and compaction passed'

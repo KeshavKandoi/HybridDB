@@ -8,6 +8,7 @@
 #ifndef LSM_RUN_H
 #define LSM_RUN_H
 
+#include "access/lsm_block.h"
 #include "access/lsm_memtable.h"
 #include "storage/buf.h"
 #include "storage/bufpage.h"
@@ -81,6 +82,9 @@ extern bool LsmRunNextLive(Relation rel, BlockNumber limit, BlockNumber *next,
 						  LsmRun *run, bool *pending);
 extern uint32 LsmRunReadBlock(Relation rel, const LsmRun *run, uint32 ordinal,
 						   char *bytes);
+extern Buffer LsmRunOpenBlockLocked(Relation rel, const LsmRun *run,
+									uint32 ordinal, char *scratch,
+									LsmBlockView *view);
 extern uint32 LsmRunSampleBuffer(Relation rel, Buffer buffer, char *bytes);
 extern void LsmRunRewriteBlock(Relation rel, const LsmRun *run,
 							  uint32 ordinal, const char *bytes, uint64 mutation_key);

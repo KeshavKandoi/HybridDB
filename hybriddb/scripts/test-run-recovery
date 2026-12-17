@@ -39,6 +39,10 @@ CREATE FUNCTION append_run(regclass, bigint) RETURNS bigint
     AS '$scratch/lsm_run_test', 'lsm_test_append' LANGUAGE C STRICT;
 CREATE FUNCTION lookup_run(regclass, bigint) RETURNS bigint
     AS '$scratch/lsm_run_test', 'lsm_test_lookup' LANGUAGE C STRICT;
+CREATE FUNCTION lookup_run_locked(regclass, bigint) RETURNS bigint
+    AS '$scratch/lsm_run_test', 'lsm_test_lookup_locked' LANGUAGE C STRICT;
+CREATE FUNCTION corrupt_run(regclass, bigint, boolean) RETURNS void
+    AS '$scratch/lsm_run_test', 'lsm_test_corrupt' LANGUAGE C STRICT;
 CREATE FUNCTION extend_run(regclass) RETURNS void
     AS '$scratch/lsm_run_test', 'lsm_test_extend' LANGUAGE C STRICT;
 CHECKPOINT;
@@ -89,6 +93,7 @@ check t "SELECT bool_and(lookup_run('run_storage', key) IS NOT DISTINCT FROM key
          FROM unnest(ARRAY[100,101,110,111,120,121,200,201,210,211,220,221,
                            400,401,410,411,420,421,500,501,510,511,520,521]) key"
 check t "SELECT lookup_run('run_storage', 205) IS NULL"
+check 421 "SELECT lookup_run_locked('run_storage', 421)"
 
 sql -c 'TRUNCATE run_storage' >/dev/null
 check t "SELECT lookup_run('run_storage', 100) IS NULL"
@@ -96,6 +101,16 @@ check 0 "SELECT append_run('run_storage', 300)"
 pg_ctl -w -m fast stop >/dev/null
 start
 check 310 "SELECT lookup_run('run_storage', 310)"
+check 310 "SELECT lookup_run_locked('run_storage', 310)"
+for inner in false true; do
+    sql -c 'TRUNCATE run_storage' -c "SELECT append_run('run_storage', 300)" \
+        -c "SELECT corrupt_run('run_storage', 310, $inner)" >/dev/null
+    if sql -c "SELECT lookup_run_locked('run_storage', 310)" >"$scratch/corruption-$inner.log" 2>&1; then
+        echo "Expected a failed checksum check (inner=$inner)" >&2
+        exit 1
+    fi
+    grep -q 'invalid LSM run page' "$scratch/corruption-$inner.log"
+done
 sql -c 'DROP TABLE run_storage' >/dev/null
 check t "SELECT to_regclass('run_storage') IS NULL"
 echo 'LSM run publication, lookup, crash recovery, restart and lifecycle tests passed'

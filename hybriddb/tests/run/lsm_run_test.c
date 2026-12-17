@@ -4,10 +4,13 @@
  */
 #include "postgres.h"
 
+#include "access/generic_xlog.h"
 #include "access/lsm_block.h"
 #include "access/lsm_run.h"
 #include "access/relation.h"
+#include "access/xact.h"
 #include "fmgr.h"
+#include "port/pg_crc32c.h"
 #include "storage/bufmgr.h"
 #include "utils/builtins.h"
 
@@ -16,6 +19,8 @@ PG_MODULE_MAGIC;
 PG_FUNCTION_INFO_V1(lsm_test_append);
 PG_FUNCTION_INFO_V1(lsm_test_lookup);
 PG_FUNCTION_INFO_V1(lsm_test_extend);
+PG_FUNCTION_INFO_V1(lsm_test_lookup_locked);
+PG_FUNCTION_INFO_V1(lsm_test_corrupt);
 
 Datum
 lsm_test_append(PG_FUNCTION_ARGS)
@@ -91,6 +96,89 @@ lsm_test_extend(PG_FUNCTION_ARGS)
 	Buffer		buffer = ExtendBufferedRel(BMR_REL(rel), MAIN_FORKNUM, NULL, 0);
 
 	ReleaseBuffer(buffer);
+	relation_close(rel, NoLock);
+	PG_RETURN_VOID();
+}
+
+Datum
+lsm_test_lookup_locked(PG_FUNCTION_ARGS)
+{
+	Relation	rel = relation_open(PG_GETARG_OID(0), AccessShareLock);
+	uint64		key = PG_GETARG_INT64(1);
+	LsmRun		run;
+	BlockNumber limit = RelationGetNumberOfBlocks(rel);
+	BlockNumber next = 0;
+
+	while (LsmRunNext(rel, limit, &next, &run))
+	{
+		uint32		block = LsmRunFindBlock(&run, key);
+
+		if (block < run.nblocks)
+		{
+			char		bytes[LSM_RUN_BLOCK_BYTES];
+			LsmBlockView view;
+			Buffer		buffer = LsmRunOpenBlockLocked(rel, &run, block, bytes, &view);
+			uint64		found;
+			uint64		value;
+			uint32		len;
+			const void *data = LsmBlockRecord(&view, LsmBlockLowerBound(&view, key),
+											 &found, &len);
+
+			if (data && found == key)
+			{
+				if (len != sizeof(value))
+					elog(ERROR, "unexpected LSM test record length");
+				memcpy(&value, data, sizeof(value));
+				if (BufferIsValid(buffer))
+					UnlockReleaseBuffer(buffer);
+				relation_close(rel, AccessShareLock);
+				PG_RETURN_INT64(value);
+			}
+			if (BufferIsValid(buffer))
+				UnlockReleaseBuffer(buffer);
+		}
+	}
+	relation_close(rel, AccessShareLock);
+	PG_RETURN_NULL();
+}
+
+Datum
+lsm_test_corrupt(PG_FUNCTION_ARGS)
+{
+	Relation	rel = relation_open(PG_GETARG_OID(0), AccessExclusiveLock);
+	uint64		key = PG_GETARG_INT64(1);
+	bool		inner = PG_GETARG_BOOL(2);
+	LsmRun		run;
+	LsmRunLookupStats stats = {0};
+	uint32		block;
+
+	if (!LsmRunFind(rel, key, &run, &stats, NULL) || LsmRunIsInline(&run))
+		elog(ERROR, "expected a separate LSM data page");
+	block = LsmRunFindBlock(&run, key);
+	if (block == run.nblocks)
+		elog(ERROR, "missing LSM test block");
+	GetCurrentTransactionId();
+	if (inner)
+	{
+		char		bytes[LSM_RUN_BLOCK_BYTES];
+
+		LsmRunReadBlock(rel, &run, block, bytes);
+		bytes[LSM_BLOCK_HEADER_BYTES - 1] ^= 1;
+		LsmRunRewriteBlock(rel, &run, block, bytes, key);
+	}
+	else
+	{
+		Buffer		buffer = ReadBuffer(rel, LsmRunDataBlock(&run, block));
+		GenericXLogState *state;
+		Page		image;
+
+		LockBuffer(buffer, BUFFER_LOCK_EXCLUSIVE);
+		state = GenericXLogStart(rel);
+		image = GenericXLogRegisterBuffer(state, buffer, 0);
+		image[BLCKSZ - LSM_RUN_BLOCK_BYTES - sizeof(pg_crc32c)] ^= 1;
+		GenericXLogFinish(state);
+		UnlockReleaseBuffer(buffer);
+	}
 	relation_close(rel, NoLock);
 	PG_RETURN_VOID();
 }
