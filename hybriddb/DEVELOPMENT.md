@@ -1168,3 +1168,54 @@ totals reconciled. Seven cases were flagged for inconsistent elapsed
 time or an overlong window. Host power logs show sleep during the
 flagged case spans. The audit preserves every timing and explains why
 affected pairs were excluded from the primary throughput tables.
+
+## V2 read experiment
+
+The source checkpoint is in `results/read-checkpoint.13GoTt`. It
+contains revision `83d86916d0cf1b31027d34592eb50312e911608d`,
+a source archive, the working-tree patch, and the untracked release
+figures. No commit was made.
+
+Representative million-row plans show the name query scanning one
+million records and using just one LSM lookup for its primary-key
+subquery. The age range used 71 suffix probes for 20 indexed fetches.
+The email workload used 26 probes for two fetches of the same logical
+row through separate index scans. The primary-key range used 23 probes
+for 100 fetches.
+
+A candidate that reused the buffer of a manifest directly encountered
+during suffix bisection was discarded. Its matched short run dropped
+secondary throughput from 23,185 to 21,566 TPS and range throughput
+from 23,349 to 21,254 TPS.
+
+The retained candidate keeps one positive suffix manifest hint in the
+existing relation directory cache. The cached locator and the existing
+directory-cache invalidation scope the hint to the published file. A
+hit rereads the manifest, validates its identity and fences, and
+falls back to suffix bisection if they fail to match. The hint keeps
+no tuple data or negative lookup result. In the email trace, suffix
+probes fell from 26 to 13, manifest reads from 26 to 14, and both
+versions fetched two data blocks and returned one row. The other three
+representative query traces had unchanged probe counts.
+
+| Workload | PostgreSQL TPS | HybridDB control TPS | HybridDB hint TPS | Control to hint p95 ms |
+| --- | ---: | ---: | ---: | ---: |
+| Existing name | 223 | 23.30 | 25.00 | 286.126 → 179.729 |
+| Age range | 44,967 | 6,560 | 8,676 | 0.886 → 0.778 |
+| Secondary email | 51,867 | 26,690 | 30,003 | 0.210 → 0.189 |
+| Primary-key range | 32,352 | 19,747 | 21,078 | 0.316 → 0.264 |
+
+Throughput and p95 for the hint are medians of two candidate runs
+bracketing one control. The email gains were +23.9% and +0.9%; its
+p99 changed from 0.317 to 0.340 ms at the candidate median. The
+PostgreSQL reference ran the same queries in a different order.
+All runs used one million rows, four clients, five measured seconds,
+two seconds of warmup and host sleep inhibition. Each window had zero
+failed transactions. Timing for age, name and range is descriptive.
+The traces do not identify a mechanism for gains in those workloads,
+and there was no full sustained comparison in this experiment.
+
+The assertion build passed the tail, generation, asynchronous staging,
+pending B-tree, and background compaction fixtures. Those cover
+indexed lookup after WAL replay, replacement publication, concurrent
+DML, physical backup, and PITR. Phase 2 has not started.

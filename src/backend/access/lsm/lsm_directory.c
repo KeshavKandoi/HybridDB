@@ -40,6 +40,8 @@ typedef struct LsmDirectoryCache
 {
 	RelFileLocator locator;
 	LsmDirectory directory;
+	LsmRunFence suffix_hint;
+	BlockNumber suffix_manifest;
 } LsmDirectoryCache;
 
 static void
@@ -153,11 +155,36 @@ LsmDirectoryGet(Relation rel)
 	}
 
 	LsmDirectoryForget(rel);
-	cache = MemoryContextAlloc(CacheMemoryContext, sizeof(*cache));
+	cache = MemoryContextAllocZero(CacheMemoryContext, sizeof(*cache));
 	cache->locator = rel->rd_locator;
 	cache->directory = directory;
 	rel->rd_amcache = cache;
 	return directory.generation ? &cache->directory : NULL;
+}
+
+BlockNumber
+LsmDirectorySuffixHint(Relation rel, uint64 key)
+{
+	const LsmDirectoryCache *cache = rel->rd_amcache;
+
+	if (cache && RelFileLocatorEquals(cache->locator, rel->rd_locator) &&
+		cache->suffix_hint.first != 0 &&
+		key >= cache->suffix_hint.first && key <= cache->suffix_hint.last)
+		return cache->suffix_manifest;
+	return InvalidBlockNumber;
+}
+
+void
+LsmDirectoryRememberSuffix(Relation rel, const LsmRun *run)
+{
+	LsmDirectoryCache *cache = rel->rd_amcache;
+
+	if (cache && RelFileLocatorEquals(cache->locator, rel->rd_locator))
+	{
+		cache->suffix_manifest = run->manifest;
+		cache->suffix_hint.first = run->fences[0].first;
+		cache->suffix_hint.last = run->fences[run->nblocks - 1].last;
+	}
 }
 
 /* Only the unpublished replacement file can reserve block zero. */
