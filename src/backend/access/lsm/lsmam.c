@@ -34,6 +34,7 @@
 #include "executor/executor.h"
 #include "fmgr.h"
 #include "miscadmin.h"
+#include "nodes/tidbitmap.h"
 #include "pgstat.h"
 #include "utils/acl.h"
 #include "utils/backend_progress.h"
@@ -63,6 +64,8 @@ typedef struct LsmTupleRecord
 	uint32		length;
 } LsmTupleRecord;
 
+typedef struct LsmLookup LsmLookup;
+
 typedef struct LsmScan
 {
 	TableScanDescData base;
@@ -72,6 +75,8 @@ typedef struct LsmScan
 	uint32		block;
 	uint32		record;
 	bool		current_live;
+	LsmLookup  *bitmap_lookup;
+	int			bitmap_offset;
 	LsmBlockView view;
 	char		bytes[LSM_RUN_BLOCK_BYTES];
 } LsmScan;
@@ -109,6 +114,10 @@ lsm_slot_callbacks(Relation rel)
 	return &TTSOpsHeapTuple;
 }
 
+static void lsm_bitmap_begin(LsmScan *scan);
+static void lsm_bitmap_reset(LsmScan *scan);
+static void lsm_bitmap_end(LsmScan *scan);
+
 static void
 lsm_reset_scan(LsmScan *scan)
 {
@@ -118,6 +127,8 @@ lsm_reset_scan(LsmScan *scan)
 	scan->block = 0;
 	scan->record = 0;
 	scan->view.count = 0;
+	if (scan->bitmap_lookup)
+		lsm_bitmap_reset(scan);
 }
 
 static TableScanDesc
@@ -131,7 +142,8 @@ lsm_scan_begin(Relation rel, Snapshot snapshot, int nkeys,
 		((flags & SO_TYPE_ANALYZE) == 0 &&
 		 (!snapshot || (!IsMVCCSnapshot(snapshot) && snapshot != SnapshotSelf &&
 			 snapshot->snapshot_type != SNAPSHOT_NON_VACUUMABLE) ||
-		  (flags & (SO_TYPE_SEQSCAN | SO_TYPE_TIDSCAN)) == 0)))
+		  (flags & (SO_TYPE_SEQSCAN | SO_TYPE_TIDSCAN | SO_TYPE_BITMAPSCAN)) == 0)) ||
+		((flags & SO_TYPE_BITMAPSCAN) != 0 && !IsMVCCSnapshot(snapshot)))
 		lsm_unsupported("This scan type");
 
 	scan = palloc0(sizeof(*scan));
@@ -139,6 +151,8 @@ lsm_scan_begin(Relation rel, Snapshot snapshot, int nkeys,
 	scan->base.rs_rd = rel;
 	scan->base.rs_snapshot = snapshot;
 	scan->base.rs_flags = flags;
+	if (flags & SO_TYPE_BITMAPSCAN)
+		lsm_bitmap_begin(scan);
 	lsm_reset_scan(scan);
 	return &scan->base;
 }
@@ -149,6 +163,7 @@ lsm_scan_end(TableScanDesc scan)
 	RelationDecrementReferenceCount(scan->rs_rd);
 	if (scan->rs_flags & SO_TEMP_SNAPSHOT)
 		UnregisterSnapshot(scan->rs_snapshot);
+	lsm_bitmap_end((LsmScan *) scan);
 	pfree(scan);
 }
 
@@ -526,14 +541,14 @@ lsm_parallelscan_reinitialize(Relation rel,
  * Tail appends leave existing keys and bytes unchanged. A key beyond the
  * cached fence forces resolution again. There are no retained buffer pins.
  */
-typedef struct LsmLookup
+struct LsmLookup
 {
 	LsmDirectoryLookup *directory;
 	LsmRun		run;
 	uint32		block;
 	LsmBlockView view;
 	char		bytes[LSM_RUN_BLOCK_BYTES];
-} LsmLookup;
+};
 
 typedef struct LsmIndexFetch
 {
@@ -726,6 +741,137 @@ lsm_fetch(Relation rel, ItemPointer tid, Snapshot snapshot,
 	}
 	lsm_store_record(rel, key, data, &record, slot);
 	return true;
+}
+
+static void
+lsm_bitmap_begin(LsmScan *scan)
+{
+	scan->bitmap_lookup = palloc(sizeof(*scan->bitmap_lookup));
+	scan->bitmap_lookup->directory = LsmDirectoryCreateLookup();
+}
+
+static void
+lsm_bitmap_reset(LsmScan *scan)
+{
+	scan->bitmap_lookup->run.nblocks = 0;
+	LsmDirectoryResetLookup(scan->bitmap_lookup->directory);
+	scan->bitmap_offset = 0;
+}
+
+static void
+lsm_bitmap_end(LsmScan *scan)
+{
+	if (scan->bitmap_lookup)
+	{
+		pfree(scan->bitmap_lookup->directory);
+		pfree(scan->bitmap_lookup);
+	}
+}
+
+static bool
+lsm_scan_bitmap_next_block(TableScanDesc descriptor, TBMIterateResult *tbmres)
+{
+	LsmScan    *scan = (LsmScan *) descriptor;
+
+	scan->bitmap_offset = 0;
+	return tbmres->ntuples != 0;
+}
+
+static bool
+lsm_bitmap_next_lossy(LsmScan *scan, uint64 first, uint64 last,
+					  TupleTableSlot *slot)
+{
+	Relation	rel = scan->base.rs_rd;
+
+	if (scan->next == 0 && scan->run.nblocks == 0)
+	{
+		LsmRunLookupStats stats = {0};
+		LsmRun		run;
+
+		if (LsmRunFind(rel, first, &run, &stats, scan->bitmap_lookup->directory))
+		{
+			BlockNumber end = LsmRunDataBlock(&run, run.nblocks - 1) + 1;
+
+			if (end <= scan->limit)
+			{
+				scan->run = run;
+				scan->next = end;
+			}
+		}
+	}
+
+	ExecClearTuple(slot);
+	for (;;)
+	{
+		LsmTupleRecord record;
+		const void *data;
+		uint64		key;
+		uint32		len;
+
+		CHECK_FOR_INTERRUPTS();
+		if (scan->record == scan->view.count)
+		{
+			uint32		size;
+
+			if (scan->block == scan->run.nblocks)
+			{
+				if (!LsmRunNextLive(rel, scan->limit, &scan->next, &scan->run, NULL))
+					return false;
+				scan->block = 0;
+			}
+			if (scan->run.fences[scan->block].first > last)
+				return false;
+			if (scan->run.fences[scan->block].last < first)
+			{
+				scan->block++;
+				continue;
+			}
+			size = LsmRunReadBlock(rel, &scan->run, scan->block++, scan->bytes);
+			if (!LsmBlockOpen(&scan->view, scan->bytes, size))
+				elog(ERROR, "invalid LSM table data block");
+			scan->record = LsmBlockLowerBound(&scan->view, first);
+			continue;
+		}
+
+		data = LsmBlockRecord(&scan->view, scan->record, &key, &len);
+		if (key > last)
+			return false;
+		if (key < first)
+		{
+			scan->record = LsmBlockLowerBound(&scan->view, first);
+			continue;
+		}
+		scan->record++;
+		lsm_read_record(data, len, &record);
+		if (lsm_version_visible(data, &record, scan->base.rs_snapshot))
+		{
+			lsm_store_record(rel, key, data, &record, slot);
+			return true;
+		}
+	}
+}
+
+static bool
+lsm_scan_bitmap_next_tuple(TableScanDesc descriptor, TBMIterateResult *tbmres,
+						   TupleTableSlot *slot)
+{
+	LsmScan    *scan = (LsmScan *) descriptor;
+	uint64		base = tbmres->blockno * MaxHeapTuplesPerPage;
+
+	if (tbmres->ntuples < 0)
+		return lsm_bitmap_next_lossy(scan, base + 1, base + MaxHeapTuplesPerPage, slot);
+
+	while (scan->bitmap_offset < tbmres->ntuples)
+	{
+		ItemPointerData tid;
+
+		CHECK_FOR_INTERRUPTS();
+		lsm_set_tid(&tid, base + tbmres->offsets[scan->bitmap_offset++]);
+		if (lsm_fetch(descriptor->rs_rd, &tid, descriptor->rs_snapshot, slot,
+					  scan->bitmap_lookup))
+			return true;
+	}
+	return false;
 }
 
 static bool
@@ -1683,6 +1829,8 @@ static const TableAmRoutine lsm_methods = {
 	.relation_size = table_block_relation_size,
 	.relation_needs_toast_table = lsm_relation_needs_toast_table,
 	.relation_estimate_size = lsm_relation_estimate_size,
+	.scan_bitmap_next_block = lsm_scan_bitmap_next_block,
+	.scan_bitmap_next_tuple = lsm_scan_bitmap_next_tuple,
 	.scan_sample_next_block = lsm_scan_sample_next_block,
 	.scan_sample_next_tuple = lsm_scan_sample_next_tuple,
 };

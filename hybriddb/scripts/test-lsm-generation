@@ -112,10 +112,10 @@ PGOPTIONS='-c enable_seqscan=off -c client_min_messages=debug2' \
     sql -Atc 'SELECT id FROM generation_rows WHERE id = 12345' >"$scratch/directory.log" 2>&1
 grep -Eq 'LSM lookup: [1-9][0-9]* probe pages, 0 manifests, 1 data blocks, 1 records' "$scratch/directory.log"
 sql -Atc 'SELECT id FROM heap_rows WHERE id % 19 = 5' | sort >"$scratch/group.expected"
-PGOPTIONS='-c enable_seqscan=off' sql -Atc \
+PGOPTIONS='-c enable_seqscan=off -c enable_bitmapscan=off' sql -Atc \
     'EXPLAIN SELECT id FROM generation_rows WHERE id % 19 = 5' |
     grep 'Index Scan using generation_group'
-PGOPTIONS='-c enable_seqscan=off -c client_min_messages=debug2' \
+PGOPTIONS='-c enable_seqscan=off -c enable_bitmapscan=off -c client_min_messages=debug2' \
     sql -Atc 'SELECT id FROM generation_rows WHERE id % 19 = 5' \
     2>"$scratch/group.log" | sort >"$scratch/group.actual"
 diff "$scratch/group.expected" "$scratch/group.actual"

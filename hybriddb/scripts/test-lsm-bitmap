@@ -1,0 +1,88 @@
+#!/usr/bin/env bash
+set -euo pipefail
+scratch=$(mktemp -d)
+export PGDATA="$scratch/data" PGHOST="$scratch"
+cleanup() {
+    local status=$?
+    pg_ctl -w -m immediate stop >/dev/null 2>&1 || true
+    if (( status != 0 )); then
+        for log in "$scratch"/*.plan "$scratch"/*.log; do
+            [ ! -f "$log" ] || tail -40 "$log" >&2
+        done
+    fi
+    rm -rf -- "$scratch"
+}
+trap cleanup EXIT
+initdb --data-checksums --locale=C --auth=trust >/dev/null
+pg_ctl -w -l "$scratch/server.log" \
+    -o "-k $PGHOST -c listen_addresses='' -c autovacuum=off -c lsm.pending_worker=off -c lsm.compact_inserts=on -c lsm.buffered_btree=on -c effective_io_concurrency=32" start >/dev/null
+sql() {
+    psql -XqAt -v ON_ERROR_STOP=1 -d postgres "$@"
+}
+seq_options='-c enable_seqscan=on -c enable_bitmapscan=off -c enable_indexscan=off -c enable_indexonlyscan=off'
+bitmap_options='-c enable_seqscan=off -c enable_bitmapscan=on -c enable_indexscan=off -c enable_indexonlyscan=off'
+sql <<'SQL'
+CREATE TABLE bm_rows (id bigint PRIMARY KEY, a integer, b integer, payload text) USING lsm;
+INSERT INTO bm_rows SELECT i, i % 101, (i / 101) % 103, 'row ' || i FROM generate_series(1,200000) g(i);
+BEGIN;
+INSERT INTO bm_rows SELECT i, 4, 7, 'aborted' FROM generate_series(900001,905000) g(i);
+ROLLBACK;
+INSERT INTO bm_rows SELECT i, i % 101, (i / 101) % 103, 'row ' || i FROM generate_series(200001,400000) g(i);
+CREATE INDEX bm_a ON bm_rows(a);
+CREATE INDEX bm_b ON bm_rows(b);
+ANALYZE bm_rows;
+INSERT INTO bm_rows VALUES (400001,4,7,'pending');
+SQL
+test "$(sql -c "SELECT pg_relation_size('bm_a', 'btp') > 0")" = t
+
+check() {
+    local label=$1 work_mem=$2 expected_plan=$3 predicate=$4
+    local query="SELECT id,ctid,a,b,payload FROM bm_rows WHERE $predicate ORDER BY id"
+    PGOPTIONS="$seq_options" sql -c "EXPLAIN (COSTS OFF) $query" >"$scratch/$label-seq.plan"
+    grep -q 'Seq Scan on bm_rows' "$scratch/$label-seq.plan"
+    PGOPTIONS="$seq_options" sql -c "$query" >"$scratch/$label.seq"
+    PGOPTIONS="$bitmap_options -c work_mem=$work_mem" sql \
+        -c "EXPLAIN (ANALYZE, COSTS OFF, BUFFERS, TIMING OFF) $query" >"$scratch/$label.plan"
+    grep -q 'Bitmap Heap Scan on bm_rows' "$scratch/$label.plan"
+    grep -Eq "$expected_plan" "$scratch/$label.plan"
+    PGOPTIONS="$bitmap_options -c work_mem=$work_mem" sql -c "$query" >"$scratch/$label.bitmap"
+    diff -q "$scratch/$label.seq" "$scratch/$label.bitmap"
+    printf '%s: %s identical rows\n' "$label" "$(wc -l <"$scratch/$label.seq")"
+    grep -E 'Bitmap( Heap Scan| Index Scan|And|Or)|Heap Blocks|Rows Removed by Index Recheck' "$scratch/$label.plan"
+}
+
+check exact 16MB 'Heap Blocks: exact=[1-9]' 'a = 4'
+grep -q '400001.*pending' "$scratch/exact.bitmap"
+check lossy 64kB 'lossy=[1-9]' 'a < 61'
+check and 16MB 'BitmapAnd' 'a BETWEEN 1 AND 7 AND b BETWEEN 1 AND 7'
+check or 16MB 'BitmapOr' 'a = 4 OR b = 7'
+check lossy_or 64kB 'lossy=[1-9]' 'a < 25 OR b < 25'
+
+PGOPTIONS="$bitmap_options" sql >"$scratch/snapshot.log" <<SQL
+BEGIN ISOLATION LEVEL REPEATABLE READ;
+SET LOCAL work_mem = '64kB';
+SET LOCAL enable_bitmapscan = off;
+SET LOCAL enable_seqscan = on;
+CREATE TEMP TABLE bitmap_expected USING heap AS
+    SELECT id,ctid AS logical_tid,a,b,payload FROM bm_rows WHERE a < 61;
+SET LOCAL enable_bitmapscan = on;
+SET LOCAL enable_seqscan = off;
+\! psql -XqAt -v ON_ERROR_STOP=1 -d postgres -c "BEGIN; UPDATE bm_rows SET a=97,payload='changed' WHERE id BETWEEN 1 AND 20; DELETE FROM bm_rows WHERE id BETWEEN 101 AND 120; INSERT INTO bm_rows VALUES(400002,4,7,'concurrent'); COMMIT;"
+WITH found AS MATERIALIZED (
+    SELECT id,ctid AS logical_tid,a,b,payload FROM bm_rows WHERE a < 61
+)
+SELECT 1 / (NOT EXISTS (
+    (TABLE found EXCEPT ALL TABLE bitmap_expected)
+    UNION ALL
+    (TABLE bitmap_expected EXCEPT ALL TABLE found)
+))::int;
+\! PGOPTIONS='-c lock_timeout=100ms' psql -XqAt -v ON_ERROR_STOP=1 -d postgres -c "SELECT lsm_compact('bm_rows')" >"$scratch/compaction-lock.log" 2>&1
+COMMIT;
+SQL
+grep -q 'lock timeout' "$scratch/compaction-lock.log"
+test "$(sql -c "SELECT payload FROM bm_rows WHERE id = 400002")" = concurrent
+test "$(sql -c "SELECT lsm_compact('bm_rows')")" = 1
+check compact_exact 16MB 'Heap Blocks: exact=[1-9]' 'a = 4'
+check compact_lossy 64kB 'lossy=[1-9]' 'a < 61'
+check compact_and 16MB 'BitmapAnd' 'a BETWEEN 1 AND 7 AND b BETWEEN 1 AND 7'
+echo 'LSM bitmap exact and lossy scans, bitmap set operations, snapshot visibility, pending entries and compaction passed'

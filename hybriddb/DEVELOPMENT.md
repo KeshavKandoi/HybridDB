@@ -1664,3 +1664,53 @@ timer output in `bulk-profile-valid/` is used for these timings.
 Focused append-directory, native and pending B-tree, staging,
 generation, tail, and run-recovery fixtures passed on the experiment.
 The append-directory fixture passed again on the restored candidate.
+
+### Native logical-TID bitmap scans
+
+LSM now supplies the PostgreSQL 17 bitmap table access callbacks.
+The B-tree bitmap path repacks a logical key into a transient bitmap
+group of `MaxHeapTuplesPerPage` keys. The TIDBitmap page number is 64-bit
+so every existing logical TID remains representable. BitmapAnd and
+BitmapOr operate on the same keys through the native TIDBitmap. On
+exact groups, the LSM callback reconstructs the original TID and uses
+`lsm_fetch`. On lossy groups, it streams the relevant fences and blocks
+in key order, returning visible versions for executor predicate recheck.
+The bitmap's reported `Heap Blocks` count describes logical groups.
+
+The existing B-tree drain makes eligible pending entries searchable
+before each bitmap index scan. Relation locks protect the file
+generation, and ordinary MVCC snapshots protect visibility across
+concurrent mutations. The executor skips physical bitmap prefetch for
+LSM. Parallel LSM scans remain excluded. Bitmap costing charges an
+extra page-cost component for LSM run resolution per estimated data
+page. Stored TIDs, existing indexes, and the append-run directory
+require no migration.
+
+`scripts/test-lsm-bitmap` compares complete results including logical
+TIDs against sequential scans. It covers exact and lossy groups,
+BitmapAnd and BitmapOr, pending B-tree entries, a concurrent CRUD
+transaction under a repeatable-read snapshot, compaction publication
+locking, and exact and lossy results after compaction.
+
+The 12-second million-row screen used four clients, prepared generic
+plans, a shared seed and identical indexes and durability settings.
+All three modes returned the same signature for the representative
+52,926-row name and recorded zero transaction failures.
+
+| Mode | TPS | P50 / P95 / P99 (ms) |
+| --- | ---: | ---: |
+| Original LSM sequential scan | 27.28 | 144.77 / 163.41 / 177.09 |
+| LSM bitmap scan | 20.85 | 195.86 / 251.02 / 282.70 |
+| PostgreSQL bitmap heap scan | 237.45 | 14.37 / 37.47 / 43.67 |
+
+The LSM bitmap was 23.6% slower than the sequential path on this
+workload. The screen failed the gate for three matched 30-second
+trials. Local screening plans, raw latency logs and fixture output
+are in `results/lsm-bitmap/`.
+
+After the LSM bitmap cost adjustment, the million-row prepared name
+query selected a sequential scan by default. A selective primary-key
+or email disjunction still selected BitmapOr and Bitmap Heap Scan.
+The final build passed the bitmap, buffered B-tree, native B-tree,
+generation, and append-directory fixtures. It also passed all 229
+PostgreSQL SQL regression tests and 131 isolation tests.

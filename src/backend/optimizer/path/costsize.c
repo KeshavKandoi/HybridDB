@@ -71,6 +71,8 @@
 
 #include "postgres.h"
 
+#include "catalog/pg_am_d.h"
+
 #include <limits.h>
 #include <math.h>
 
@@ -1067,6 +1069,8 @@ cost_bitmap_heap_scan(Path *path, PlannerInfo *root, RelOptInfo *baserel,
 	else
 		cost_per_page = spc_random_page_cost;
 
+	if (get_rel_relam(planner_rt_fetch(baserel->relid, root)->relid) == LSM_TABLE_AM_OID)
+		cost_per_page *= 2;
 	run_cost += pages_fetched * cost_per_page;
 
 	/*

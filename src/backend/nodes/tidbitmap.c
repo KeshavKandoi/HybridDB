@@ -6,7 +6,7 @@
  * This module provides bitmap data structures that are spiritually
  * similar to Bitmapsets, but are specially adapted to store sets of
  * tuple identifiers (TIDs), or ItemPointers.  In particular, the division
- * of an ItemPointer into BlockNumber and OffsetNumber is catered for.
+ * of an ItemPointer into the bitmap page number and offset is catered for.
  * Also, since we wish to be able to store very large tuple sets in
  * memory with this data structure, we support "lossy" storage, in which
  * we no longer remember individual tuple offsets on a page but only the
@@ -99,7 +99,7 @@
  */
 typedef struct PagetableEntry
 {
-	BlockNumber blockno;		/* page number (hashtable key) */
+	uint64		blockno;		/* page number (hashtable key) */
 	char		status;			/* hash entry status */
 	bool		ischunk;		/* T = lossy storage, F = exact */
 	bool		recheck;		/* should the tuples be rechecked? */
@@ -230,10 +230,10 @@ static void tbm_union_page(TIDBitmap *a, const PagetableEntry *bpage);
 static bool tbm_intersect_page(TIDBitmap *a, PagetableEntry *apage,
 							   const TIDBitmap *b);
 static const PagetableEntry *tbm_find_pageentry(const TIDBitmap *tbm,
-												BlockNumber pageno);
-static PagetableEntry *tbm_get_pageentry(TIDBitmap *tbm, BlockNumber pageno);
-static bool tbm_page_is_lossy(const TIDBitmap *tbm, BlockNumber pageno);
-static void tbm_mark_page_lossy(TIDBitmap *tbm, BlockNumber pageno);
+												uint64 pageno);
+static PagetableEntry *tbm_get_pageentry(TIDBitmap *tbm, uint64 pageno);
+static bool tbm_page_is_lossy(const TIDBitmap *tbm, uint64 pageno);
+static void tbm_mark_page_lossy(TIDBitmap *tbm, uint64 pageno);
 static void tbm_lossify(TIDBitmap *tbm);
 static int	tbm_comparator(const void *left, const void *right);
 static int	tbm_shared_comparator(const void *left, const void *right,
@@ -243,9 +243,9 @@ static int	tbm_shared_comparator(const void *left, const void *right,
 #define SH_USE_NONDEFAULT_ALLOCATOR
 #define SH_PREFIX pagetable
 #define SH_ELEMENT_TYPE PagetableEntry
-#define SH_KEY_TYPE BlockNumber
+#define SH_KEY_TYPE uint64
 #define SH_KEY blockno
-#define SH_HASH_KEY(tb, key) murmurhash32(key)
+#define SH_HASH_KEY(tb, key) murmurhash32((uint32) (key) ^ (uint32) ((key) >> 32))
 #define SH_EQUAL(tb, a, b) a == b
 #define SH_SCOPE static inline
 #define SH_DEFINE
@@ -373,21 +373,32 @@ tbm_free_shared_area(dsa_area *dsa, dsa_pointer dp)
  * If recheck is true, then the recheck flag will be set in the
  * TBMIterateResult when any of these tuples are reported out.
  */
-void
-tbm_add_tuples(TIDBitmap *tbm, const ItemPointer tids, int ntids,
-			   bool recheck)
+static inline void
+tbm_add_tuples_internal(TIDBitmap *tbm, const ItemPointer tids, int ntids,
+						OffsetNumber offsets_per_block, bool recheck)
 {
-	BlockNumber currblk = InvalidBlockNumber;
+	uint64		currblk = PG_UINT64_MAX;
 	PagetableEntry *page = NULL;	/* only valid when currblk is valid */
 	int			i;
 
 	Assert(tbm->iterating == TBM_NOT_ITERATING);
 	for (i = 0; i < ntids; i++)
 	{
-		BlockNumber blk = ItemPointerGetBlockNumber(tids + i);
+		uint64		blk = ItemPointerGetBlockNumber(tids + i);
 		OffsetNumber off = ItemPointerGetOffsetNumber(tids + i);
 		int			wordnum,
 					bitnum;
+
+		if (offsets_per_block != 0)
+		{
+			uint64		ordinal;
+
+			if (off < 1 || off > offsets_per_block)
+				elog(ERROR, "logical tuple offset out of range: %u", off);
+			ordinal = blk * offsets_per_block + off - 1;
+			blk = ordinal / MAX_TUPLES_PER_PAGE;
+			off = ordinal % MAX_TUPLES_PER_PAGE + 1;
+		}
 
 		/* safety check to ensure we don't overrun bit array bounds */
 		if (off < 1 || off > MAX_TUPLES_PER_PAGE)
@@ -428,9 +439,23 @@ tbm_add_tuples(TIDBitmap *tbm, const ItemPointer tids, int ntids,
 		{
 			tbm_lossify(tbm);
 			/* Page could have been converted to lossy, so force new lookup */
-			currblk = InvalidBlockNumber;
+			currblk = PG_UINT64_MAX;
 		}
 	}
+}
+
+void
+tbm_add_tuples(TIDBitmap *tbm, const ItemPointer tids, int ntids, bool recheck)
+{
+	tbm_add_tuples_internal(tbm, tids, ntids, 0, recheck);
+}
+
+void
+tbm_add_logical_tuples(TIDBitmap *tbm, const ItemPointer tids, int ntids,
+					   OffsetNumber offsets_per_block, bool recheck)
+{
+	Assert(offsets_per_block > 0);
+	tbm_add_tuples_internal(tbm, tids, ntids, offsets_per_block, recheck);
 }
 
 /*
@@ -492,7 +517,7 @@ tbm_union_page(TIDBitmap *a, const PagetableEntry *bpage)
 
 			if (w != 0)
 			{
-				BlockNumber pg;
+				uint64		pg;
 
 				pg = bpage->blockno + (wordnum * BITS_PER_BITMAPWORD);
 				while (w != 0)
@@ -603,7 +628,7 @@ tbm_intersect_page(TIDBitmap *a, PagetableEntry *apage, const TIDBitmap *b)
 			if (w != 0)
 			{
 				bitmapword	neww = w;
-				BlockNumber pg;
+				uint64		pg;
 				int			bitnum;
 
 				pg = apage->blockno + (wordnum * BITS_PER_BITMAPWORD);
@@ -1002,7 +1027,7 @@ tbm_iterate(TBMIterator *iterator)
 	if (iterator->schunkptr < tbm->nchunks)
 	{
 		PagetableEntry *chunk = tbm->schunks[iterator->schunkptr];
-		BlockNumber chunk_blockno;
+		uint64		chunk_blockno;
 
 		chunk_blockno = chunk->blockno + iterator->schunkbit;
 		if (iterator->spageptr >= tbm->npages ||
@@ -1094,7 +1119,7 @@ tbm_shared_iterate(TBMSharedIterator *iterator)
 	if (istate->schunkptr < istate->nchunks)
 	{
 		PagetableEntry *chunk = &ptbase[idxchunks[istate->schunkptr]];
-		BlockNumber chunk_blockno;
+		uint64		chunk_blockno;
 
 		chunk_blockno = chunk->blockno + istate->schunkbit;
 
@@ -1166,7 +1191,7 @@ tbm_end_shared_iterate(TBMSharedIterator *iterator)
  * Returns NULL if there is no non-lossy entry for the pageno.
  */
 static const PagetableEntry *
-tbm_find_pageentry(const TIDBitmap *tbm, BlockNumber pageno)
+tbm_find_pageentry(const TIDBitmap *tbm, uint64 pageno)
 {
 	const PagetableEntry *page;
 
@@ -1199,7 +1224,7 @@ tbm_find_pageentry(const TIDBitmap *tbm, BlockNumber pageno)
  * up to the caller to call tbm_lossify() at the next safe point if so.
  */
 static PagetableEntry *
-tbm_get_pageentry(TIDBitmap *tbm, BlockNumber pageno)
+tbm_get_pageentry(TIDBitmap *tbm, uint64 pageno)
 {
 	PagetableEntry *page;
 	bool		found;
@@ -1246,10 +1271,10 @@ tbm_get_pageentry(TIDBitmap *tbm, BlockNumber pageno)
  * tbm_page_is_lossy - is the page marked as lossily stored?
  */
 static bool
-tbm_page_is_lossy(const TIDBitmap *tbm, BlockNumber pageno)
+tbm_page_is_lossy(const TIDBitmap *tbm, uint64 pageno)
 {
 	PagetableEntry *page;
-	BlockNumber chunk_pageno;
+	uint64		chunk_pageno;
 	int			bitno;
 
 	/* we can skip the lookup if there are no lossy chunks */
@@ -1280,11 +1305,11 @@ tbm_page_is_lossy(const TIDBitmap *tbm, BlockNumber pageno)
  * up to the caller to call tbm_lossify() at the next safe point if so.
  */
 static void
-tbm_mark_page_lossy(TIDBitmap *tbm, BlockNumber pageno)
+tbm_mark_page_lossy(TIDBitmap *tbm, uint64 pageno)
 {
 	PagetableEntry *page;
 	bool		found;
-	BlockNumber chunk_pageno;
+	uint64		chunk_pageno;
 	int			bitno;
 	int			wordnum;
 	int			bitnum;
@@ -1423,10 +1448,10 @@ tbm_lossify(TIDBitmap *tbm)
 static int
 tbm_comparator(const void *left, const void *right)
 {
-	BlockNumber l = (*((PagetableEntry *const *) left))->blockno;
-	BlockNumber r = (*((PagetableEntry *const *) right))->blockno;
+	uint64		l = (*((PagetableEntry *const *) left))->blockno;
+	uint64		r = (*((PagetableEntry *const *) right))->blockno;
 
-	return pg_cmp_u32(l, r);
+	return (l > r) - (l < r);
 }
 
 /*

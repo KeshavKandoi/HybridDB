@@ -28,6 +28,7 @@
 #include "access/lsm_stage.h"
 #include "catalog/pg_opfamily_d.h"
 #include "catalog/pg_type_d.h"
+#include "utils/lsyscache.h"
 #include "utils/fmgroids.h"
 #include "utils/injection_point.h"
 #include "utils/snapmgr.h"
@@ -790,6 +791,8 @@ btgetbitmap(IndexScanDesc scan, TIDBitmap *tbm)
 	BTScanOpaque so = (BTScanOpaque) scan->opaque;
 	int64		ntids = 0;
 	ItemPointer heapTid;
+	bool		logical = get_rel_relam(scan->indexRelation->rd_index->indrelid) ==
+		LSM_TABLE_AM_OID;
 
 	LsmBtreeDrainPending(scan->indexRelation);
 	/* Each loop iteration performs another primitive index scan */
@@ -800,7 +803,10 @@ btgetbitmap(IndexScanDesc scan, TIDBitmap *tbm)
 		{
 			/* Save tuple ID, and continue scanning */
 			heapTid = &scan->xs_heaptid;
-			tbm_add_tuples(tbm, heapTid, 1, false);
+			if (logical)
+				tbm_add_logical_tuples(tbm, heapTid, 1, MaxOffsetNumber, false);
+			else
+				tbm_add_tuples(tbm, heapTid, 1, false);
 			ntids++;
 
 			for (;;)
@@ -818,7 +824,10 @@ btgetbitmap(IndexScanDesc scan, TIDBitmap *tbm)
 
 				/* Save tuple ID, and continue scanning */
 				heapTid = &so->currPos.items[so->currPos.itemIndex].heapTid;
-				tbm_add_tuples(tbm, heapTid, 1, false);
+				if (logical)
+					tbm_add_logical_tuples(tbm, heapTid, 1, MaxOffsetNumber, false);
+				else
+					tbm_add_tuples(tbm, heapTid, 1, false);
 				ntids++;
 			}
 		}

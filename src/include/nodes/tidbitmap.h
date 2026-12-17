@@ -39,7 +39,7 @@ typedef struct TBMSharedIterator TBMSharedIterator;
 /* Result structure for tbm_iterate */
 typedef struct TBMIterateResult
 {
-	BlockNumber blockno;		/* page number containing tuples */
+	uint64		blockno;		/* page number containing tuples */
 	int			ntuples;		/* -1 indicates lossy result */
 	bool		recheck;		/* should the tuples be rechecked? */
 	/* Note: recheck is always true if ntuples < 0 */
@@ -55,6 +55,9 @@ extern void tbm_free_shared_area(dsa_area *dsa, dsa_pointer dp);
 extern void tbm_add_tuples(TIDBitmap *tbm,
 						   const ItemPointer tids, int ntids,
 						   bool recheck);
+extern void tbm_add_logical_tuples(TIDBitmap *tbm, const ItemPointer tids,
+								   int ntids, OffsetNumber offsets_per_block,
+								   bool recheck);
 extern void tbm_add_page(TIDBitmap *tbm, BlockNumber pageno);
 
 extern void tbm_union(TIDBitmap *a, const TIDBitmap *b);
