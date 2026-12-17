@@ -23,6 +23,8 @@ typedef struct LsmDirectory
 /* A directory covers a prefix. Later runs form an append-ordered suffix. */
 extern const LsmDirectory *LsmDirectoryGet(Relation rel);
 extern void LsmDirectoryForget(Relation rel);
+extern BlockNumber LsmDirectorySuffixHint(Relation rel, uint64 key);
+extern void LsmDirectoryRememberSuffix(Relation rel, const LsmRun *run);
 extern void LsmDirectoryReserve(Relation rel);
 extern void LsmDirectoryPublish(Relation rel, uint64 previous, uint64 highwater);
 extern LsmDirectoryLookup *LsmDirectoryCreateLookup(void);

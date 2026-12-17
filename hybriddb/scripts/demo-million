@@ -1,0 +1,95 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+project=$(cd "$(dirname "$0")/.." && pwd)
+rows=1000000
+duration=${HYBRIDDB_DEMO_SECONDS:-10}
+clients=${HYBRIDDB_DEMO_CLIENTS:-4}
+[[ $duration =~ ^[1-9][0-9]{0,2}$ && $clients =~ ^[1-8]$ ]]
+
+if [ "${1:-}" != --inside ]; then
+    [[ $# = 0 ]]
+    if [ ! -s "$project/data/users-$rows.csv" ]; then
+        python3 "$project/scripts/generate_users.py" "$project/data" --rows "$rows"
+    fi
+    image=${HYBRIDDB_MODIFIED_IMAGE:-hybriddb-modified:local}
+    exec docker run --init --rm --network none --platform linux/arm64 \
+        --cpus 4 --memory 4g --shm-size 512m \
+        -e HYBRIDDB_DEMO_SECONDS="$duration" -e HYBRIDDB_DEMO_CLIENTS="$clients" \
+        --mount "type=bind,src=$project,dst=/project,readonly" "$image" \
+        bash /project/scripts/demo-million --inside
+fi
+
+scratch=$(mktemp -d)
+export PGDATA="$scratch/data" PGHOST="$scratch"
+cleanup() {
+    local status=$?
+    pg_ctl -w -m immediate stop >/dev/null 2>&1 || true
+    if (( status != 0 )) && [ -f "$scratch/postgres.log" ]; then
+        tail -50 "$scratch/postgres.log" >&2
+    fi
+    rm -rf -- "$scratch"
+}
+trap cleanup EXIT
+
+start() {
+    pg_ctl -w -l "$scratch/postgres.log" \
+        -o "-k $PGHOST -c listen_addresses= -c shared_buffers=256MB -c fsync=on -c synchronous_commit=on -c full_page_writes=on -c lsm.pending_worker=on -c lsm.shared_bloom=on -c lsm.compact_inserts=on -c lsm.buffered_btree=on -c lsm.async_runs=on -c lsm.adaptive_writes=on" \
+        start >/dev/null
+}
+
+sql=(psql -X -v ON_ERROR_STOP=1 -d postgres)
+benchmarks="$project/benchmarks"
+printf 'Loading %s stored users into a disposable cluster with %s concurrent benchmark clients.\n' "$rows" "$clients"
+initdb --locale=C --encoding=UTF8 --data-checksums --auth-local=trust --auth-host=reject >/dev/null
+start
+"${sql[@]}" -v am=lsm -f "$benchmarks/schema.sql" \
+    -c 'CREATE INDEX users_age_idx ON users(age)' \
+    -c "\\copy users FROM '$project/data/users-$rows.csv' WITH (FORMAT CSV, HEADER)" \
+    -c 'VACUUM (ANALYZE) users'
+test "$("${sql[@]}" -Atc 'SELECT count(*) FROM users')" = "$rows"
+"${sql[@]}" -c 'SELECT id,name,email,age,city FROM users ORDER BY id LIMIT 5' \
+    -c "BEGIN READ ONLY; SELECT lsm_bloom_prepare('users_pkey', $rows, 3); COMMIT"
+"${sql[@]}" <<'SQL'
+SELECT email AS demo_email FROM users WHERE id=42
+\gset
+EXPLAIN (ANALYZE, BUFFERS, TIMING OFF) SELECT id,name,email FROM users WHERE id=42;
+EXPLAIN (ANALYZE, BUFFERS, TIMING OFF) SELECT id,name,email FROM users WHERE email=:'demo_email';
+SELECT id,name,email FROM users WHERE email=:'demo_email';
+SELECT count(*) AS missing_key_matches FROM users WHERE id=-1;
+INSERT INTO users VALUES (1000001,'Demo User','demo-user@example.test',31,
+    'Bengaluru','India',now(),now(),'demo') RETURNING id,email,status;
+UPDATE users SET status='updated' WHERE id=1000001 RETURNING id,status;
+DELETE FROM users WHERE id=1000001 RETURNING id;
+SQL
+test "$("${sql[@]}" -Atc 'SELECT count(*) FROM users WHERE id IN (-1,1000001)')" = 0
+
+printf '\nConcurrent primary-key reads and indexed age updates (%s seconds)\n' "$duration"
+LC_ALL=C pgbench -n -c "$clients" -j "$clients" -T "$duration" -M prepared \
+    --random-seed=1729 -D rows="$rows" -f "$benchmarks/read.sql@1" \
+    -f "$benchmarks/update.sql@1" --log --log-prefix="$scratch/tx" postgres | tee "$scratch/pgbench.out"
+awk '/^number of failed transactions:/ {seen++; failed+=$5} END {exit !(seen==1 && failed==0)}' "$scratch/pgbench.out"
+awk '$3 ~ /^[0-9]+$/ {print $3}' "$scratch"/tx.* | LC_ALL=C sort -n >"$scratch/latencies"
+awk -v n="$(wc -l <"$scratch/latencies")" '
+    NR == int((n * 50 + 99) / 100) {printf "p50 %.3f ms\n", $1 / 1000}
+    NR == int((n * 95 + 99) / 100) {printf "p95 %.3f ms\n", $1 / 1000}
+    NR == int((n * 99 + 99) / 100) {printf "p99 %.3f ms\n", $1 / 1000}
+    END {exit !(n>0)}
+' "$scratch/latencies"
+
+signature() {
+    PGOPTIONS='-c enable_seqscan=off -c enable_bitmapscan=off' "${sql[@]}" -Atc         "SELECT count(*),sum(id),sum(hashtextextended(ROW(users.*)::text,0)::numeric)
+         FROM users WHERE id BETWEEN 1 AND $rows"
+}
+
+test "$("${sql[@]}" -Atc 'SELECT count(*) FROM users')" = "$rows"
+before=$(signature)
+[[ $before = 1000000\|500000500000\|* ]]
+printf '\nRestarting after immediate shutdown to exercise WAL recovery.\n'
+pg_ctl -w -m immediate stop >/dev/null
+start
+after=$(signature)
+test "$after" = "$before"
+test "$("${sql[@]}" -Atc 'SELECT count(*) FROM users')" = "$rows"
+test "$("${sql[@]}" -Atc 'SELECT count(*) FROM users WHERE id=1000001')" = 0
+printf 'Verified %s stored users after recovery. Indexed signature: %s\n' "$rows" "$after"
