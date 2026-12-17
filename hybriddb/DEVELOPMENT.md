@@ -1127,17 +1127,17 @@ sustained matrix and repeated ablations remain unfinished.
   632 recovery TAP assertions.
 - [x] One million users loaded, indexed, updated, and crash-recovered
   with matching signature on the release kernel.
-- [ ] Full sustained four-scale comparison. The replacement run is
-  recorded in `results/core-matrix.9fSfNg`. Verify 24 completed trials
-  with maintenance summaries across all four scales.
-- [ ] Repeated feature ablations. Seven configurations at one million
-  rows isolate buffered indexing, adaptive writes, cross-transaction
-  batching, and OFF/SINGLE/DUAL versus AUTO Bloom. The ablation suite
-  keeps asynchronous staging enabled when adaptive writes are disabled.
-  Verify 21 completed trials. The sequential driver starts the ablation
-  only after the comparison exits successfully.
-- [ ] Final sustained results and figures. The report currently separates
-  prior smoke medians and targeted sustained trials in the release figure.
+- [x] Sustained four-scale comparison complete. All 24 cases finished.
+  The timing audit retained seven matched pairs for primary reporting.
+- [x] Repeated ablations complete. All 21 cases finished. Nineteen
+  cases passed timing screening.
+- [x] Final results and figures verified against the preserved raw logs.
+  The [research report](docs/research-report.md#sustained-release-results)
+  and [audit](docs/sustained-results.md) record exclusions and
+  unfiltered sensitivity figures.
+- [x] Scoped research release complete. The capped compactor and
+  synchronous B-tree fallback remain in scope. Resumable compaction
+  and V2 optimization remain deferred.
 
 No kernel code changed in this pass. The benchmark suite defaults to
 three 60-second trials with 10 seconds of warmup, and does not overlap
@@ -1160,3 +1160,11 @@ contains 288 planned timed workload windows and the ablation contains
 alone takes about 7 hours and 14 minutes. Cluster setup, CSV loading,
 and maintenance add time. Keep the observed results separate from the
 historical smoke medians and the earlier targeted 60-second trials.
+
+
+The replacement driver reported both suites exited successfully.
+All 372 workload windows reported zero failed transactions and case
+totals reconciled. Seven cases were flagged for inconsistent elapsed
+time or an overlong window. Host power logs show sleep during the
+flagged case spans. The audit preserves every timing and explains why
+affected pairs were excluded from the primary throughput tables.

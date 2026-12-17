@@ -3,7 +3,7 @@
 HybridDB implements a native PostgreSQL 17 table access method for
 log-structured row storage. The current prototype validates asynchronous
 staging, bounded online compaction, native B-tree access, and adaptive
-Bloom filtering. The working tree also implements durable buffered
+Bloom filtering. The release also implements durable buffered
 integer secondary indexes and adaptive maintenance scheduling.
 Resumable large-relation compaction remains open.
 
@@ -339,8 +339,7 @@ The raw results are in
 `results/baseline-1000000-20261216T125844Z.T421RQ/benchmark.log`,
 `results/modified-1000000-20261216T130118Z.vh26p5/benchmark.log`,
 and `results/modified-1000000-20261216T131442Z.ygCYPP/benchmark.log`.
-The full sustained four-scale matrix and repeated feature ablations
-remain pending.
+These targeted trials predate the full sustained suites reported below.
 
 ## Release benchmark figures
 
@@ -352,19 +351,98 @@ Neither panel represents the full sustained comparison. The initial
 comparison failed before the first trial's maintenance phase. Its
 individual workload windows are preserved in
 `results/core-matrix.CZG6tI` and excluded from comparison medians.
-The replacement comparison runs before the ablations in the
-[release checklist](../DEVELOPMENT.md#research-release-checklist).
+The replacement comparison and ablation both exited successfully.
+The sustained release results are reported below.
+
+## Sustained release results
+
+All 24 comparison cases and 21 ablation cases finished. All 372 workload
+windows reported zero failed transactions. Seven cases had timing
+anomalies that overlap host sleep. The primary comparison retains matched
+rounds that passed the timing screen. The [audit and detailed results](sustained-results.md)
+list every exclusion, the unfiltered sensitivity figures, and every
+workload's throughput, latency percentiles and WAL per transaction.
+
+![Maintenance-inclusive throughput across four scales](sustained-comparison.svg)
+
+| Users | Retained pairs | PostgreSQL TPS | HybridDB TPS | HybridDB change |
+| ---: | ---: | ---: | ---: | ---: |
+| 10,000 | 2 | 32,767 | 21,753 | −33.6% |
+| 100,000 | 2 | 29,832 | 21,115 | −29.2% |
+| 500,000 | 2 | 29,060 | 20,304 | −30.1% |
+| 1,000,000 | 1 | 27,513 | 19,359 | −29.6% |
+
+PostgreSQL measured higher maintenance-inclusive throughput at every
+scale. Primary-key miss throughput favored HybridDB by 0.8–6.0% across
+the four scales. Existing-name misses improved 8.2% at 100K and were
+essentially flat at 500K and 1M. Singleton inserts improved 11.1% in
+the one retained million-row pair and were slower at 10K and 500K.
+At one million rows, existing-name, age-range and secondary lookups
+were 86.6%, 77.5% and 50.4% slower. Bulk inserts, updates and mixed
+reads and updates were 63.2%, 41.8% and 48.2% slower. PostgreSQL showed
+higher throughput for those six workloads at every tested scale.
+
+In the retained million-row comparison, a 32-row insert produced
+16,074 WAL bytes on PostgreSQL and 24,992 on HybridDB. After loading
+the same million rows, table storage was 122.12 MiB and 199.80 MiB,
+with indexes at 116.03 MiB and 116.07 MiB. HybridDB used 2,244 container
+CPU seconds across the workloads, compared with 1,837 on PostgreSQL.
+Peak container memory was 3,083 MiB and 3,870 MiB respectively. The
+fixed-duration runs produced different row counts, which affects the
+peak memory, final storage and maintenance totals. HybridDB's
+maintenance, including its manual compaction, took 17.66 seconds and
+generated 1,636.75 MiB of WAL. PostgreSQL's VACUUM and checkpoint took
+11.86 seconds and generated 164.90 MiB.
+
+![One-million-user component ablation results](sustained-ablation.svg)
+
+- **Batching.** Disabling cross-transaction coalescing reduced 32-row
+  insert throughput from 1,291 to 315 TPS and mixed throughput from
+  9,557 to 3,643 TPS. Insert WAL rose from about 25 KB to 282 KB per
+  transaction, and median maintenance rose from 15.90 to 85.19 seconds.
+  This setting also changes the controller's staging branch.
+- **Compaction.** The integrated ablation spent a median 6.82 seconds
+  in manual compaction. The batching-off variant took 16.89 seconds.
+  These runs measure compaction cost. They contain no compaction-off
+  control to establish its independent performance benefit.
+- **Buffered B-tree.** Disabling buffering was 3.2% faster on bulk
+  inserts and 2.4% faster including maintenance in the screened
+  medians. The small sample establishes no general buffering benefit.
+- **Adaptive writes.** Disabling adaptation reduced bulk insert TPS
+  by 31.7% while mixed TPS rose 13.1%. Asynchronous staging stayed on.
+  The toggle also disables the contention fallback, so it does not
+  isolate the staging controller's contribution.
+- **Bloom.** At the same reported 1,198,132-byte budget per prepared
+  index, SINGLE and DUAL were faster on primary-key misses than OFF
+  in these samples. AUTO led the name-miss medians by less than 2%
+  over any other mode. The suite does not establish a universal winner.
+
+## V2 research roadmap
+
+These are proposed profiling and performance targets for future work.
+The scoped release is complete without them.
+
+| Priority | Evidence and hypothesis | Proposed measurable target |
+| --- | --- | --- |
+| 1. Existing-name scans | The targeted plan returned 52,926 matches and filtered 947,074 rows in HybridDB's sequential scan. PostgreSQL used a bitmap heap scan. The LSM sequential materialization path in lsm_scan_getnextslot is the first profiling target. The prior xmin cache had a 0.6% median effect and was discarded. | Profile materialization, filtering and result delivery separately. Aim to halve median name-query latency for the sampled high-frequency name with identical results. |
+| 2. Bulk writes and maintenance | Earlier wait sampling confirmed pending-page lock pressure and its removal by native fallback. Extension waits then rose. Sustained insert WAL is higher. Pending drain sorts entries and probes exact keys before native insertion. How much time the drain, stage publication and extension now consume remains unmeasured. | Attribute CPU and wait time to these paths. Aim for 25% higher 32-row TPS and at least 15% lower insert WAL per transaction without changing durability. |
+| 3. Age and secondary reads | The age workload walks an ordered range with LIMIT. Secondary email lookup first resolves the primary key and then the email index. On a run-cache miss, lsm_find_record can call LsmRunFind, which probes the directory or suffix and loads manifests. One measured point lookup saw 13 probes and 13 manifests. That sample does not establish the rate for age or email scans. | Measure manifest probes, buffer visits and tuple materialization per returned row. Aim for 30% fewer probes and 20% lower p95 latency in both workloads. |
+| 4. Indexed updates and mixed load | Updates change age, creating index maintenance work. Higher WAL per update is measured. How much of the mixed deficit comes from version traversal, row locks, index maintenance or background work remains unmeasured. | Attribute WAL and waits by phase. Aim for 20% higher mixed TPS with equal snapshots, recovery guarantees and p99 latency no worse than the release baseline. |
+
+Relevant code paths are in [lsmam.c](../../src/backend/access/lsm/lsmam.c),
+[lsm_run.c](../../src/backend/access/lsm/lsm_run.c), [lsm_stage.c](../../src/backend/access/lsm/lsm_stage.c)
+and [nbtree.c](../../src/backend/access/nbtree/nbtree.c).
 
 ## Completion status
 
-The historical comparison shows a mixed-workload and maintenance
-deficit. The current index and workload paths can be benchmarked with
-the same age index on both engines. Those results use a different index
-set from the historical comparison. Resumable compaction is deferred for this research release. The current
-publication proof ties locator ownership to the transaction that can
-also delete the replacement on abort. A resumable replacement needs an
-independent durable publication record and an ownership lifetime that
-recovery and reclamation can identify without relying on transaction
-status alone. The capped compactor restarts interrupted copies from the
-source. The 4,096-block scheduling cap and exclusion of physical locator
-reuse remain in force.
+The scoped research release is complete. The validated kernel loaded
+and updated all one million users and recovered the same indexed data
+signature after immediate shutdown. The buffered-index fixtures cover
+concurrent reads and writes, rollback, savepoints, interrupted batch
+application and physical backup. Both sustained suites finished, and
+the release reports the timing anomalies explicitly.
+
+Resumable compaction remains deferred. Transaction-owned replacement
+storage is published atomically, and the capped compactor restarts
+interrupted work from the source. The 4,096-block background scheduling
+cap and exclusion of physical locator reuse remain in force.

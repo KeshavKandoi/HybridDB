@@ -84,22 +84,36 @@ to avoid competing with the comparison for hardware resources.
 HYBRIDDB_BENCH_SUITE=ablation hybriddb/scripts/benchmark-core 1000000
 ```
 
-The validated kernel and million-row correctness results are available.
-The full sustained comparison and repeated ablations are pending.
-Check the [release checklist](DEVELOPMENT.md#research-release-checklist)
-for the local run logs and completion status.
+The scoped research release is complete. All 24 comparison trials and
+21 ablation trials finished. The [research report](docs/research-report.md#sustained-release-results)
+and [timing audit](docs/sustained-results.md) distinguish interrupted
+measurements from the screened results. At one million users, the single
+retained matched round measured 27,513 maintenance-inclusive TPS for
+PostgreSQL and 19,359 for HybridDB.
 
 Each ablation changes one setting from the integrated configuration.
 Disabling adaptive writes retains asynchronous staging, and the
 batching control disables cross-transaction coalescing. The Bloom
 variants compare OFF, SINGLE, and DUAL against the AUTO reference.
 
-The one-million-user fixture loaded, indexed, updated, and recovered
-all rows. The latest three-run smoke comparison measured median
-maintenance-inclusive throughput of 27,356 TPS for PostgreSQL and
-15,940 TPS for HybridDB at that scale. The results and workload
-regressions are documented in the [research report](docs/research-report.md)
-and [development report](DEVELOPMENT.md).
+### One-million-user demonstration
+
+Run from the repository root. This starts a disposable cluster, loads
+one million users, checks indexed primary-key and age queries, updates
+all rows, and verifies the indexed signature after immediate shutdown.
+
+```sh
+hybriddb/scripts/build modified
+test -s hybriddb/data/users-1000000.csv || \
+  python3 hybriddb/scripts/generate_users.py hybriddb/data --rows 1000000
+docker run --rm --network none --platform linux/arm64 --cpus 4 --memory 4g \
+  --shm-size 512m -v "$PWD:/repo:ro" hybriddb-modified:local \
+  /repo/hybriddb/scripts/test-lsm-million
+```
+
+The verified indexed data signature is
+`1000000|500000500000|4807624670889271551867`. The fixture verifies
+the updated status separately from the signature.
 
 ## Limitations and research
 
