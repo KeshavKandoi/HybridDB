@@ -36,6 +36,7 @@
 #include "miscadmin.h"
 #include "nodes/tidbitmap.h"
 #include "pgstat.h"
+#include "replication/origin.h"
 #include "utils/acl.h"
 #include "utils/backend_progress.h"
 #include "utils/datum.h"
@@ -385,12 +386,80 @@ lsm_scan_getnextslot(TableScanDesc descriptor, ScanDirection direction,
 	}
 }
 
+static uint32
+lsm_prepare_version(Relation rel, HeapTuple tuple, TransactionId xid,
+					CommandId cid, uint64 root, uint32 spec_token, char *bytes)
+{
+	Size		root_size = root == 0 ? 0 : sizeof(root);
+	LsmTupleRecord record;
+
+	if (HeapTupleHasExternal(tuple))
+		lsm_unsupported("External TOAST values");
+	if (tuple->t_len > LSM_MAX_TUPLE_BYTES - root_size)
+		ereport(ERROR,
+				(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+				 errmsg("tuple is too large for LSM storage"),
+				 errdetail("The maximum serialized tuple size is %zu bytes.",
+						   (Size) LSM_MAX_TUPLE_BYTES - root_size)));
+
+	tuple->t_tableOid = RelationGetRelid(rel);
+	if (spec_token != 0)
+		HeapTupleHeaderSetSpeculativeToken(tuple->t_data, spec_token);
+	tuple->t_data->t_infomask &= ~HEAP_XACT_MASK;
+	tuple->t_data->t_infomask |= HEAP_XMAX_INVALID;
+	tuple->t_data->t_infomask2 &= ~HEAP2_XACT_MASK;
+	HeapTupleHeaderSetXmin(tuple->t_data, xid);
+	HeapTupleHeaderSetXmax(tuple->t_data, InvalidTransactionId);
+	HeapTupleHeaderSetCmin(tuple->t_data, cid);
+	record.version = root == 0 ? LSM_TUPLE_VERSION : LSM_SUCCESSOR_TUPLE_VERSION;
+	record.xmin = xid;
+	record.cid = cid;
+	record.length = tuple->t_len;
+	memcpy(bytes, &record, sizeof(record));
+	memcpy(bytes + sizeof(record), tuple->t_data, record.length);
+	if (root_size)
+		memcpy(bytes + sizeof(record) + record.length, &root, root_size);
+	return sizeof(record) + record.length + root_size;
+}
+
+static void
+lsm_bind_writer_tid(void *data, uint64 key)
+{
+	ItemPointerData tid;
+
+	lsm_set_tid(&tid, key);
+	memcpy((char *) data + sizeof(LsmTupleRecord) + offsetof(HeapTupleHeaderData, t_ctid),
+		   &tid, sizeof(tid));
+}
+
+static bool
+lsm_insert_writer_lane(Relation rel, TupleTableSlot *slot, TransactionId xid,
+					   CommandId cid)
+{
+	bool		free_tuple;
+	HeapTuple	tuple = ExecFetchSlotHeapTuple(slot, true, &free_tuple);
+	char		bytes[LSM_RUN_BLOCK_BYTES];
+	uint32		len = lsm_prepare_version(rel, tuple, xid, cid, 0, 0, bytes);
+	uint64		key;
+	bool		inserted = LsmStageInsertLane(rel, bytes, len, &key, lsm_bind_writer_tid);
+
+	if (inserted)
+	{
+		lsm_set_tid(&tuple->t_self, key);
+		tuple->t_data->t_ctid = tuple->t_self;
+		slot->tts_tid = tuple->t_self;
+		slot->tts_tableOid = RelationGetRelid(rel);
+	}
+	if (free_tuple)
+		heap_freetuple(tuple);
+	return inserted;
+}
+
 static void
 lsm_insert_versions(Relation rel, TupleTableSlot **slots, int nslots,
 					CommandId cid, int options, uint64 root, uint32 spec_token)
 {
 	TransactionId xid;
-	Size root_size = root == 0 ? 0 : sizeof(root);
 	int			i = 0;
 
 	lsm_check_isolation();
@@ -402,6 +471,17 @@ lsm_insert_versions(Relation rel, TupleTableSlot **slots, int nslots,
 				 errmsg("LSM insertion requires wal_level = replica")));
 
 	xid = GetCurrentTransactionId();
+	if (lsm_writer_lanes && lsm_async_runs && lsm_stage_batching &&
+		nslots == 1 && root == 0 && spec_token == 0 &&
+		replorigin_session_origin == InvalidRepOriginId &&
+		lsm_insert_writer_lane(rel, slots[0], xid, cid))
+	{
+		if (lsm_pending_worker)
+			LsmStageLaunchPendingWorker();
+		CHECK_FOR_INTERRUPTS();
+		pgstat_count_heap_insert(rel, 1);
+		return;
+	}
 	while (i < nslots)
 	{
 		LsmStage   *stage = LsmStageAcquire(rel, true);
@@ -411,43 +491,17 @@ lsm_insert_versions(Relation rel, TupleTableSlot **slots, int nslots,
 		for (int start = i; i < nslots; i++)
 		{
 			TupleTableSlot *slot = slots[i];
-			LsmTupleRecord record;
+			uint32		len;
 			LsmMemTableInsertResult result;
 			HeapTuple	tuple;
 			bool		free_tuple;
 			char		bytes[LSM_RUN_BLOCK_BYTES];
 
 			tuple = ExecFetchSlotHeapTuple(slot, true, &free_tuple);
-			if (HeapTupleHasExternal(tuple))
-				lsm_unsupported("External TOAST values");
-			if (tuple->t_len > LSM_MAX_TUPLE_BYTES - root_size)
-				ereport(ERROR,
-						(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
-						 errmsg("tuple is too large for LSM storage"),
-						 errdetail("The maximum serialized tuple size is %zu bytes.",
-								   (Size) LSM_MAX_TUPLE_BYTES - root_size)));
-
-			tuple->t_tableOid = RelationGetRelid(rel);
 			lsm_set_tid(&tuple->t_self, key + 1);
 			tuple->t_data->t_ctid = tuple->t_self;
-			if (spec_token != 0)
-				HeapTupleHeaderSetSpeculativeToken(tuple->t_data, spec_token);
-			tuple->t_data->t_infomask &= ~HEAP_XACT_MASK;
-			tuple->t_data->t_infomask |= HEAP_XMAX_INVALID;
-			tuple->t_data->t_infomask2 &= ~HEAP2_XACT_MASK;
-			HeapTupleHeaderSetXmin(tuple->t_data, xid);
-			HeapTupleHeaderSetXmax(tuple->t_data, InvalidTransactionId);
-			HeapTupleHeaderSetCmin(tuple->t_data, cid);
-			record.version = root == 0 ? LSM_TUPLE_VERSION : LSM_SUCCESSOR_TUPLE_VERSION;
-			record.xmin = xid;
-			record.cid = cid;
-			record.length = tuple->t_len;
-			memcpy(bytes, &record, sizeof(record));
-			memcpy(bytes + sizeof(record), tuple->t_data, record.length);
-			if (root_size)
-				memcpy(bytes + sizeof(record) + record.length, &root, root_size);
-			result = LsmStageInsert(stage, key + 1, bytes,
-									sizeof(record) + record.length + root_size);
+			len = lsm_prepare_version(rel, tuple, xid, cid, root, spec_token, bytes);
+			result = LsmStageInsert(stage, key + 1, bytes, len);
 			if (result == LSM_MEMTABLE_INSERTED)
 			{
 				key++;

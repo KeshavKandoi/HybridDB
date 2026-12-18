@@ -1844,3 +1844,146 @@ rechecks, and compaction. Both checksum-failure cases were rejected
 independently by the locked block reader. Crash recovery and the
 pending-index fixture passed. Raw files and summaries are in
 `results/lsm-bitmap-block/`.
+
+### Concurrent writer preparation and ordered publication
+
+Independent physical append lanes are incompatible with the current
+lookup and allocation rules. `LsmRunLastKey` derives the allocation
+high-water mark from the last physical run. `LsmRunFind` bisects the
+physical suffix by monotonically increasing key fences, and compaction
+uses that order for bounded catch-up. Assigning keys under unrelated
+locks or publishing reserved ranges out of physical order would break
+those rules. A format that allowed independent publication would need
+durable key-range reservation and a recovered directory whose key order
+is independent of physical block order. The current work keeps the
+existing file and WAL formats.
+
+The optional `lsm.writer_lanes` path reserves bounded slots for plain
+one-row inserts when asynchronous staging and stage batching are active.
+Writers serialize their records before acquiring the MemTable lock.
+One publisher assigns final logical TIDs and groups ready rows for the
+same locator into the existing ordered append. The owning executors
+continue into native index insertion only after publication succeeds.
+Speculative insertions, successor versions, multi-insert batches, and
+overflow use the existing path.
+
+Each row retains its owner's XID. A publisher can include only XIDs no
+newer than its own, because recovery advances the next XID using the
+Generic WAL record header. Each owner inherits the publication LSN
+before returning to SQL so synchronous commit still flushes the required
+WAL even on a table without indexes. A canceled owner releases or
+abandons its lane according to whether publication has started. A
+publisher error fails the whole claimed group instead of retrying a
+possibly WAL-logged insert. Index references, mutations, materialization
+and compaction continue using the existing ordered-generation rules.
+
+The assertion fixture forced a grouped publication on a table without
+indexes and exercised cancellation, an error after row WAL, and an
+owner commitment after the publisher rolled back. The after-WAL error
+first exposed an interrupt-count assertion during manual LWLock
+release. The error path now marks the group failed and lets PostgreSQL
+release the lock during transaction abort. The corrected fixture and
+concurrent CRUD, savepoint, uniqueness, native and buffered index,
+Bloom, stable-TID, compaction, and crash checks passed.
+
+The eight-second million-row screen ran each case on the same Docker
+limits and durable settings. All 24 measurements passed their timing
+checks with zero failed transactions. The values show TPS before →
+with lanes enabled.
+
+| Clients | Singleton inserts | 32-row inserts | Mixed read, update and insert |
+| ---: | ---: | ---: | ---: |
+| 1 | 6,178 → 4,943 | 1,055 → 897 | 4,855 → 4,446 |
+| 4 | 11,463 → 8,391 | 1,404 → 1,517 | 11,928 → 6,319 |
+| 8 | 17,014 → 13,648 | 1,381 → 1,532 | 18,889 → 11,335 |
+| 16 | 23,502 → 21,969 | 1,394 → 1,238 | 20,040 → 17,645 |
+
+At eight clients, bulk WAL per transaction fell from 24,975 to
+24,403 bytes. Bulk P99 rose from 8.77 to 13.46 ms. The small WAL
+savings and higher tail latency do not establish a general publication
+throughput improvement. The ready lanes can prepare independently,
+but the current prototype still serializes physical publication and
+contributors still join the same lock queue before receiving completion.
+
+A reversed, same-binary eight-client screen confirmed the weakness.
+With lanes off and on, singleton TPS was 16,402 / 15,651, bulk TPS was
+1,387 / 1,440, and mixed TPS was 18,894 / 14,908. Bulk P99 was
+9.27 / 19.00 ms. This failed the longer-trial gate. The first prototype
+is saved with its test and source under `results/lsm-writer-lanes/`.
+
+The follow-up coordinator separates the compact lane descriptors from
+their payloads and elects an eligible publisher among ready waiters.
+Contributors wait on a shard-local condition variable for publication
+completion. Only the elected publisher enters the ordered MemTable
+lock queue. Election favors the newest ready XID for the same locator,
+preserving the WAL high-water rule. An uncontended insert can publish
+directly without reserving a lane. Cancellation relinquishes a reserved
+leadership slot and wakes the remaining writers. Physical allocation,
+run ordering, WAL durability and owner-specific transaction visibility
+retain the earlier group contracts.
+
+The coordinator passed both optimized and assertion-enabled targeted
+fixtures. The strengthened assertion fixture exercised publication
+handoff, cancellation during publication, publisher errors after WAL,
+rollback of the publisher with a surviving committed owner, cancellation
+before the elected publisher acquires the physical lock, and re-election.
+It also checked concurrent CRUD, savepoints, rollback, uniqueness,
+ordered buffered-index retrieval, shared Bloom coverage, stable TIDs,
+compaction and immediate-restart recovery.
+
+The second eight-second screen reversed the order of the variants.
+All 24 million-row trials passed the duration checks and reported zero
+failed transactions. TPS values are baseline to coordinator.
+
+| Clients | Singleton inserts | 32-row inserts | Mixed read, update and insert |
+| ---: | ---: | ---: | ---: |
+| 1 | 6,246 → 6,084 | 1,001 → 1,131 | 4,383 → 5,408 |
+| 4 | 8,133 → 11,680 | 1,312 → 1,629 | 9,777 → 12,758 |
+| 8 | 16,545 → 16,556 | 1,383 → 1,887 | 19,346 → 19,682 |
+| 16 | 23,452 → 19,570 | 1,347 → 2,205 | 21,553 → 20,812 |
+
+The bulk results at eight and sixteen clients warranted longer trials.
+The singleton and mixed results motivate keeping the experimental setting
+opt-in. The one-client bulk case does not exercise sustained writer
+cooperation and the short four-client comparisons require further
+measurements before making general throughput claims.
+
+Three matched 30-second bulk trials at each concurrency used a fresh
+million-row database for each variant, seeds 432–434, alternating order,
+identical four-CPU/4 GiB limits, checksums, synchronous commit, fsync and
+full-page writes. All 12 measurements passed elapsed-time validation
+and reported zero failed transactions. Host sleep was prevented by
+`caffeinate -is`. Median results follow.
+
+| Clients | Metric | Baseline | Coordinator | Change |
+| ---: | --- | ---: | ---: | ---: |
+| 8 | TPS | 1,317.61 | 1,855.46 | +40.82% |
+| 8 | P95 (ms) | 8.174 | 5.716 | -30.07% |
+| 8 | P99 (ms) | 11.507 | 8.272 | -28.11% |
+| 8 | WAL bytes/transaction | 24,946 | 22,827 | -8.50% |
+| 16 | TPS | 1,335.78 | 2,283.95 | +70.98% |
+| 16 | P95 (ms) | 16.360 | 13.681 | -16.38% |
+| 16 | P99 (ms) | 20.699 | 18.873 | -8.82% |
+| 16 | WAL bytes/transaction | 24,944 | 22,179 | -11.09% |
+
+Individual paired TPS improvements were 40.82%, 26.63%, and 45.37%
+with eight clients, and 55.21%, 67.77%, and 82.86% with sixteen clients.
+These are foreground transaction measurements with background workers
+running. They establish a repeatable concurrent bulk benefit, while
+maintenance-inclusive throughput and the singleton/mixed short-screen
+tradeoffs remain unqualified for default activation.
+
+Retained locally as an experimental opt-in (`SET lsm.writer_lanes = on`),
+with the default off. Code changes are in `lsm_stage.c`, `lsmam.c`,
+`lsm_stage.h` and `guc_tables.c`; the targeted executable fixture is
+`scripts/test-lsm-writer-lanes`. The existing read improvements remain
+intact. The fixed-size lane pool adds approximately 1 MiB of shared
+memory across the sixteen shards. Existing serialized publication is
+still used because logical key reservation and suffix run fences are
+physically ordered. Independently published runs would require a durable
+reservation highwater and directory coverage independent of physical
+append order. That storage-format redesign is deferred.
+
+Raw measurements, scripts, targeted logs, and the preserved coordinator
+patch are in `results/lsm-writer-coordinator/`. The full regression suite
+and complete benchmark matrix were outside this experiment's scope.

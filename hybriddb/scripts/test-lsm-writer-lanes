@@ -1,0 +1,213 @@
+#!/usr/bin/env bash
+set -euo pipefail
+scratch=$(mktemp -d)
+export PGDATA="$scratch/data" PGHOST="$scratch"
+cleanup() {
+    local status=$?
+    pg_ctl -w -m immediate stop >/dev/null 2>&1 || true
+    if (( status != 0 )); then
+        for log in "$scratch"/*.log; do
+            [ ! -f "$log" ] || tail -30 "$log" >&2
+        done
+    fi
+    rm -rf -- "$scratch"
+}
+trap cleanup EXIT
+initdb --data-checksums --locale=C --auth=trust >/dev/null
+start() {
+    pg_ctl -w -l "$scratch/server.log" \
+        -o "-k $PGHOST -c listen_addresses='' -c autovacuum=off -c lsm.async_runs=on -c lsm.writer_lanes=on -c lsm.buffered_btree=on -c lsm.shared_bloom=on" start >/dev/null
+}
+sql() {
+    psql -XqAt -v ON_ERROR_STOP=1 -d postgres "$@"
+}
+wait_point() {
+    local app=$1 point=$2
+    for attempt in {1..240}; do
+        if [ "$(sql -c "SELECT EXISTS(SELECT FROM pg_stat_activity WHERE application_name='$app' AND wait_event='$point')")" = t ]; then
+            return
+        fi
+        sleep .025
+    done
+    printf 'Timed out waiting for %s at %s\n' "$app" "$point" >&2
+    return 1
+}
+
+start_blocker() {
+    PGAPPNAME=lane_blocker sql -c 'SELECT injection_points_set_local()' \
+        -c "SELECT injection_points_attach('lsm-stage-frozen', 'wait')" \
+        -c 'BEGIN; INSERT INTO lane_wal VALUES (-1); ROLLBACK' >"$scratch/blocker.log" 2>&1 &
+    blocker=$!
+    wait_point lane_blocker lsm-stage-frozen
+}
+release_blocker() {
+    sql -c "SELECT injection_points_wakeup('lsm-stage-frozen')" >/dev/null
+    wait "$blocker"
+}
+
+start
+if [ "$(sql -c "SELECT count(*) FROM pg_available_extensions WHERE name='injection_points'")" = 1 ]; then
+    sql -c 'CREATE EXTENSION injection_points' \
+        -c 'CREATE TABLE lane_wal (id integer) USING lsm' \
+        -c "SELECT injection_points_attach('lsm-writer-group-before-publish', 'wait')"
+
+    start_blocker
+    PGAPPNAME=lane_older sql -c 'SELECT injection_points_set_local()' \
+        -c "SELECT injection_points_attach('lsm-writer-lane-ready', 'wait')" \
+        -c 'INSERT INTO lane_wal VALUES (1)' >"$scratch/older.log" 2>&1 &
+    older=$!
+    wait_point lane_older lsm-writer-lane-ready
+    PGAPPNAME=lane_publisher sql -c 'INSERT INTO lane_wal VALUES (2)' >"$scratch/publisher.log" 2>&1 &
+    publisher=$!
+    release_blocker
+    wait_point lane_publisher lsm-writer-group-before-publish
+    sql -c "SELECT injection_points_wakeup('lsm-writer-group-before-publish')" >/dev/null
+    wait "$publisher"
+    test "$(sql -c 'SELECT id FROM lane_wal')" = 2
+    sql -c "SELECT injection_points_wakeup('lsm-writer-lane-ready')" >/dev/null
+    wait "$older"
+    pg_ctl -w -m immediate stop >/dev/null
+    start
+    test "$(sql -c 'SELECT array_agg(id ORDER BY id) FROM lane_wal')" = '{1,2}'
+
+    sql -c "SELECT injection_points_attach('lsm-writer-group-before-publish', 'wait')"
+    start_blocker
+    PGAPPNAME=lane_cancel sql -c 'SELECT injection_points_set_local()' \
+        -c "SELECT injection_points_attach('lsm-writer-lane-ready', 'wait')" \
+        -c 'INSERT INTO lane_wal VALUES (3)' >"$scratch/cancel.log" 2>&1 &
+    older=$!
+    wait_point lane_cancel lsm-writer-lane-ready
+    PGAPPNAME=lane_publisher sql -c 'INSERT INTO lane_wal VALUES (4)' >"$scratch/publisher-cancel.log" 2>&1 &
+    publisher=$!
+    release_blocker
+    wait_point lane_publisher lsm-writer-group-before-publish
+    sql -c "SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE application_name='lane_cancel'" >/dev/null
+    if wait "$older"; then exit 1; fi
+    grep -q 'canceling statement' "$scratch/cancel.log"
+    sql -c "SELECT injection_points_wakeup('lsm-writer-group-before-publish')" >/dev/null
+    wait "$publisher"
+    test "$(sql -c 'SELECT array_agg(id ORDER BY id) FROM lane_wal')" = '{1,2,4}'
+
+    start_blocker
+    PGAPPNAME=lane_failed_peer sql -c 'SELECT injection_points_set_local()' \
+        -c "SELECT injection_points_attach('lsm-writer-lane-ready', 'wait')" \
+        -c 'INSERT INTO lane_wal VALUES (5)' >"$scratch/failed-peer.log" 2>&1 &
+    older=$!
+    wait_point lane_failed_peer lsm-writer-lane-ready
+    PGAPPNAME=lane_publisher sql -c 'INSERT INTO lane_wal VALUES (6)' >"$scratch/failed-publisher.log" 2>&1 &
+    publisher=$!
+    release_blocker
+    wait_point lane_publisher lsm-writer-group-before-publish
+    sql -c "SELECT injection_points_attach('lsm-staged-after-wal', 'error')"
+    sql -c "SELECT injection_points_wakeup('lsm-writer-group-before-publish')" >/dev/null
+    if wait "$publisher"; then exit 1; fi
+    grep -q 'error triggered for injection point lsm-staged-after-wal' "$scratch/failed-publisher.log"
+    sql -c "SELECT injection_points_wakeup('lsm-writer-lane-ready')" >/dev/null
+    if wait "$older"; then exit 1; fi
+    grep -q 'writer group publication failed' "$scratch/failed-peer.log"
+    sql -c "SELECT injection_points_detach('lsm-staged-after-wal')"
+    test "$(sql -c 'SELECT array_agg(id ORDER BY id) FROM lane_wal')" = '{1,2,4}'
+
+    start_blocker
+    PGAPPNAME=lane_surviving_owner sql -c 'SELECT injection_points_set_local()' \
+        -c "SELECT injection_points_attach('lsm-writer-lane-ready', 'wait')" \
+        -c 'INSERT INTO lane_wal VALUES (7)' >"$scratch/surviving-owner.log" 2>&1 &
+    older=$!
+    wait_point lane_surviving_owner lsm-writer-lane-ready
+    PGAPPNAME=lane_publisher sql -c 'BEGIN; INSERT INTO lane_wal VALUES (8); ROLLBACK' \
+        >"$scratch/aborted-publisher.log" 2>&1 &
+    publisher=$!
+    release_blocker
+    wait_point lane_publisher lsm-writer-group-before-publish
+    sql -c "SELECT injection_points_wakeup('lsm-writer-group-before-publish')" >/dev/null
+    wait "$publisher"
+    sql -c "SELECT injection_points_wakeup('lsm-writer-lane-ready')" >/dev/null
+    wait "$older"
+    pg_ctl -w -m immediate stop >/dev/null
+    start
+    test "$(sql -c 'SELECT array_agg(id ORDER BY id) FROM lane_wal')" = '{1,2,4,7}'
+
+    start_blocker
+    PGAPPNAME=lane_re_elect sql -c 'SELECT injection_points_set_local()' \
+        -c "SELECT injection_points_attach('lsm-writer-lane-ready', 'wait')" \
+        -c 'INSERT INTO lane_wal VALUES (9)' >"$scratch/re-elect.log" 2>&1 &
+    older=$!
+    wait_point lane_re_elect lsm-writer-lane-ready
+    PGAPPNAME=lane_leader_cancel sql -c 'SELECT injection_points_set_local()' \
+        -c "SELECT injection_points_attach('lsm-writer-leader-elected', 'wait')" \
+        -c 'INSERT INTO lane_wal VALUES (10)' >"$scratch/canceled-leader.log" 2>&1 &
+    publisher=$!
+    wait_point lane_leader_cancel lsm-writer-leader-elected
+    sql -c "SELECT injection_points_wakeup('lsm-writer-lane-ready')" >/dev/null
+    sql -c "SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE application_name='lane_leader_cancel'" >/dev/null
+    if wait "$publisher"; then exit 1; fi
+    grep -q 'canceling statement' "$scratch/canceled-leader.log"
+    release_blocker
+    wait "$older"
+    test "$(sql -c 'SELECT array_agg(id ORDER BY id) FROM lane_wal')" = '{1,2,4,7,9}'
+    echo 'Writer group WAL handoff, cancellation, publication failure, publisher rollback and re-election passed'
+fi
+
+sql <<'SQL'
+CREATE TABLE lane_rows (id int PRIMARY KEY, email text UNIQUE, bucket int, n int) USING lsm;
+CREATE INDEX lane_bucket ON lane_rows(bucket);
+INSERT INTO lane_rows SELECT i, i || '@test', i % 10, 0 FROM generate_series(1,400) AS s(i);
+BEGIN READ ONLY;
+SELECT lsm_bloom_prepare('lane_rows_pkey', 4096, 3);
+COMMIT;
+SQL
+pids=()
+for writer in {0..7}; do
+    outcome=ROLLBACK
+    if (( writer % 2 == 0 )); then outcome=COMMIT; fi
+    sql >"$scratch/writer-$writer.log" 2>&1 <<SQL &
+BEGIN;
+INSERT INTO lane_rows SELECT i, i || '@test', i % 10, $writer
+FROM generate_series($((1000 + writer * 100)), $((1063 + writer * 100))) AS s(i);
+UPDATE lane_rows SET n = 10 WHERE id = $((1 + writer));
+SAVEPOINT discard;
+INSERT INTO lane_rows VALUES($((5000 + writer)), 'discard-$writer@test', 4, 0);
+ROLLBACK TO discard;
+$outcome;
+SQL
+    pids+=("$!")
+done
+for pid in "${pids[@]}"; do wait "$pid"; done
+test "$(sql -c 'SELECT count(*),count(DISTINCT ctid),count(*) FILTER (WHERE n=10) FROM lane_rows')" = '656|656|4'
+test "$(sql -c 'SELECT count(*) FROM lane_rows WHERE id >= 5000')" = 0
+if sql -c "INSERT INTO lane_rows VALUES (1000,'duplicate@test',4,0)" >"$scratch/unique.log" 2>&1; then exit 1; fi
+grep -q 'duplicate key' "$scratch/unique.log"
+
+PGOPTIONS='-c enable_seqscan=off -c enable_bitmapscan=off' sql <<'SQL'
+DO $$
+DECLARE
+    writer integer;
+    id_exists boolean;
+BEGIN
+    FOR writer IN 0..7 LOOP
+        SELECT EXISTS(SELECT FROM lane_rows WHERE id = 1000 + writer * 100) INTO id_exists;
+        IF id_exists IS DISTINCT FROM (writer % 2 = 0) THEN
+            RAISE EXCEPTION 'incorrect indexed visibility for writer %', writer;
+        END IF;
+    END LOOP;
+END
+$$;
+SQL
+sql -c "INSERT INTO lane_rows VALUES (9000,'published@test',4,0)"
+PGOPTIONS='-c enable_seqscan=off -c enable_bitmapscan=off' sql \
+    -c 'SELECT id FROM lane_rows WHERE id=9000' | grep -Fxq 9000
+test -z "$(PGOPTIONS='-c enable_seqscan=off -c enable_bitmapscan=off' sql -c 'SELECT id FROM lane_rows WHERE id=9999')"
+
+query='SELECT id,ctid,email,bucket,n FROM lane_rows WHERE bucket BETWEEN 1 AND 2 ORDER BY bucket,id'
+PGOPTIONS='-c enable_seqscan=off -c enable_bitmapscan=off' sql -c "EXPLAIN (COSTS OFF) $query" >"$scratch/indexed.plan"
+grep -q 'Index Scan using lane_bucket' "$scratch/indexed.plan"
+PGOPTIONS='-c enable_indexscan=off -c enable_bitmapscan=off' sql -c "$query" >"$scratch/reference"
+PGOPTIONS='-c enable_seqscan=off -c enable_bitmapscan=off' sql -c "$query" >"$scratch/indexed"
+diff -q "$scratch/reference" "$scratch/indexed"
+test "$(sql -c "SELECT lsm_compact('lane_rows')")" = 1
+pg_ctl -w -m immediate stop >/dev/null
+start
+PGOPTIONS='-c enable_seqscan=off -c enable_bitmapscan=off' sql -c "$query" >"$scratch/recovered"
+diff -q "$scratch/reference" "$scratch/recovered"
+test "$(sql -c 'SELECT count(*),count(DISTINCT ctid) FROM lane_rows')" = '657|657'
+echo 'Writer lane CRUD, savepoints, rollback, uniqueness, buffered index scans, Bloom, stable TIDs, compaction and crash recovery passed'

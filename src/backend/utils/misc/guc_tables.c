@@ -825,6 +825,17 @@ struct config_bool ConfigureNamesBool[] =
 	},
 
 	{
+		{"lsm.writer_lanes", PGC_USERSET, DEVELOPER_OPTIONS,
+			gettext_noop("Groups concurrent LSM inserts for ordered WAL publication."),
+			NULL,
+			GUC_NOT_IN_SAMPLE
+		},
+		&lsm_writer_lanes,
+		false,
+		NULL, NULL, NULL
+	},
+
+	{
 		{"lsm.stage_batching", PGC_SUSET, DEVELOPER_OPTIONS,
 			gettext_noop("Coalesces asynchronously staged LSM records across transactions."),
 			NULL,

@@ -17,10 +17,13 @@ typedef struct LsmStage LsmStage;
 extern LsmStage *LsmStageAcquire(Relation rel, bool append_only);
 extern LsmMemTableInsertResult LsmStageInsert(LsmStage *stage, uint64 key,
 											 const void *data, uint32 len);
+extern bool LsmStageInsertLane(Relation rel, void *data, uint32 len,
+							   uint64 *key, void (*bind_key) (void *, uint64));
 extern PGDLLIMPORT bool lsm_compact_inserts;
 extern PGDLLIMPORT bool lsm_pending_runs;
 extern PGDLLIMPORT bool lsm_async_runs;
 extern PGDLLIMPORT bool lsm_stage_batching;
+extern PGDLLIMPORT bool lsm_writer_lanes;
 extern PGDLLIMPORT bool lsm_adaptive_writes;
 extern PGDLLIMPORT int lsm_stage_flush_delay;
 extern PGDLLIMPORT bool lsm_pending_worker;

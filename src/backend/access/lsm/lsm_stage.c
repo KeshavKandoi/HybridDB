@@ -27,6 +27,7 @@
 #include "storage/latch.h"
 #include "storage/lmgr.h"
 #include "storage/procsignal.h"
+#include "storage/procnumber.h"
 #include "tcop/tcopprot.h"
 #include "access/lsm_run.h"
 #include "access/lsm_stage.h"
@@ -34,7 +35,9 @@
 #include "miscadmin.h"
 #include "storage/bufmgr.h"
 #include "storage/dsm_registry.h"
+#include "storage/condition_variable.h"
 #include "storage/lwlock.h"
+#include "storage/spin.h"
 #include "utils/guc.h"
 #include "utils/injection_point.h"
 #include "utils/rel.h"
@@ -44,11 +47,15 @@
 
 #define LSM_STAGE_SHARDS 16
 #define LSM_STAGE_KB 256
+#define LSM_WRITER_LANES 16
+#define LSM_WRITER_BATCH_BYTES (LSM_RUN_BLOCK_BYTES / 2 - 1)
+#define LSM_WRITER_RECORD_OVERHEAD (sizeof(uint64) + sizeof(uint32))
 
 bool		lsm_compact_inserts = false;
 bool		lsm_pending_runs = false;
 bool		lsm_async_runs = false;
 bool		lsm_stage_batching = true;
+bool		lsm_writer_lanes = false;
 bool		lsm_adaptive_writes = false;
 int			lsm_stage_flush_delay = 100;
 bool		lsm_pending_worker = false;
@@ -96,10 +103,37 @@ typedef struct LsmIndexPolicy
 	uint64		entry_us;
 } LsmIndexPolicy;
 
+typedef enum LsmWriterState
+{
+	LSM_WRITER_FREE,
+	LSM_WRITER_PREPARING,
+	LSM_WRITER_READY,
+	LSM_WRITER_PUBLISHING,
+	LSM_WRITER_DONE,
+	LSM_WRITER_FAILED
+} LsmWriterState;
+
+typedef struct LsmWriterLane
+{
+	LsmWriterState state;
+	bool		abandoned;
+	bool		waiting;
+	RelFileLocator locator;
+	TransactionId xid;
+	uint32		len;
+	uint64		key;
+	XLogRecPtr	lsn;
+} LsmWriterLane;
+
 struct LsmStage
 {
 	LWLockPadded mutex;
 	LWLockPadded publication;
+	slock_t		writers_lock;
+	ConditionVariable writers_cv;
+	int			publisher;
+	LsmWriterLane writers[LSM_WRITER_LANES];
+	char		writer_bytes[LSM_WRITER_LANES][LSM_WRITER_BATCH_BYTES];
 	int			published;
 	LsmWritePolicy policy;
 	LsmIndexPolicy index_policy;
@@ -118,6 +152,9 @@ lsm_stage_init(void *ptr)
 	{
 		LWLockInitialize(&pool[i].mutex.lock, tranche);
 		LWLockInitialize(&pool[i].publication.lock, tranche);
+		SpinLockInit(&pool[i].writers_lock);
+		ConditionVariableInit(&pool[i].writers_cv);
+		pool[i].publisher = -1;
 	}
 }
 
@@ -867,12 +904,23 @@ LsmStageCompactionMutations(Relation rel, uint64 since, uint64 *keys)
 	return count;
 }
 
+static void
+lsm_stage_begin(LsmStage *stage, Relation rel, uint32 seed)
+{
+	LsmStageGeneration *active = lsm_stage_active(stage);
+
+	active->locator = rel->rd_locator;
+	active->relid = RelationGetRelid(rel);
+	active->state = LSM_STAGE_ACTIVE;
+	active->bytes = 0;
+	LsmMemTableInit(active->arena, Min(work_mem, LSM_STAGE_KB) * 1024, seed);
+}
+
 LsmStage *
 LsmStageAcquire(Relation rel, bool append_only)
 {
 	uint32		seed;
 	LsmStage   *stage = lsm_stage_for_locator(rel->rd_locator, &seed);
-	LsmStageGeneration *active;
 
 	LWLockAcquire(&stage->mutex.lock, LW_EXCLUSIVE);
 	if (!append_only)
@@ -881,14 +929,7 @@ LsmStageAcquire(Relation rel, bool append_only)
 		stage->generations[stage->published].state = LSM_STAGE_EMPTY;
 		LWLockRelease(&stage->publication.lock);
 	}
-
-	/* An aborted writer may have left an unpublished generation behind. */
-	active = lsm_stage_active(stage);
-	active->locator = rel->rd_locator;
-	active->relid = RelationGetRelid(rel);
-	active->state = LSM_STAGE_ACTIVE;
-	active->bytes = 0;
-	LsmMemTableInit(active->arena, Min(work_mem, LSM_STAGE_KB) * 1024, seed);
+	lsm_stage_begin(stage, rel, seed);
 	return stage;
 }
 
@@ -1127,6 +1168,260 @@ LsmStagePublish(LsmStage *stage, Relation rel, const LsmRun *tail)
 		stage->published = 1 - stage->published;
 		LWLockRelease(&stage->publication.lock);
 	}
+}
+
+static bool
+lsm_wait_for_writer(LsmStage *stage, int slot)
+{
+	LsmWriterLane *own = &stage->writers[slot];
+	bool		lead = false;
+
+	ConditionVariablePrepareToSleep(&stage->writers_cv);
+	PG_TRY();
+	{
+		for (;;)
+		{
+			bool		notify = false;
+			bool		ready;
+			bool		finished;
+
+			SpinLockAcquire(&stage->writers_lock);
+			ready = own->state == LSM_WRITER_READY;
+			finished = own->state == LSM_WRITER_DONE || own->state == LSM_WRITER_FAILED;
+			if (ready)
+			{
+				own->waiting = true;
+				if (stage->publisher < 0)
+				{
+					int newest = slot;
+
+					for (int i = 0; i < LSM_WRITER_LANES; i++)
+					{
+						const LsmWriterLane *peer = &stage->writers[i];
+
+						if (peer->state == LSM_WRITER_READY && peer->waiting &&
+							RelFileLocatorEquals(peer->locator, own->locator) &&
+							TransactionIdFollows(peer->xid, stage->writers[newest].xid))
+							newest = i;
+					}
+					stage->publisher = newest;
+					notify = newest != slot;
+				}
+				lead = stage->publisher == slot;
+			}
+			SpinLockRelease(&stage->writers_lock);
+
+			if (notify)
+				ConditionVariableBroadcast(&stage->writers_cv);
+			if (lead || finished)
+				break;
+			ConditionVariableSleep(&stage->writers_cv, PG_WAIT_EXTENSION);
+		}
+	}
+	PG_FINALLY();
+	{
+		ConditionVariableCancelSleep();
+	}
+	PG_END_TRY();
+	return lead;
+}
+
+static bool
+lsm_publish_uncontended(LsmStage *stage, Relation rel, uint32 seed,
+						void *data, uint32 len, uint64 *key,
+						void (*bind_key) (void *, uint64))
+{
+	bool		alone = true;
+	LsmRun		tail;
+
+	if (!LWLockConditionalAcquire(&stage->mutex.lock, LW_EXCLUSIVE))
+		return false;
+
+	SpinLockAcquire(&stage->writers_lock);
+	if (stage->publisher >= 0)
+		alone = false;
+	else
+		for (int i = 0; i < LSM_WRITER_LANES; i++)
+			if (stage->writers[i].state == LSM_WRITER_READY)
+			{
+				alone = false;
+				break;
+			}
+	SpinLockRelease(&stage->writers_lock);
+
+	if (!alone)
+	{
+		LsmStageRelease(stage);
+		return false;
+	}
+
+	*key = LsmRunLastKey(rel, &tail) + 1;
+	lsm_stage_begin(stage, rel, seed);
+	bind_key(data, *key);
+	if (LsmStageInsert(stage, *key, data, len) != LSM_MEMTABLE_INSERTED)
+		elog(ERROR, "could not stage an LSM writer record");
+	LsmStagePublish(stage, rel, &tail);
+	LsmStageRelease(stage);
+	return true;
+}
+
+static void
+lsm_publish_lanes(LsmStage *stage, Relation rel, uint32 seed, LsmWriterLane *own,
+				   void (*bind_key) (void *, uint64))
+{
+	LsmWriterLane *batch[LSM_WRITER_LANES];
+	int			count = 0;
+
+	LWLockAcquire(&stage->mutex.lock, LW_EXCLUSIVE);
+	SpinLockAcquire(&stage->writers_lock);
+	Assert(stage->publisher == own - stage->writers);
+	if (own->state == LSM_WRITER_READY)
+	{
+		uint32		bytes = own->len + LSM_WRITER_RECORD_OVERHEAD;
+
+		own->state = LSM_WRITER_PUBLISHING;
+		batch[count++] = own;
+		for (int i = 0; i < LSM_WRITER_LANES; i++)
+		{
+			LsmWriterLane *peer = &stage->writers[i];
+
+			if (peer->state != LSM_WRITER_READY ||
+				!RelFileLocatorEquals(peer->locator, rel->rd_locator) ||
+				TransactionIdFollows(peer->xid, own->xid) ||
+				bytes + peer->len + LSM_WRITER_RECORD_OVERHEAD > LSM_WRITER_BATCH_BYTES)
+				continue;
+			peer->state = LSM_WRITER_PUBLISHING;
+			batch[count++] = peer;
+			bytes += peer->len + LSM_WRITER_RECORD_OVERHEAD;
+		}
+	}
+	SpinLockRelease(&stage->writers_lock);
+
+	Assert(count > 0);
+
+	PG_TRY();
+	{
+		LsmRun		tail;
+		uint64		key = LsmRunLastKey(rel, &tail);
+
+		lsm_stage_begin(stage, rel, seed);
+		if (count > 1)
+			INJECTION_POINT("lsm-writer-group-before-publish");
+		for (int i = 0; i < count; i++)
+		{
+			char *data = stage->writer_bytes[batch[i] - stage->writers];
+
+			batch[i]->key = ++key;
+			bind_key(data, key);
+			if (LsmStageInsert(stage, key, data, batch[i]->len) !=
+				LSM_MEMTABLE_INSERTED)
+				elog(ERROR, "could not stage an LSM writer group");
+		}
+		LsmStagePublish(stage, rel, &tail);
+
+		SpinLockAcquire(&stage->writers_lock);
+		for (int i = 0; i < count; i++)
+		{
+			batch[i]->lsn = XactLastRecEnd;
+			batch[i]->state = batch[i]->abandoned ? LSM_WRITER_FREE : LSM_WRITER_DONE;
+		}
+		stage->publisher = -1;
+		SpinLockRelease(&stage->writers_lock);
+	}
+	PG_CATCH();
+	{
+		SpinLockAcquire(&stage->writers_lock);
+		for (int i = 0; i < count; i++)
+			if (batch[i]->state == LSM_WRITER_PUBLISHING)
+				batch[i]->state = batch[i]->abandoned ? LSM_WRITER_FREE : LSM_WRITER_FAILED;
+		stage->publisher = -1;
+		SpinLockRelease(&stage->writers_lock);
+		ConditionVariableBroadcast(&stage->writers_cv);
+		PG_RE_THROW();
+	}
+	PG_END_TRY();
+	LsmStageRelease(stage);
+	ConditionVariableBroadcast(&stage->writers_cv);
+}
+
+bool
+LsmStageInsertLane(Relation rel, void *data, uint32 len, uint64 *key,
+				   void (*bind_key) (void *, uint64))
+{
+	uint32		seed;
+	LsmStage   *stage;
+	int			slot = -1;
+	LsmWriterLane *lane;
+
+	if (len > LSM_WRITER_BATCH_BYTES - LSM_WRITER_RECORD_OVERHEAD)
+		return false;
+
+	stage = lsm_stage_for_locator(rel->rd_locator, &seed);
+	if (lsm_publish_uncontended(stage, rel, seed, data, len, key, bind_key))
+		return true;
+	SpinLockAcquire(&stage->writers_lock);
+	for (int i = 0; i < LSM_WRITER_LANES; i++)
+	{
+		slot = (MyProcNumber + i) % LSM_WRITER_LANES;
+		if (stage->writers[slot].state == LSM_WRITER_FREE)
+		{
+			stage->writers[slot].state = LSM_WRITER_PREPARING;
+			break;
+		}
+		slot = -1;
+	}
+	SpinLockRelease(&stage->writers_lock);
+	if (slot < 0)
+		return false;
+
+	lane = &stage->writers[slot];
+	PG_TRY();
+	{
+		lane->locator = rel->rd_locator;
+		lane->xid = GetCurrentTransactionId();
+		lane->len = len;
+		lane->abandoned = false;
+		lane->waiting = false;
+		memcpy(stage->writer_bytes[slot], data, len);
+
+		SpinLockAcquire(&stage->writers_lock);
+		lane->state = LSM_WRITER_READY;
+		SpinLockRelease(&stage->writers_lock);
+
+		INJECTION_POINT("lsm-writer-lane-ready");
+		if (lsm_wait_for_writer(stage, slot))
+		{
+			INJECTION_POINT("lsm-writer-leader-elected");
+			lsm_publish_lanes(stage, rel, seed, lane, bind_key);
+		}
+		if (lane->state != LSM_WRITER_DONE)
+			ereport(ERROR,
+					(errcode(ERRCODE_INTERNAL_ERROR),
+					 errmsg("LSM writer group publication failed")));
+		*key = lane->key;
+		XactLastRecEnd = Max(XactLastRecEnd, lane->lsn);
+	}
+	PG_FINALLY();
+	{
+		bool		notify = false;
+
+		SpinLockAcquire(&stage->writers_lock);
+		if (lane->state == LSM_WRITER_PUBLISHING)
+			lane->abandoned = true;
+		else
+			lane->state = LSM_WRITER_FREE;
+		if (stage->publisher == slot)
+		{
+			stage->publisher = -1;
+			notify = true;
+		}
+		SpinLockRelease(&stage->writers_lock);
+		if (notify)
+			ConditionVariableBroadcast(&stage->writers_cv);
+	}
+	PG_END_TRY();
+
+	return true;
 }
 
 void
