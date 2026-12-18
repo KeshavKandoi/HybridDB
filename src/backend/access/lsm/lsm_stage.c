@@ -55,7 +55,7 @@ bool		lsm_compact_inserts = false;
 bool		lsm_pending_runs = false;
 bool		lsm_async_runs = false;
 bool		lsm_stage_batching = true;
-bool		lsm_writer_lanes = false;
+int			lsm_writer_lanes = LSM_WRITER_OFF;
 bool		lsm_adaptive_writes = false;
 int			lsm_stage_flush_delay = 100;
 bool		lsm_pending_worker = false;
@@ -94,6 +94,15 @@ typedef struct LsmWritePolicy
 	int			score;
 	bool		asynchronous;
 } LsmWritePolicy;
+
+typedef struct LsmWriterPolicy
+{
+	RelFileLocator locator;
+	int			score;
+	bool		coordinated;
+} LsmWriterPolicy;
+
+static LsmWriterPolicy writer_policy;
 
 typedef struct LsmIndexPolicy
 {
@@ -917,12 +926,20 @@ lsm_stage_begin(LsmStage *stage, Relation rel, uint32 seed)
 }
 
 LsmStage *
-LsmStageAcquire(Relation rel, bool append_only)
+LsmStageAcquire(Relation rel, bool append_only, uint64 *wait_us)
 {
 	uint32		seed;
 	LsmStage   *stage = lsm_stage_for_locator(rel->rd_locator, &seed);
 
-	LWLockAcquire(&stage->mutex.lock, LW_EXCLUSIVE);
+	if (wait_us)
+	{
+		uint64		started = lsm_stage_time_us();
+		bool		immediate = LWLockAcquire(&stage->mutex.lock, LW_EXCLUSIVE);
+
+		*wait_us = immediate ? 0 : lsm_stage_time_us() - started;
+	}
+	else
+		LWLockAcquire(&stage->mutex.lock, LW_EXCLUSIVE);
 	if (!append_only)
 	{
 		LWLockAcquire(&stage->publication.lock, LW_EXCLUSIVE);
@@ -1168,6 +1185,51 @@ LsmStagePublish(LsmStage *stage, Relation rel, const LsmRun *tail)
 		stage->published = 1 - stage->published;
 		LWLockRelease(&stage->publication.lock);
 	}
+}
+
+bool
+LsmStageChooseWriterLane(Relation rel, uint32 rows, bool *sample)
+{
+	LsmWriterPolicy *policy = &writer_policy;
+
+	if (!RelFileLocatorEquals(policy->locator, rel->rd_locator))
+	{
+		memset(policy, 0, sizeof(*policy));
+		policy->locator = rel->rd_locator;
+	}
+	if (rows % 8 == 2)
+	{
+		*sample = true;
+		return false;
+	}
+	return policy->coordinated;
+}
+
+void
+LsmStageObserveWriter(LsmStage *stage, Relation rel, uint64 wait_us,
+					  uint64 publish_us)
+{
+	LsmWriterPolicy *policy = &writer_policy;
+	int			queued = 0;
+
+	SpinLockAcquire(&stage->writers_lock);
+	for (int i = 0; i < LSM_WRITER_LANES; i++)
+		if (stage->writers[i].state == LSM_WRITER_READY &&
+			RelFileLocatorEquals(stage->writers[i].locator, rel->rd_locator))
+			queued++;
+	SpinLockRelease(&stage->writers_lock);
+
+	if (wait_us >= Max(publish_us / 2, 4) || (queued > 0 && publish_us >= 4))
+		policy->score = Min(policy->score + 2, 4);
+	else
+		policy->score = Max(policy->score - 1, -2);
+	if (policy->score >= 2 && !policy->coordinated)
+	{
+		policy->coordinated = true;
+		INJECTION_POINT("lsm-writer-auto-selected");
+	}
+	else if (policy->score <= 0)
+		policy->coordinated = false;
 }
 
 static bool

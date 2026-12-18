@@ -146,6 +146,44 @@ if [ "$(sql -c "SELECT count(*) FROM pg_available_extensions WHERE name='injecti
     wait "$older"
     test "$(sql -c 'SELECT array_agg(id ORDER BY id) FROM lane_wal')" = '{1,2,4,7,9}'
     echo 'Writer group WAL handoff, cancellation, publication failure, publisher rollback and re-election passed'
+
+    sql <<'SQL'
+CREATE FUNCTION lane_gate() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    IF NEW.id = 101 THEN
+        PERFORM pg_advisory_xact_lock(892431);
+    END IF;
+    RETURN NEW;
+END
+$$;
+CREATE TRIGGER lane_gate BEFORE INSERT ON lane_wal FOR EACH ROW EXECUTE FUNCTION lane_gate();
+SQL
+    PGAPPNAME=lane_gate_holder sql -c 'SELECT pg_advisory_lock(892431)' \
+        -c 'SELECT pg_sleep(60)' >"$scratch/gate.log" 2>&1 &
+    gate=$!
+    wait_point lane_gate_holder PgSleep
+    PGAPPNAME=lane_adaptive sql -c 'SET lsm.adaptive_writes=on; SET lsm.writer_lanes=auto' \
+        -c 'SELECT injection_points_set_local()' \
+        -c "SELECT injection_points_attach('lsm-writer-auto-selected', 'wait')" \
+        -c 'INSERT INTO lane_wal SELECT generate_series(100,103)' >"$scratch/adaptive.log" 2>&1 &
+    adaptive=$!
+    wait_point lane_adaptive advisory
+    start_blocker
+    sql -c "SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE application_name='lane_gate_holder'" >/dev/null
+    if wait "$gate"; then exit 1; fi
+    for attempt in {1..240}; do
+        if [ "$(sql -c "SELECT EXISTS(SELECT FROM pg_stat_activity WHERE application_name='lane_adaptive' AND wait_event_type='LWLock')")" = t ]; then
+            break
+        fi
+        sleep .025
+    done
+    test "$attempt" -lt 240
+    release_blocker
+    wait_point lane_adaptive lsm-writer-auto-selected
+    sql -c "SELECT injection_points_wakeup('lsm-writer-auto-selected')" >/dev/null
+    wait "$adaptive"
+    test "$(sql -c 'SELECT array_agg(id ORDER BY id) FROM lane_wal WHERE id>=100')" = '{100,101,102,103}'
+    echo 'Adaptive writer selection under measured publication contention passed'
 fi
 
 sql <<'SQL'
@@ -160,12 +198,14 @@ pids=()
 for writer in {0..7}; do
     outcome=ROLLBACK
     if (( writer % 2 == 0 )); then outcome=COMMIT; fi
-    sql >"$scratch/writer-$writer.log" 2>&1 <<SQL &
+    PGOPTIONS="-c lsm.adaptive_writes=on -c lsm.writer_lanes=auto" sql >"$scratch/writer-$writer.log" 2>&1 <<SQL &
 BEGIN;
 INSERT INTO lane_rows SELECT i, i || '@test', i % 10, $writer
 FROM generate_series($((1000 + writer * 100)), $((1063 + writer * 100))) AS s(i);
+SET LOCAL lsm.writer_lanes=off;
 UPDATE lane_rows SET n = 10 WHERE id = $((1 + writer));
 SAVEPOINT discard;
+SET LOCAL lsm.writer_lanes=on;
 INSERT INTO lane_rows VALUES($((5000 + writer)), 'discard-$writer@test', 4, 0);
 ROLLBACK TO discard;
 $outcome;

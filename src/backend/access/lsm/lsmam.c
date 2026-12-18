@@ -455,12 +455,38 @@ lsm_insert_writer_lane(Relation rel, TupleTableSlot *slot, TransactionId xid,
 	return inserted;
 }
 
+static inline bool
+lsm_choose_writer_lane(Relation rel, TransactionId xid, CommandId cid,
+					   bool *sample)
+{
+	static TransactionId last_xid;
+	static CommandId last_cid;
+	static RelFileLocator last_locator;
+	static uint32 rows;
+
+	if (lsm_writer_lanes == LSM_WRITER_ON)
+		return true;
+	if (!lsm_adaptive_writes)
+		return false;
+	if (last_xid != xid || last_cid != cid ||
+		!RelFileLocatorEquals(last_locator, rel->rd_locator))
+	{
+		last_xid = xid;
+		last_cid = cid;
+		last_locator = rel->rd_locator;
+		rows = 1;
+		return false;
+	}
+	return LsmStageChooseWriterLane(rel, ++rows, sample);
+}
+
 static void
 lsm_insert_versions(Relation rel, TupleTableSlot **slots, int nslots,
 					CommandId cid, int options, uint64 root, uint32 spec_token)
 {
 	TransactionId xid;
 	int			i = 0;
+	bool		sample_writer = false;
 
 	lsm_check_isolation();
 	if ((options & TABLE_INSERT_FROZEN) != 0)
@@ -471,9 +497,10 @@ lsm_insert_versions(Relation rel, TupleTableSlot **slots, int nslots,
 				 errmsg("LSM insertion requires wal_level = replica")));
 
 	xid = GetCurrentTransactionId();
-	if (lsm_writer_lanes && lsm_async_runs && lsm_stage_batching &&
+	if (lsm_writer_lanes != LSM_WRITER_OFF && lsm_async_runs && lsm_stage_batching &&
 		nslots == 1 && root == 0 && spec_token == 0 &&
 		replorigin_session_origin == InvalidRepOriginId &&
+		lsm_choose_writer_lane(rel, xid, cid, &sample_writer) &&
 		lsm_insert_writer_lane(rel, slots[0], xid, cid))
 	{
 		if (lsm_pending_worker)
@@ -484,9 +511,15 @@ lsm_insert_versions(Relation rel, TupleTableSlot **slots, int nslots,
 	}
 	while (i < nslots)
 	{
-		LsmStage   *stage = LsmStageAcquire(rel, true);
+		LsmStage   *stage;
 		LsmRun		tail;
-		uint64		key = LsmRunLastKey(rel, &tail);
+		uint64		key;
+		instr_time	started;
+		instr_time	finished;
+		uint64		wait_us = 0;
+
+		stage = LsmStageAcquire(rel, true, sample_writer ? &wait_us : NULL);
+		key = LsmRunLastKey(rel, &tail);
 
 		for (int start = i; i < nslots; i++)
 		{
@@ -515,7 +548,15 @@ lsm_insert_versions(Relation rel, TupleTableSlot **slots, int nslots,
 			if (result != LSM_MEMTABLE_INSERTED)
 				elog(ERROR, "could not stage an LSM tuple");
 		}
+		if (sample_writer)
+			INSTR_TIME_SET_CURRENT(started);
 		LsmStagePublish(stage, rel, &tail);
+		if (sample_writer)
+		{
+			INSTR_TIME_SET_CURRENT(finished);
+			INSTR_TIME_SUBTRACT(finished, started);
+			LsmStageObserveWriter(stage, rel, wait_us, INSTR_TIME_GET_MICROSEC(finished));
+		}
 		/*
 		 * Publication copied the run into permanent buffers and inserted
 		 * their WAL images. The staging arena is no longer referenced.
@@ -1198,7 +1239,7 @@ lsm_tuple_complete_speculative(Relation rel,
 	const void *data;
 
 	INJECTION_POINT("lsm-before-speculative-completion");
-	stage = LsmStageAcquire(rel, false);
+	stage = LsmStageAcquire(rel, false, NULL);
 	data = lsm_find_record(rel, &slot->tts_tid, &lookup, &key, &record);
 
 	if (!data || record.version != LSM_TUPLE_VERSION ||
@@ -1395,7 +1436,7 @@ lsm_mark_version(Relation rel, ItemPointer tid, ItemPointer successor,
 				 CommandId cid, bool changed_key, LsmLookup *lookup)
 {
 	TransactionId xid = GetCurrentTransactionId();
-	LsmStage *stage = LsmStageAcquire(rel, false);
+	LsmStage *stage = LsmStageAcquire(rel, false, NULL);
 	LsmTupleRecord record;
 	HeapTupleHeaderData header;
 	uint64 key;

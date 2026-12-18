@@ -14,7 +14,7 @@
 
 typedef struct LsmStage LsmStage;
 
-extern LsmStage *LsmStageAcquire(Relation rel, bool append_only);
+extern LsmStage *LsmStageAcquire(Relation rel, bool append_only, uint64 *wait_us);
 extern LsmMemTableInsertResult LsmStageInsert(LsmStage *stage, uint64 key,
 											 const void *data, uint32 len);
 extern bool LsmStageInsertLane(Relation rel, void *data, uint32 len,
@@ -23,7 +23,16 @@ extern PGDLLIMPORT bool lsm_compact_inserts;
 extern PGDLLIMPORT bool lsm_pending_runs;
 extern PGDLLIMPORT bool lsm_async_runs;
 extern PGDLLIMPORT bool lsm_stage_batching;
-extern PGDLLIMPORT bool lsm_writer_lanes;
+typedef enum LsmWriterMode
+{
+	LSM_WRITER_OFF,
+	LSM_WRITER_ON,
+	LSM_WRITER_AUTO
+} LsmWriterMode;
+extern PGDLLIMPORT int lsm_writer_lanes;
+extern bool LsmStageChooseWriterLane(Relation rel, uint32 rows, bool *sample);
+extern void LsmStageObserveWriter(LsmStage *stage, Relation rel,
+								 uint64 wait_us, uint64 publish_us);
 extern PGDLLIMPORT bool lsm_adaptive_writes;
 extern PGDLLIMPORT int lsm_stage_flush_delay;
 extern PGDLLIMPORT bool lsm_pending_worker;

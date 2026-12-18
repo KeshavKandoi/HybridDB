@@ -123,6 +123,19 @@ extern bool optimize_bounded_sort;
  * NOTE! Option values may not contain double quotes!
  */
 
+static const struct config_enum_entry lsm_writer_mode_options[] = {
+	{"off", LSM_WRITER_OFF, false},
+	{"on", LSM_WRITER_ON, false},
+	{"auto", LSM_WRITER_AUTO, false},
+	{"false", LSM_WRITER_OFF, true},
+	{"true", LSM_WRITER_ON, true},
+	{"no", LSM_WRITER_OFF, true},
+	{"yes", LSM_WRITER_ON, true},
+	{"0", LSM_WRITER_OFF, true},
+	{"1", LSM_WRITER_ON, true},
+	{NULL, 0, false}
+};
+
 static const struct config_enum_entry bytea_output_options[] = {
 	{"escape", BYTEA_OUTPUT_ESCAPE, false},
 	{"hex", BYTEA_OUTPUT_HEX, false},
@@ -820,17 +833,6 @@ struct config_bool ConfigureNamesBool[] =
 			GUC_NOT_IN_SAMPLE
 		},
 		&lsm_adaptive_writes,
-		false,
-		NULL, NULL, NULL
-	},
-
-	{
-		{"lsm.writer_lanes", PGC_USERSET, DEVELOPER_OPTIONS,
-			gettext_noop("Groups concurrent LSM inserts for ordered WAL publication."),
-			NULL,
-			GUC_NOT_IN_SAMPLE
-		},
-		&lsm_writer_lanes,
 		false,
 		NULL, NULL, NULL
 	},
@@ -4896,6 +4898,17 @@ struct config_string ConfigureNamesString[] =
 
 struct config_enum ConfigureNamesEnum[] =
 {
+	{
+		{"lsm.writer_lanes", PGC_USERSET, DEVELOPER_OPTIONS,
+			gettext_noop("Selects ordered WAL publication for concurrent LSM inserts."),
+			NULL,
+			GUC_NOT_IN_SAMPLE
+		},
+		&lsm_writer_lanes,
+		LSM_WRITER_OFF, lsm_writer_mode_options,
+		NULL, NULL, NULL
+	},
+
 	{
 		{"backslash_quote", PGC_USERSET, COMPAT_OPTIONS_PREVIOUS,
 			gettext_noop("Sets whether \"\\'\" is allowed in string literals."),
