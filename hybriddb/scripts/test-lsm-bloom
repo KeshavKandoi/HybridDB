@@ -5,7 +5,12 @@ export PGDATA="$scratch/data" PGHOST="$scratch"
 cleanup() {
     local status=$?
     pg_ctl -w -m immediate stop >/dev/null 2>&1 || true
-    if [ "$status" -ne 0 ]; then tail -60 "$scratch/server.log" >&2 || true; fi
+    if [ "$status" -ne 0 ]; then
+        tail -60 "$scratch/server.log" >&2 || true
+        for output in "$scratch"/mode-* "$scratch/text"; do
+            if [ -f "$output" ]; then cat "$output" >&2; fi
+        done
+    fi
     rm -rf -- "$scratch"
 }
 trap cleanup EXIT
@@ -24,6 +29,7 @@ for mode in 0 1 2; do
     sql -At >"$scratch/mode-$mode" <<SQL
 BEGIN READ ONLY;
 SET LOCAL enable_seqscan = off;
+SET LOCAL enable_bitmapscan = off;
 SELECT lsm_bloom_prepare('group_index', 1000, $mode);
 SELECT 'hits=' || count(*) FROM indexed_rows WHERE grp = 12;
 SELECT 'misses=' || count(*) FROM indexed_rows WHERE grp = -200000;
@@ -46,6 +52,7 @@ CREATE INDEX text_index ON text_rows (name);
 INSERT INTO text_rows VALUES (1, 'Alice'), (2, 'Alice'), (3, 'alice'), (4, NULL);
 BEGIN READ ONLY;
 SET LOCAL enable_seqscan=off;
+SET LOCAL enable_bitmapscan=off;
 SELECT lsm_bloom_prepare('text_index', 4, 2);
 SELECT 'text-hit=' || count(*) FROM text_rows WHERE name='Alice';
 SELECT 'text-miss=' || count(*) FROM text_rows WHERE name='absent';

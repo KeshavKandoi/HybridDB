@@ -11,7 +11,9 @@ Rows pass through bounded staging into WAL-managed sorted runs or a
 persistent append tail. Optional asynchronous staging records tuples
 durably before a worker materializes them. Each version has a stable
 logical TID. Native secondary indexes resolve it through the run
-directory or append tail, then apply PostgreSQL snapshot visibility.
+directory, append-run directory or append tail, then apply PostgreSQL
+snapshot visibility. Native exact and lossy bitmap scans group logical
+TIDs by run and process records through validated pinned-buffer views.
 
 Background compaction copies under a writer-compatible lock, reconciles
 bounded changes, and conditionally acquires the exclusive lock to publish
@@ -26,7 +28,10 @@ worker service time to choose write and drain policies. Under contention,
 eligible adaptive writers can insert directly into the native B-tree
 while a worker drains the pending page. Set
 `lsm.async_runs=on` and `lsm.pending_worker=on` to enable the adaptive
-staging path.
+staging path. `lsm.writer_lanes` accepts `off`, `on`, and `auto`. AUTO
+requires adaptive writes and uses sampled publication contention in
+multi-row commands. The default remains OFF because the mixed-workload
+comparison did not establish a universal benefit.
 
 The engine supports INSERT, COPY, SELECT, UPDATE, DELETE, MERGE,
 ON CONFLICT, native primary and secondary B-trees, PostgreSQL row-lock
@@ -84,8 +89,8 @@ to avoid competing with the comparison for hardware resources.
 HYBRIDDB_BENCH_SUITE=ablation hybriddb/scripts/benchmark-core 1000000
 ```
 
-The scoped research release is complete. All 24 comparison trials and
-21 ablation trials finished. The [research report](docs/research-report.md#sustained-release-results)
+The earlier scoped research release completed all 24 comparison trials and
+21 ablation trials. The [research report](docs/research-report.md#sustained-release-results)
 and [timing audit](docs/sustained-results.md) distinguish interrupted
 measurements from the screened results. At one million users, the single
 retained matched round measured 27,513 maintenance-inclusive TPS for
@@ -95,6 +100,50 @@ Each ablation changes one setting from the integrated configuration.
 Disabling adaptive writes retains asynchronous staging, and the
 batching control disables cross-transaction coalescing. The Bloom
 variants compare OFF, SINGLE, and DUAL against the AUTO reference.
+
+### Final integrated benchmark
+
+Run from the repository root after the final correctness validation.
+The default research configuration enables durable asynchronous staging,
+buffered secondary indexes, adaptive writes and AUTO Bloom filtering,
+with writer coordination OFF. Both engines use the same checksums,
+fsync, synchronous commit, full-page writes, indexes, 4 CPUs, 4 GiB
+container limit and seeds. The comparison includes twelve workloads.
+
+```sh
+hybriddb/scripts/build baseline
+HYBRIDDB_BUILD_IMAGE=hybriddb-modified:final-integrated hybriddb/scripts/build modified
+HYBRIDDB_MODIFIED_IMAGE=hybriddb-modified:final-integrated \
+  HYBRIDDB_BENCH_SECONDS=60 HYBRIDDB_BENCH_ROUNDS=3 HYBRIDDB_BENCH_CLIENTS=4 \
+  HYBRIDDB_WARMUP=10 caffeinate -is \
+  hybriddb/scripts/benchmark-core 10000 100000 500000 1000000
+```
+
+The 24 comparison cases require 5 hours 36 minutes of measured and
+warmup windows alone. Allow approximately 6–8 hours including loading,
+maintenance and container startup. Run the writer-mode comparisons
+sequentially afterward. Each covers singleton, 32-row and mixed
+read/update/insert workloads at one million initial records, with
+three trials for OFF, ON and AUTO.
+
+```sh
+for clients in 8 16; do
+  HYBRIDDB_MODIFIED_IMAGE=hybriddb-modified:final-integrated \
+    HYBRIDDB_BENCH_SUITE=writer HYBRIDDB_BENCH_CLIENTS="$clients" \
+    HYBRIDDB_BENCH_SECONDS=60 HYBRIDDB_BENCH_ROUNDS=3 HYBRIDDB_WARMUP=10 \
+    caffeinate -is hybriddb/scripts/benchmark-core 1000000 || break
+done
+```
+
+Each writer suite has 31 minutes 30 seconds of warmup and measured
+windows. Allow approximately 40–60 minutes per concurrency. On Linux,
+keep the host awake and omit `caffeinate -is`. The driver prints the
+unique `hybriddb/results/core-matrix.*` path and records each case's
+`hybriddb/results/{baseline,modified}-ROWS-TIMESTAMP.*/benchmark.log`.
+A completed matrix ends with `Benchmark matrix finished successfully`.
+Invalid timing, failed transactions, missing latency samples, or a
+failed server shutdown stop the driver and preserve the logs. Do not
+run the matrices simultaneously.
 
 ### One-million-user demonstration
 
@@ -127,11 +176,12 @@ for component tradeoffs and profiling priorities.
 
 Buffered scans use the native path after draining for parallel,
 mark/restore, scrollable, bitmap, index-only and unsupported scan-key
-shapes. LSM table access limitations still apply. Resumable compaction is deferred for this
+shapes. Native LSM bitmap execution is supported after pending-index
+draining. Independent physical publication and resumable compaction are deferred for this
 research release. Interrupted compaction restarts from the source,
 and background scheduling retains its 4,096-block cap. Physical locator reuse remains disabled. Large write transactions consume shared
 row-lock memory. Serializable isolation, standby reads, external
-TOAST, index-only and bitmap scans, and cross-partition row moves
+TOAST, index-only scans, and cross-partition row moves
 remain unsupported for LSM tables.
 
 HybridDB builds on the PostgreSQL Global Development Group's work

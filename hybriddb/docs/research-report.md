@@ -364,7 +364,7 @@ rounds that passed the timing screen. The [audit and detailed results](sustained
 list every exclusion, the unfiltered sensitivity figures, and every
 workload's throughput, latency percentiles and WAL per transaction.
 
-![Maintenance-inclusive throughput across four scales](sustained-comparison.svg)
+[Four-scale maintenance-inclusive throughput tables](sustained-results.md#comparison).
 
 | Users | Retained pairs | PostgreSQL TPS | HybridDB TPS | HybridDB change |
 | ---: | ---: | ---: | ---: | ---: |
@@ -395,7 +395,7 @@ maintenance, including its manual compaction, took 17.66 seconds and
 generated 1,636.75 MiB of WAL. PostgreSQL's VACUUM and checkpoint took
 11.86 seconds and generated 164.90 MiB.
 
-![One-million-user component ablation results](sustained-ablation.svg)
+[One-million-user component ablation tables](sustained-results.md#one-million-user-ablation).
 
 - **Batching.** Disabling cross-transaction coalescing reduced 32-row
   insert throughput from 1,291 to 315 TPS and mixed throughput from
@@ -469,13 +469,14 @@ of resolving concurrently published ordered ranges through recovery.
 For reads, B-tree candidates carry logical TIDs. The table access
 method resolves them through the current locator, scan-local run and
 data-block state, and generation-validated directory or manifest hints.
-Bitmap support would need a bounded logical-TID grouping pass that pins
-the resolved generation and preserves snapshot qualification, including
-lossy rechecks. Index-only execution also needs a conservative visibility
-contract for logical TIDs across mutation, rollback, and replacement.
-The common-name benchmark projects columns beyond its name index.
-These paths and multiple writer lanes within a relation are future
-research work.
+Native bitmap support now groups exact logical TIDs by run, uses pinned
+shared-buffer views, and preserves lossy predicate rechecks and snapshot
+qualification. The common-name benchmark projects columns beyond its
+name index. Index-only execution still needs a conservative visibility
+contract for logical TIDs across mutation, rollback and replacement.
+Concurrent writer preparation and coordinator election are implemented
+with ordered physical publication. Independent physical publication
+remains future work.
 
 The scoped research release is complete. The validated kernel loaded
 and updated all one million users and recovered the same indexed data
@@ -497,3 +498,81 @@ Resumable compaction remains deferred. Transaction-owned replacement
 storage is published atomically, and the capped compactor restarts
 interrupted work from the source. The 4,096-block background scheduling
 cap and exclusion of physical locator reuse remain in force.
+
+## Final integrated kernel preparation
+
+The final integration retains the LSM table access method, asynchronous
+WAL-managed staging, native and eligible buffered B-trees, shared
+adaptive Bloom filters, generation-aware append-run directory, native
+bitmap scans, grouped run retrieval, pinned-buffer block validation,
+and the concurrent writer coordinator. The controller supports OFF,
+ON and AUTO. AUTO samples actual lock waits, publication time and
+queue pressure after observing a multi-row command. OFF is the default.
+The explicit ON mode remains useful for known concurrent bulk inserts.
+
+The writer experiment's TPS medians and paired changes answer different
+questions. The ratio of medians compares the two independently computed
+median TPS values. The median paired change takes each seed-matched
+percentage change first and then the median. A raw-log audit verified
+all 108 adaptive screening and paired windows, including requested
+and implied durations, wall-time checks and zero failed transactions.
+
+| Clients | Workload | OFF median TPS | AUTO median TPS | Ratio of medians | Median paired change |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 8 | Singleton | 12,980 | 14,545 | +12.06% | +11.57% |
+| 8 | 32-row inserts | 1,200 | 1,432 | +19.39% | +41.94% |
+| 8 | Mixed | 15,038 | 12,026 | -20.03% | -18.43% |
+| 16 | Singleton | 18,102 | 21,982 | +21.44% | -5.12% |
+| 16 | 32-row inserts | 1,189 | 1,707 | +43.52% | +34.86% |
+| 16 | Mixed | 15,698 | 14,632 | -6.79% | -1.96% |
+
+The 16-client bulk runs measured three 30-second pairs. All three
+paired improvements were positive. Median P95 fell from 19.034 to
+16.404 ms, P99 from 39.509 to 37.910 ms, and WAL per transaction from
+24,935 to 22,560 bytes. The shorter 8-client mixed trials regressed
+in each pair. These are foreground results with background workers
+running. They do not establish a universal benefit or a new
+maintenance-inclusive comparison with PostgreSQL.
+
+The [final benchmark commands](../README.md#final-integrated-benchmark)
+prepare a three-trial 60-second cross-engine comparison at four scales
+and separate writer-mode comparisons. Earlier sustained results above
+remain historical evidence for their earlier kernel. The final matrix
+has yet to be run. All three deferred features remain future work:
+index-only scans, resumable compaction and independent physical
+publication. The compaction cap and disabled locator reuse remain in
+force.
+
+The final kernel revision `be3894482e977b684a144ed0a1153c766a852f0e`
+was built cleanly in optimized and assertion-enabled ARM64 images.
+Validation passed 24 HybridDB fixtures, 229 SQL regressions, 131
+isolation tests and 632 recovery TAP assertions in 52 files. The
+million-user fixture updated every row and recovered
+`1000000|500000500000|4807624670889271551867`. The Bloom fixture was
+adjusted to explicitly use native index scans for its Bloom statistics
+assertion after bitmap planning became available. The SQL results had
+matched in the original fixture. The kernel source was unchanged.
+The pinned upstream baseline also passed all 229 SQL tests and the
+baseline SQL transaction fixture.
+
+The December 19, 2026 local optimized-build demo loaded exactly one
+million users, used the primary-key and email B-tree plans, verified
+insert/update/delete and missing-key behavior, and completed 143,401
+concurrent read and indexed age-update transactions in ten seconds
+with four clients at 14,342.75 TPS and zero failures. P50, P95 and P99
+were 0.271, 0.542 and 0.780 ms. After immediate shutdown the indexed
+full-row signature remained `1000000|500000500000|-6321389702103753921326`.
+This is a standalone demonstration under durable settings, with no
+matched PostgreSQL control. The logs are under
+`results/final-integrated/`.
+
+The benchmark harness was validated with short 10K smoke runs, including
+all twelve comparison workloads on each engine and singleton, bulk and
+mixed-write workloads in all three writer modes. All measured and
+warmup windows passed timing and transaction checks, and each scratch
+server stopped successfully. The sustained final comparison remains
+pending. Its procedure reports throughput, latency, WAL, container CPU
+and memory, table/index bytes and maintenance-inclusive throughput.
+Fixed-duration writes produce unequal numbers of rows, so total storage
+and maintenance costs must be interpreted alongside successful
+transactions and row counts.

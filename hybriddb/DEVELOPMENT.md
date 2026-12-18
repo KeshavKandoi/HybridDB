@@ -2088,3 +2088,89 @@ read optimizations and physical storage formats were preserved. The
 same-server results and raw logs are in
 `results/lsm-writer-adaptive/paired-summary.txt` and the corresponding
 `paired-*` directories.
+
+## Final integrated release validation
+
+December 19, 2026. The frozen kernel revision is
+`be3894482e977b684a144ed0a1153c766a852f0e`. Clean optimized and
+assertion-enabled ARM64 builds completed, tagged
+`hybriddb-modified:final-integrated` and
+`hybriddb-modified:final-integrated-assert`. No kernel source changed.
+
+The source review verified native B-tree and shared adaptive Bloom
+integration, asynchronous LSM staging and materialization, the
+append-run directory, exact and lossy native bitmap callbacks,
+run-oriented bitmap retrieval through `LsmRunOpenBlockLocked`, automatic
+bitmap costing, and coordinated writer publication with OFF/ON/AUTO
+selection. Writer mode OFF remains the default. AUTO is opt-in because
+its mixed workload evidence is inconclusive or negative.
+
+The independent arithmetic audit re-read the raw pgbench logs for all
+108 adaptive windows and the twelve sustained coordinator windows.
+Every measured window reconciled its duration and zero-failure count.
+For explicitly enabled coordination, 16-client bulk TPS improved
+70.98% by the ratio of medians and 67.77% by the median paired change.
+For AUTO, the corresponding 16-client bulk values are 43.52% and 34.86%.
+The 8-client AUTO bulk values are 19.39% and 41.94%, respectively.
+Both estimators are reported separately in the research report. The raw
+arithmetic audit is `results/final-integrated/benchmark-arithmetic.txt`.
+
+The assertion-enabled build passed all 24 HybridDB fixtures, including
+the million-user update/recovery fixture, append-directory, exact/lossy
+bitmap, buffered B-tree, adaptive Bloom, writer coordination,
+compaction, physical backup and PITR fixtures. The first Bloom fixture
+run returned the expected SQL results, but natural bitmap planning
+bypassed the native B-tree Bloom counters in the tiny text-table test.
+The fixture now explicitly selects the native index scan for its Bloom
+counter assertions and preserves diagnostics on failure. The corrected
+fixture passed. No kernel fix was necessary. The remaining tests passed
+on the same assertion build. PostgreSQL SQL regression passed all 229
+tests, isolation all 131 tests and recovery TAP all 632 assertions
+across 52 files. The pinned original PostgreSQL image separately
+passed all 229 SQL regression tests and the baseline SQL fixture.
+The million-row fixture recovered the indexed signature
+`1000000|500000500000|4807624670889271551867` after updating all rows.
+
+The optimized-build demo loaded one million rows and used native
+primary-key and email B-tree plans. Sample insert, update, delete and
+missing-key verification passed. Four concurrent clients completed
+143,401 measured read/update transactions in ten seconds at 14,342.75
+TPS, with zero failures and P50/P95/P99 of 0.271/0.542/0.780 ms. After
+immediate shutdown and recovery the count, ID sum and full-row indexed
+signature remained `1000000|500000500000|-6321389702103753921326`.
+This demonstration has no matched baseline and does not establish a
+cross-engine performance improvement.
+
+The previous isolated bitmap comparison logged a missing postmaster
+PID file on shutdown (`results/lsm-bitmap-block/isolated/driver.log`).
+The log does not prove whether the server had already stopped normally
+or exited unexpectedly, so it cannot establish a shutdown cause.
+The final benchmark harness uses disposable checksummed clusters,
+explicit server-stop status with failure diagnostics, and validates
+warmup and measured pgbench durations, wall time, transaction failures
+and exact latency sample counts. A failed case halts the matrix with
+its logs intact. A 10K two-second comparison smoke completed both
+engines and all twelve workloads per engine with 48 validated windows
+including warmup. The three-mode writer smoke completed nine measured
+workloads and nine warmups. All five servers stopped successfully and
+both drivers reported success. Smoke logs are `results/core-matrix.vDcnjt`
+and `results/core-matrix.twKCHU`. These abbreviated runs validate the
+harness and are not sustained performance evidence.
+
+Release checklist:
+
+- [x] Freeze and preserve retained kernel features and safe default modes.
+- [x] Audit benchmark arithmetic and distinguish paired changes from ratios of medians.
+- [x] Clean optimized and assertion-enabled release builds.
+- [x] Full correctness, concurrency, physical backup, PITR and recovery validation.
+- [x] One-million-user update fixture and optimized interactive demo with recovery signatures.
+- [x] Final benchmark timing, transaction and shutdown smoke validation.
+- [x] Final comparison commands, expected runtime and output locations in the [guide](README.md#final-integrated-benchmark).
+- [ ] Sustained final four-scale comparison and optional writer-mode trials, intentionally left for the terminal run requested by the maintainer.
+
+Index-only scans, resumable compaction and independent physical
+publication remain future work. The compactor's 4,096-block scheduling
+cap and disabled physical locator reuse remain in effect. Build, test,
+demo and audit logs are under `results/final-integrated/`. No sustained
+matrix has been started for this final kernel. The older sustained
+comparison and ablation tables remain labeled as historical evidence.

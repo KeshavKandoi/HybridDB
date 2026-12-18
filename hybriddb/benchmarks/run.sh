@@ -25,6 +25,7 @@ if [ "${HYBRIDDB_COMPACT_INSERTS:-0}" = 1 ]; then
     export PGOPTIONS="${PGOPTIONS:+$PGOPTIONS }-c lsm.compact_inserts=on"
 fi
 if [ "$am" = lsm ]; then
+    export PGOPTIONS="${PGOPTIONS:+$PGOPTIONS }-c lsm.writer_lanes=${HYBRIDDB_WRITER_LANES:-off}"
     if [ "${HYBRIDDB_BUFFERED_BTREE:-0}" = 1 ]; then
         export PGOPTIONS="${PGOPTIONS:+$PGOPTIONS }-c lsm.buffered_btree=on"
     fi
@@ -45,7 +46,7 @@ base=/project/benchmarks
 postgres --version
 pg_config --configure
 uname -m
-"${sql[@]}" -c 'SHOW fsync' -c 'SHOW synchronous_commit' -c 'SHOW full_page_writes' -c 'SHOW shared_buffers'
+"${sql[@]}" -c 'SHOW fsync' -c 'SHOW synchronous_commit' -c 'SHOW full_page_writes' -c 'SHOW shared_buffers' -c 'SHOW data_checksums'
 if [ "${HYBRIDDB_COMPACT_INSERTS:-0}" = 1 ]; then
     "${sql[@]}" -c 'SHOW lsm.compact_inserts'
 fi
@@ -53,10 +54,10 @@ fi
 if [ "${HYBRIDDB_AGE_INDEX:-0}" = 1 ]; then
     "${sql[@]}" -c 'CREATE INDEX users_age_idx ON users(age)'
 fi
-printf 'Features buffered=%s adaptive=%s bloom=%s age_index=%s stage_batching=%s async_runs=%s\n' \
+printf 'Features buffered=%s adaptive=%s bloom=%s age_index=%s stage_batching=%s async_runs=%s writer_lanes=%s\n' \
     "${HYBRIDDB_BUFFERED_BTREE:-0}" "${HYBRIDDB_ADAPTIVE_WRITES:-0}" \
     "${HYBRIDDB_BLOOM_MODE:-0}" "${HYBRIDDB_AGE_INDEX:-0}" "${HYBRIDDB_STAGE_BATCHING:-1}" \
-    "${HYBRIDDB_ASYNC_RUNS:-${HYBRIDDB_ADAPTIVE_WRITES:-0}}"
+    "${HYBRIDDB_ASYNC_RUNS:-${HYBRIDDB_ADAPTIVE_WRITES:-0}}" "${HYBRIDDB_WRITER_LANES:-off}"
 "${sql[@]}" -c 'CREATE SEQUENCE insert_ids' -c "CREATE SEQUENCE delete_ids MAXVALUE $rows"
 wal_before=$("${sql[@]}" -Atc 'SELECT pg_current_wal_insert_lsn()')
 time "${sql[@]}" -c "\\copy users FROM '/project/data/users-$rows.csv' WITH (FORMAT csv, HEADER)"
@@ -87,6 +88,7 @@ SELECT lsm_bloom_prepare('users_pkey', :rows, :bloom),
 COMMIT;
 SQL
 fi
+test "$("${sql[@]}" -Atc 'SELECT count(*) FROM users')" = "$rows"
 "${sql[@]}" -c "SELECT count(*), pg_table_size('users') AS table_bytes, pg_indexes_size('users') AS index_bytes FROM users"
 "${sql[@]}" -c 'EXPLAIN (ANALYZE, BUFFERS) SELECT * FROM users WHERE id = 42' \
     -c "EXPLAIN (ANALYZE, BUFFERS) SELECT * FROM users WHERE email = 'nobody@example.test'"
@@ -109,11 +111,31 @@ if [ "$report_wal" = 1 ]; then
     export PGOPTIONS="${PGOPTIONS:+$PGOPTIONS }-c track_wal_io_timing=on"
 fi
 
+validate_pgbench() {
+    local log=$1 requested=$2 elapsed_ns=$3
+    awk -v requested="$requested" -v elapsed_ns="$elapsed_ns" '
+        /^duration:/ {duration=$2; durations++}
+        /^number of transactions actually processed:/ {tx=$NF; transactions++}
+        /^number of failed transactions:/ {failed=$5; failures++}
+        /^tps = / {tps=$3; rates++}
+        END {
+            wall=elapsed_ns/1e9
+            if (durations!=1 || duration!=requested || transactions!=1 || tx<=0 ||
+                failures!=1 || failed!=0 || rates!=1 || tps<=0) exit 1
+            implied=tx/tps
+            printf "Validated window: requested=%ss implied=%.3fs wall=%.3fs transactions=%s\n", requested, implied, wall, tx
+            if (implied<requested-1 || implied>requested+1 || wall<requested-1 ||
+                wall>requested+2 || wall-implied>2 || implied-wall>2) exit 1
+        }' "$log"
+}
+
 total_transactions=0
 workload_ns=0
 for workload in "${workloads[@]}"; do
     case $workload in
         mixed90) scripts=(-f "$base/read.sql@9" -f "$base/update.sql@1") ;;
+        mixed-write) scripts=(-f "$base/read.sql@1" -f "$base/update.sql@1" -f "$base/insert.sql@1")
+            "${sql[@]}" -c "SELECT setval('insert_ids', GREATEST($rows, (SELECT max(id) FROM users)) + 1, false)" ;;
         mixed50) scripts=(-f "$base/read.sql@1" -f "$base/update.sql@1") ;;
         mixed10) scripts=(-f "$base/read.sql@1" -f "$base/update.sql@9") ;;
         read-insert|insert|insert-bulk)
@@ -138,8 +160,12 @@ for workload in "${workloads[@]}"; do
     esac
     printf '\n--- %s ---\n' "$workload"
     if [ "$warmup" -gt 0 ]; then
+        warmup_started=$(date +%s%N)
         pgbench -n -c "$clients" -j "$clients" -T "$warmup" -M prepared \
             --random-seed=1729 -D rows="$rows" "${scripts[@]}" "$db" > warmup.log 2>&1 ||
+            { cat warmup.log >&2; exit 1; }
+        warmup_finished=$(date +%s%N)
+        validate_pgbench warmup.log "$warmup" "$((warmup_finished - warmup_started))" ||
             { cat warmup.log >&2; exit 1; }
     fi
     wal_before=$("${sql[@]}" -Atc 'SELECT pg_current_wal_insert_lsn()')
@@ -149,8 +175,9 @@ for workload in "${workloads[@]}"; do
     cpu_before=$(cpu_usage)
     started=$(date +%s%N)
     pgbench -n -c "$clients" -j "$clients" -T "$duration" -M prepared \
-        --random-seed=1729 -D rows="$rows" -l "${scripts[@]}" "$db"
+        --random-seed=1729 -D rows="$rows" -l "${scripts[@]}" "$db" | tee pgbench.out
     finished=$(date +%s%N)
+    validate_pgbench pgbench.out "$duration" "$((finished - started))"
     workload_ns=$((workload_ns + finished - started))
     cpu_after=$(cpu_usage)
     if [ "$report_wal" = 1 ]; then
@@ -172,6 +199,8 @@ for workload in "${workloads[@]}"; do
     "${sql[@]}" -c "SELECT pg_wal_lsn_diff(pg_current_wal_insert_lsn(), '$wal_before') AS wal_bytes"
     awk '$3 ~ /^[0-9]+$/ {print $3}' pgbench_log.* | sort -n > latencies
     samples=$(wc -l < latencies)
+    expected=$(awk '/^number of transactions actually processed:/ {print $NF}' pgbench.out)
+    [[ $samples = "$expected" ]]
     total_transactions=$((total_transactions + samples))
     awk -v n="$samples" '
         NR == int((n * 50 + 99) / 100) { printf "p50 %.3f ms\n", $1 / 1000 }

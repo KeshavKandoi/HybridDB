@@ -6,10 +6,10 @@ duration=${HYBRIDDB_BENCH_SECONDS:-60}
 clients=${HYBRIDDB_BENCH_CLIENTS:-4}
 rounds=${HYBRIDDB_BENCH_ROUNDS:-3}
 suite=${HYBRIDDB_BENCH_SUITE:-comparison}
-case $suite in comparison|ablation) ;; *) exit 2 ;; esac
+case $suite in comparison|ablation|writer) ;; *) exit 2 ;; esac
 [[ $duration =~ ^[1-9][0-9]*$ && $clients =~ ^[1-9][0-9]*$ && $rounds =~ ^[1-9][0-9]*$ ]]
 if [ "$#" -eq 0 ]; then
-    set -- 10000 100000 500000 1000000
+    if [ "$suite" = writer ]; then set -- 1000000; else set -- 10000 100000 500000 1000000; fi
 fi
 for rows in "$@"; do
     case $rows in 10000|100000|500000|1000000) ;; *) exit 2 ;; esac
@@ -24,6 +24,25 @@ export HYBRIDDB_WARMUP=${HYBRIDDB_WARMUP:-10}
 export HYBRIDDB_AGE_INDEX=1
 matrix_log=$(mktemp "$project/results/core-matrix.XXXXXX")
 printf 'Benchmark matrix log %s\n' "$matrix_log"
+if [ "$suite" = writer ]; then
+    workloads=(insert insert-bulk mixed-write)
+    variants=(off on auto)
+    for rows in "$@"; do
+        for ((round = 1; round <= rounds; round++)); do
+            for ((offset = 0; offset < ${#variants[@]}; offset++)); do
+                variant=${variants[$(((offset + round - 1) % ${#variants[@]}))]}
+                printf 'Case modified rows=%s round=%s writer_lanes=%s\n' "$rows" "$round" "$variant" >>"$matrix_log"
+                HYBRIDDB_WRITER_LANES=$variant HYBRIDDB_BUFFERED_BTREE=1 \
+                    HYBRIDDB_ADAPTIVE_WRITES=1 HYBRIDDB_ASYNC_RUNS=1 HYBRIDDB_STAGE_BATCHING=1 HYBRIDDB_BLOOM_MODE=3 \
+                    HYBRIDDB_COMPACT_INSERTS=1 HYBRIDDB_COMPACT_BEFORE_WORKLOAD=0 \
+                    "$project/scripts/benchmark" modified "$rows" "$duration" "$clients" "${workloads[@]}" >>"$matrix_log" 2>&1
+            done
+        done
+    done
+    printf 'Benchmark matrix finished successfully\n' >>"$matrix_log"
+    exit
+fi
+export HYBRIDDB_WRITER_LANES=off
 if [ "$suite" = ablation ]; then
     workloads=(miss name-miss insert-bulk mixed50)
     variants=(integrated buffered-off adaptive-off batching-off bloom-off bloom-single bloom-dual)
@@ -48,6 +67,7 @@ if [ "$suite" = ablation ]; then
             done
         done
     done
+    printf 'Benchmark matrix finished successfully\n' >>"$matrix_log"
     exit
 fi
 workloads=(read miss age secondary name name-miss range insert insert-bulk update delete-reinsert mixed50)
@@ -66,8 +86,9 @@ for rows in "$@"; do
                 bloom=${HYBRIDDB_BLOOM_MODE:-3}
             fi
             HYBRIDDB_BUFFERED_BTREE=$buffered HYBRIDDB_ADAPTIVE_WRITES=$adaptive HYBRIDDB_BLOOM_MODE=$bloom \
-                HYBRIDDB_COMPACT_INSERTS=$compact HYBRIDDB_COMPACT_BEFORE_WORKLOAD=0 \
+                HYBRIDDB_ASYNC_RUNS=$adaptive HYBRIDDB_STAGE_BATCHING=1 HYBRIDDB_COMPACT_INSERTS=$compact HYBRIDDB_COMPACT_BEFORE_WORKLOAD=0 \
                 "$project/scripts/benchmark" "$target" "$rows" "$duration" "$clients" "${workloads[@]}" >>"$matrix_log" 2>&1
         done
     done
 done
+printf 'Benchmark matrix finished successfully\n' >>"$matrix_log"

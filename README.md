@@ -7,11 +7,14 @@ stable logical row identifiers, and workload-aware index maintenance.
 
 ```mermaid
 flowchart LR
-    SQL[PostgreSQL SQL and MVCC] --> Staging[WAL-backed staging]
+    SQL[PostgreSQL SQL and MVCC] --> Writer[Optional writer coordinator]
+    Writer --> Staging[WAL-backed staging]
     Staging --> Runs[Sorted LSM runs]
     SQL --> Bloom[Optional equality Bloom filter]
     Bloom --> Tree[Native B-tree and eligible pending entries]
-    Tree --> Resolve[Logical TID resolution]
+    Tree --> Resolve[Logical TID resolution and bitmap grouping]
+    Resolve --> Directory[Generation and append-run directory]
+    Directory --> Runs
     Resolve --> Staging
     Resolve --> Runs
     Runs --> Compact[Capped transactional compaction]
@@ -52,12 +55,16 @@ settings, see the [HybridDB guide](hybriddb/README.md).
   costs. The native insertion fallback avoids a contended pending-index
   page lock.
 
-![Sustained benchmark throughput at four scales](hybriddb/docs/sustained-comparison.svg)
+- Indexed bitmap scans resolve exact and lossy logical TID ranges. The
+  run-oriented path reuses validated fences and pinned shared buffers.
+- The optional writer coordinator groups concurrent publications. AUTO
+  selects coordination for multi-row commands using sampled contention
+  and publication costs. The default writer mode remains OFF.
 
-See the [seven-configuration ablation graph](hybriddb/docs/sustained-ablation.svg)
-for the measured effects of staging, adaptive writes and Bloom modes.
+The [four-scale comparison and seven-configuration ablation tables](hybriddb/docs/sustained-results.md)
+report the earlier validated release measurements.
 
-In the retained matched million-row trial, PostgreSQL reached **27,513**
+In the earlier retained matched million-row trial, PostgreSQL reached **27,513**
 maintenance-inclusive TPS and HybridDB reached **19,359**. HybridDB
 showed gains on primary-key misses, while common-name scans, bulk
 inserts and indexed updates remained slower. The [timing audit and
@@ -67,27 +74,31 @@ sleep-affected trials and explain the reduced sample sizes.
 ```sh
 hybriddb/scripts/build baseline
 hybriddb/scripts/build modified
-caffeinate -is hybriddb/scripts/benchmark-core 10000 100000 500000 1000000
+HYBRIDDB_MODIFIED_IMAGE=hybriddb-modified:local caffeinate -is \
+  hybriddb/scripts/benchmark-core 10000 100000 500000 1000000
 ```
 
 The command uses macOS sleep inhibition. On Linux, use the local
 equivalent or keep the host awake. See the [research report](hybriddb/docs/research-report.md)
-for workload definitions, feature ablations and reproduction details.
+for workload definitions and historical results. The [final benchmark commands](hybriddb/README.md#final-integrated-benchmark)
+include the optional writer-mode comparison and expected runtime.
 
 ## Correctness and limitations
 
-The validated research build passed PostgreSQL SQL and isolation
-regressions and recovery TAP tests. The million-user fixture verified
-indexed retrieval, updates and crash recovery with an unchanged data
-signature. A fresh local demo processed 124,711 read and update
-transactions at **12,468 TPS** with four clients over ten seconds and
-zero failures. P95 and P99 latency were 0.603 ms and 0.974 ms.
-See [DEVELOPMENT.md](hybriddb/DEVELOPMENT.md#local-release-verification)
-for validation scope and reproduction details.
+The final integrated assertion build passed 24 HybridDB fixtures, 229
+PostgreSQL SQL regression tests, 131 isolation tests and 632 recovery
+TAP assertions. The million-user fixture verified updates to all rows
+and crash recovery with an unchanged indexed signature. The optimized
+release demo processed 143,401 read and update transactions at
+**14,343 TPS** with four clients over ten seconds and zero failures.
+P95 and P99 latency were 0.542 ms and 0.780 ms. See
+[DEVELOPMENT.md](hybriddb/DEVELOPMENT.md#final-integrated-release-validation)
+for validation scope. The sustained comparison of the final kernel is
+prepared for a separate run.
 
-HybridDB is a research release. LSM bitmap and index-only scans,
-Serializable isolation, and standby reads are unsupported. Resumable
-compaction is deferred, the background compactor retains its 4,096-block
+HybridDB is a research release. Native LSM bitmap scans are implemented.
+Index-only scans, Serializable isolation, and standby reads remain unsupported.
+Resumable compaction and independent physical publication are deferred, the background compactor retains its 4,096-block
 cap, and physical locator reuse remains disabled. The
 [architecture review](hybriddb/docs/architecture-review.md) distinguishes
 measured bottlenecks from hypotheses.

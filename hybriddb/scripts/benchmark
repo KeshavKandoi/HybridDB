@@ -22,7 +22,7 @@ if [ "$am" = lsm ] && [ "${HYBRIDDB_LSM_CRUD:-0}" != 1 ]; then
 fi
 for workload in "$@"; do
     case $workload in
-        read|miss|range|age|secondary|name|name-miss|mixed90|mixed50|mixed10|update|delete|delete-rollback|insert|insert-random|insert-random-disjoint|insert-bulk|read-insert|update-indexed|delete-reinsert) ;;
+        read|miss|range|age|secondary|name|name-miss|mixed90|mixed50|mixed10|mixed-write|update|delete|delete-rollback|insert|insert-random|insert-random-disjoint|insert-bulk|read-insert|update-indexed|delete-reinsert) ;;
         *) echo "Unknown workload: $workload" >&2; exit 2 ;;
     esac
     if [ "$insert_only" = 1 ]; then
@@ -38,6 +38,9 @@ async_runs=${HYBRIDDB_ASYNC_RUNS:-$adaptive}
 age_index=${HYBRIDDB_AGE_INDEX:-0}
 bloom=${HYBRIDDB_BLOOM_MODE:-0}
 stage_batching=${HYBRIDDB_STAGE_BATCHING:-1}
+writer_lanes=${HYBRIDDB_WRITER_LANES:-off}
+case $writer_lanes in off|on|auto) ;; *) exit 2 ;; esac
+if [[ $am = heap && $writer_lanes != off ]]; then exit 2; fi
 [[ $buffered =~ ^[01]$ && $adaptive =~ ^[01]$ && $async_runs =~ ^[01]$ && $age_index =~ ^[01]$ && $bloom =~ ^[0-3]$ && $stage_batching =~ ^[01]$ ]]
 if [[ $am = lsm && ( $buffered != 0 || $async_runs != 0 || $adaptive != 0 || $bloom != 0 ) &&
       ${HYBRIDDB_BENCH_SCRATCH:-0} != 1 ]]; then
@@ -55,6 +58,7 @@ environment=(
     -e "HYBRIDDB_AGE_INDEX=$age_index"
     -e "HYBRIDDB_BLOOM_MODE=$bloom"
     -e "HYBRIDDB_STAGE_BATCHING=$stage_batching"
+    -e "HYBRIDDB_WRITER_LANES=$writer_lanes"
     -e "HYBRIDDB_INSERT_ONLY=$insert_only"
     -e "HYBRIDDB_WARMUP=$warmup"
     -e "HYBRIDDB_COMPACT_BEFORE_WORKLOAD=${HYBRIDDB_COMPACT_BEFORE_WORKLOAD:-0}"
@@ -67,13 +71,13 @@ if [ "${HYBRIDDB_BENCH_SCRATCH:-0}" = 1 ]; then
     if [ "$am" = lsm ]; then
         image=${HYBRIDDB_MODIFIED_IMAGE:-hybriddb-modified:local}
     fi
-    docker run --pull=never --rm --network none --platform linux/arm64 \
+    docker run --init --pull=never --rm --network none --platform linux/arm64 \
         --cpus 4 --memory 4g --shm-size 512m \
         --mount "type=bind,src=$project,dst=/project,readonly" \
         "${environment[@]}" "$image" bash -ec '
             export PGDATA=/tmp/hybriddb-data PGHOST=/tmp/hybriddb-socket
             mkdir -p "$PGHOST"
-            initdb --locale=C --encoding=UTF8 --auth-local=trust --auth-host=reject >/dev/null
+            initdb --locale=C --encoding=UTF8 --data-checksums --auth-local=trust --auth-host=reject >/dev/null
             extra=
             if [[ $1 = lsm ]]; then
                 if [[ $HYBRIDDB_BUFFERED_BTREE = 1 || $HYBRIDDB_ASYNC_RUNS = 1 ]]; then
@@ -85,7 +89,21 @@ if [ "${HYBRIDDB_BENCH_SCRATCH:-0}" = 1 ]; then
             fi
             pg_ctl -w -l /tmp/bench-postgres.log \
                 -o "-k $PGHOST -c listen_addresses= -c shared_buffers=256MB -c fsync=on -c synchronous_commit=on -c full_page_writes=on $extra" start >/dev/null
-            trap "pg_ctl -w -m fast stop >/dev/null" EXIT
+            cleanup() {
+                status=$?
+                trap - EXIT
+                if ! pg_ctl -w -t 120 -m fast stop >/dev/null; then
+                    echo "Benchmark server shutdown failed" >&2
+                    tail -80 /tmp/bench-postgres.log >&2
+                    if [[ $status = 0 ]]; then status=1; fi
+                elif [[ $status != 0 ]]; then
+                    tail -80 /tmp/bench-postgres.log >&2
+                else
+                    echo "Benchmark server stopped successfully"
+                fi
+                exit "$status"
+            }
+            trap cleanup EXIT
             bash /project/benchmarks/run.sh "$@"
         ' bash "$am" "$rows" "$duration" "$clients" "$@" 2>&1 | tee "$out/benchmark.log"
 else
