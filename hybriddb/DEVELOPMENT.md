@@ -1987,3 +1987,104 @@ append order. That storage-format redesign is deferred.
 Raw measurements, scripts, targeted logs, and the preserved coordinator
 patch are in `results/lsm-writer-coordinator/`. The full regression suite
 and complete benchmark matrix were outside this experiment's scope.
+
+### Adaptive writer coordination
+
+`lsm.writer_lanes` now accepts `off`, `on`, and `auto`. The default is
+`off` and the existing Boolean spellings remain accepted. AUTO requires
+`lsm.adaptive_writes = on` alongside the existing asynchronous staging
+and batching eligibility checks. The first tuple of each relation/command
+uses the original path. A backend-local command counter selects sampled
+original-path publications on rows 2, 10, 18, and 26 of a 32-row insert.
+The controller measures actual MemTable LWLock waiting and publication
+elapsed time and inspects the bounded ready queue for the same locator.
+A bounded score and separate enable/disable thresholds provide hysteresis.
+The per-backend policy resets on locator changes. Existing queued requests
+complete under their original publication protocol, so mode changes only
+select the path of future requests. Single-row commands avoid the policy
+sampling, locks, clocks and lane allocation overhead.
+
+The assertion fixture passed the original group fault-injection cases and
+an adaptive-specific test that deliberately blocks the second row of a
+multi-row insert before it acquires the publication lock. It observes
+AUTO selecting coordinated publication and verifies the resulting rows.
+The concurrent CRUD portion also exercises explicit OFF and ON overrides,
+rollback, savepoints, uniqueness, ordered secondary-index retrieval,
+Bloom coverage, stable TIDs, compaction and immediate-restart recovery.
+
+Two three-mode million-row screens covered singleton, 32-row and mixed
+workloads at 1, 4, 8 and 16 clients. All 72 eight-second measurements
+reported zero failed transactions and passed elapsed-time checks. The
+second screen uses the refined inline first-row guard and direct LWLock
+wait measurement. Results varied considerably between fresh-cluster
+runs, including negative singleton/mixed comparisons even when AUTO
+used the original path. The final screening TPS values follow.
+
+| Clients | Workload | OFF | ON | AUTO |
+| ---: | --- | ---: | ---: | ---: |
+| 1 | Singleton | 4,249 | 3,717 | 4,342 |
+| 1 | 32-row | 971 | 775 | 731 |
+| 1 | Mixed | 5,185 | 2,646 | 3,687 |
+| 4 | Singleton | 11,428 | 6,612 | 7,679 |
+| 4 | 32-row | 1,168 | 1,064 | 1,192 |
+| 4 | Mixed | 9,217 | 7,718 | 8,615 |
+| 8 | Singleton | 10,878 | 8,460 | 11,667 |
+| 8 | 32-row | 1,330 | 986 | 1,215 |
+| 8 | Mixed | 16,666 | 10,879 | 13,349 |
+| 16 | Singleton | 20,410 | 20,216 | 15,347 |
+| 16 | 32-row | 976 | 2,113 | 1,633 |
+| 16 | Mixed | 16,951 | 20,171 | 16,108 |
+
+The raw results, latency and WAL summaries, reproducible scripts and
+final source patch are preserved in `results/lsm-writer-adaptive/`.
+
+The final same-server comparison alternated OFF and AUTO using fresh
+FILE_COPY clones of the same checked million-row database, with seeds
+443–445, the same resource limits and durability settings. All 36 trials
+completed successfully with zero failed transactions and validated wall
+times. The 16-client bulk pairs each measured 30 seconds, the 8-client
+bulk and 16-client singleton/mixed checks measured 12 seconds, and the
+8-client singleton/mixed checks measured eight seconds. Host sleep was
+prevented throughout. Median TPS and median paired percentage change
+are reported separately because the trial medians need not come from
+the same pair.
+
+| Clients | Workload | OFF median TPS | AUTO median TPS | Median paired TPS change |
+| ---: | --- | ---: | ---: | ---: |
+| 8 | Singleton | 12,980 | 14,545 | +11.57% |
+| 8 | 32-row | 1,200 | 1,432 | +41.94% |
+| 8 | Mixed | 15,038 | 12,026 | -18.43% |
+| 16 | Singleton | 18,102 | 21,982 | -5.12% |
+| 16 | 32-row | 1,189 | 1,707 | +34.86% |
+| 16 | Mixed | 15,698 | 14,632 | -1.96% |
+
+| Clients | Bulk metric | OFF median | AUTO median |
+| ---: | --- | ---: | ---: |
+| 8 | P95 (ms) | 10.072 | 9.081 |
+| 8 | P99 (ms) | 15.498 | 15.435 |
+| 8 | WAL bytes/transaction | 24,950 | 23,195 |
+| 16 | P95 (ms) | 19.034 | 16.404 |
+| 16 | P99 (ms) | 39.509 | 37.910 |
+| 16 | WAL bytes/transaction | 24,935 | 22,560 |
+
+At sixteen clients all three 30-second paired bulk improvements were
+positive (+54.50%, +34.86%, +22.23%). The eight-client bulk pairs were
++46.07%, -19.41%, and +41.94%. Thus AUTO preserves a repeatable bulk
+benefit at sixteen clients, while its eight-client results are variable.
+The mixed eight-client pairs (-3.26%, -18.43%, -20.03%) do not meet the
+no-regression objective. Mixed workload transactions use single-row
+inserts and successor updates, which are excluded from coordinated
+publication by the eligibility checks. The cause of the observed mixed
+regression remains unconfirmed. These foreground measurements do not
+establish maintenance-inclusive throughput.
+
+Keep AUTO available as an explicit experimental mode with the default
+OFF, preserving the validated explicit ON coordinator for known bulk
+workloads. Default activation remains unwarranted by these data. Full
+regression and recovery matrices remain outside this targeted experiment.
+The final assertion fixture passed, including deterministic selection,
+overrides, fault injection and immediate-restart recovery. All existing
+read optimizations and physical storage formats were preserved. The
+same-server results and raw logs are in
+`results/lsm-writer-adaptive/paired-summary.txt` and the corresponding
+`paired-*` directories.
