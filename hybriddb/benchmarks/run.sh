@@ -37,9 +37,22 @@ if [ "$am" = lsm ]; then
     fi
 fi
 db="hybriddb_benchmark_$(date +%s)_$$"
+if [[ -n ${BENCH_CREATE_TEMPLATE:-} ]]; then db=$BENCH_CREATE_TEMPLATE; fi
 scratch=$(mktemp -d)
-createdb "$db"
-trap 'dropdb --if-exists "$db"; rm -rf -- "$scratch"' EXIT
+if [[ -n ${BENCH_TEMPLATE:-} ]]; then
+    createdb --strategy=FILE_COPY --template="$BENCH_TEMPLATE" "$db"
+else
+    createdb "$db"
+fi
+cleanup_database() {
+    local status=$?
+    if [[ -z ${BENCH_CREATE_TEMPLATE:-} || $status != 0 ]]; then
+        dropdb --if-exists "$db" || status=1
+    fi
+    rm -rf -- "$scratch"
+    exit "$status"
+}
+trap cleanup_database EXIT
 sql=(psql -X -v ON_ERROR_STOP=1 -d "$db")
 base=/project/benchmarks
 
@@ -50,6 +63,7 @@ uname -m
 if [ "${HYBRIDDB_COMPACT_INSERTS:-0}" = 1 ]; then
     "${sql[@]}" -c 'SHOW lsm.compact_inserts'
 fi
+if [[ -z ${BENCH_TEMPLATE:-} ]]; then
 "${sql[@]}" -v am="$am" -f "$base/schema.sql"
 if [ "${HYBRIDDB_AGE_INDEX:-0}" = 1 ]; then
     "${sql[@]}" -c 'CREATE INDEX users_age_idx ON users(age)'
@@ -77,6 +91,28 @@ if [ "$insert_only" = 1 ]; then
     "${sql[@]}" -c 'VACUUM (ANALYZE, INDEX_CLEANUP OFF) users'
 else
     "${sql[@]}" -c 'VACUUM (ANALYZE) users'
+fi
+fi
+if [[ -n ${BENCH_CREATE_TEMPLATE:-} ]]; then
+    test "$("${sql[@]}" -Atc 'SELECT count(*) FROM users')" = "$rows"
+    "${sql[@]}" -c CHECKPOINT
+    exit
+fi
+if [[ -n ${BENCH_TEMPLATE:-} ]]; then
+    signature=$("${sql[@]}" -Atc "
+        SELECT count(*),sum(id),sum(hashtextextended(ROW(users.*)::text,0)::numeric) FROM users;
+        SELECT count(*),coalesce(sum(id),0) FROM users WHERE name=(SELECT name FROM users WHERE id=42);
+        SELECT id FROM users WHERE email=(SELECT email FROM users WHERE id=42);
+        SELECT count(*),coalesce(sum(id),0) FROM users WHERE age BETWEEN 30 AND 35;
+        SELECT count(*),coalesce(sum(id),0) FROM users WHERE id BETWEEN 42 AND 141;
+        SELECT count(*) FROM users WHERE id=-1 OR name='__benchmark_absent__';")
+    signature=$(printf '%s\n' "$signature" | sha256sum)
+    signature=${signature%% *}
+    printf 'Fixture signature: %s\n' "$signature"
+    if [[ -n ${BENCH_EXPECTED_SIGNATURE:-} && $signature != "$BENCH_EXPECTED_SIGNATURE" ]]; then
+        echo "Fixture validation failed" >&2
+        exit 1
+    fi
 fi
 if [ "$am" = lsm ] && [ "${HYBRIDDB_BLOOM_MODE:-0}" != 0 ]; then
     printf 'Bloom build time and allocated bytes\n'
@@ -121,12 +157,23 @@ validate_pgbench() {
         END {
             wall=elapsed_ns/1e9
             if (durations!=1 || duration!=requested || transactions!=1 || tx<=0 ||
-                failures!=1 || failed!=0 || rates!=1 || tps<=0) exit 1
+                failures!=1 || failed!=0 || rates!=1 || tps<=0) exit 2
             implied=tx/tps
             printf "Validated window: requested=%ss implied=%.3fs wall=%.3fs transactions=%s\n", requested, implied, wall, tx
             if (implied<requested-1 || implied>requested+1 || wall<requested-1 ||
                 wall>requested+2 || wall-implied>2 || implied-wall>2) exit 1
         }' "$log"
+}
+
+check_window() {
+    local status=0
+    validate_pgbench "$@" || status=$?
+    case $status in
+        0) ;;
+        1) echo "Invalid benchmark window" >&2 ;;
+        *) echo "Invalid transaction accounting" >&2 ;;
+    esac
+    return "$status"
 }
 
 total_transactions=0
@@ -162,10 +209,10 @@ for workload in "${workloads[@]}"; do
     if [ "$warmup" -gt 0 ]; then
         warmup_started=$(date +%s%N)
         pgbench -n -c "$clients" -j "$clients" -T "$warmup" -M prepared \
-            --random-seed=1729 -D rows="$rows" "${scripts[@]}" "$db" > warmup.log 2>&1 ||
+            --random-seed="${BENCH_SEED:-1729}" -D rows="$rows" "${scripts[@]}" "$db" > warmup.log 2>&1 ||
             { cat warmup.log >&2; exit 1; }
         warmup_finished=$(date +%s%N)
-        validate_pgbench warmup.log "$warmup" "$((warmup_finished - warmup_started))" ||
+        check_window warmup.log "$warmup" "$((warmup_finished - warmup_started))" ||
             { cat warmup.log >&2; exit 1; }
     fi
     wal_before=$("${sql[@]}" -Atc 'SELECT pg_current_wal_insert_lsn()')
@@ -175,9 +222,9 @@ for workload in "${workloads[@]}"; do
     cpu_before=$(cpu_usage)
     started=$(date +%s%N)
     pgbench -n -c "$clients" -j "$clients" -T "$duration" -M prepared \
-        --random-seed=1729 -D rows="$rows" -l "${scripts[@]}" "$db" | tee pgbench.out
+        --random-seed="${BENCH_SEED:-1729}" -D rows="$rows" -l "${scripts[@]}" "$db" | tee pgbench.out
     finished=$(date +%s%N)
-    validate_pgbench pgbench.out "$duration" "$((finished - started))"
+    check_window pgbench.out "$duration" "$((finished - started))"
     workload_ns=$((workload_ns + finished - started))
     cpu_after=$(cpu_usage)
     if [ "$report_wal" = 1 ]; then
@@ -197,15 +244,16 @@ for workload in "${workloads[@]}"; do
         printf 'Container memory peak since start (bytes) %s\n' "$(cat /sys/fs/cgroup/memory.peak)"
     fi
     "${sql[@]}" -c "SELECT pg_wal_lsn_diff(pg_current_wal_insert_lsn(), '$wal_before') AS wal_bytes"
-    awk '$3 ~ /^[0-9]+$/ {print $3}' pgbench_log.* | sort -n > latencies
-    samples=$(wc -l < latencies)
+    LC_ALL=C awk '$3 ~ /^[0-9]+$/ {count[$3]++} END {for (latency in count) printf "%.0f %.0f\n", latency, count[latency]}' pgbench_log.* | LC_ALL=C sort -n > latencies
+    samples=$(awk '{n+=$2} END {print n+0}' latencies)
     expected=$(awk '/^number of transactions actually processed:/ {print $NF}' pgbench.out)
     [[ $samples = "$expected" ]]
     total_transactions=$((total_transactions + samples))
     awk -v n="$samples" '
-        NR == int((n * 50 + 99) / 100) { printf "p50 %.3f ms\n", $1 / 1000 }
-        NR == int((n * 95 + 99) / 100) { printf "p95 %.3f ms\n", $1 / 1000 }
-        NR == int((n * 99 + 99) / 100) { printf "p99 %.3f ms\n", $1 / 1000 }
+        BEGIN {p[1]=50; p[2]=95; p[3]=99; i=1}
+        {seen+=$2; while (i<=3 && seen>=int((n*p[i]+99)/100)) {
+            printf "p%d %.3f ms\n", p[i], $1/1000; i++
+        }}
     ' latencies
     rm pgbench_log.*
 done
@@ -239,4 +287,10 @@ if [ "${HYBRIDDB_MEASURE_MAINTENANCE:-0}" = 1 ]; then
                 tx, workloads / 1e9, maintenance / 1e9
             printf "Maintenance-inclusive TPS: %.3f\n", tx * 1e9 / (workloads + maintenance)
         }'
+fi
+
+if [[ -n ${BENCH_TEMPLATE:-} && $am = lsm && ${HYBRIDDB_BLOOM_MODE:-0} != 0 ]]; then
+    printf 'Post-measurement Bloom statistics for users_pkey\n'
+    "${sql[@]}" -c 'SET enable_seqscan=off' -c 'SET enable_bitmapscan=off' \
+        -c 'SELECT id FROM users WHERE id=-1' -c 'SELECT lsm_bloom_stats()'
 fi

@@ -71,79 +71,60 @@ SELECT lsm_compact('users');
 
 ## Benchmarks
 
-Run the existing four-scale comparison using the release images built
-above. The harness defaults to three 60-second measurements per
-workload with 10 seconds of warmup. It generates missing datasets and
-records TPS, latency,
-WAL, CPU, memory, storage, and maintenance-inclusive throughput.
+From the repository root, use the unified runner and the existing
+`hybriddb-baseline:7b538b9f2c` and
+`hybriddb-modified:final-integrated` ARM64 Docker images.
 
 ```sh
-hybriddb/scripts/benchmark-core 10000 100000 500000 1000000
+./hybriddb/scripts/benchmark quick
+./hybriddb/scripts/benchmark standard
+./hybriddb/scripts/benchmark full
+./hybriddb/scripts/benchmark report
 ```
 
-The matrix uses the same age index on both engines to exercise buffered
-integer indexes. Run the repeated one-million-user ablations separately
-to avoid competing with the comparison for hardware resources.
+| Profile | Starting rows | Measured window | Rounds | Warmup |
+| --- | --- | --- | --- | --- |
+| Quick | 100,000 | 5 s | 1 | 2 s |
+| Standard | 1,000,000 | 15 s | 3 | 5 s |
+| Full | 10K, 100K, 500K, 1M | 60 s | 3 | 10 s |
+
+Four clients are used by default. Standard schedules 24 minutes of
+warmup and measured windows, plus fixture setup and maintenance. Full
+schedules 5 hours 36 minutes before setup and maintenance. `--plan`
+prints the schedule without starting Docker. Existing images are reused.
+If an image is missing, build the baseline with `hybriddb/scripts/build baseline`
+or the modified image with
+`HYBRIDDB_BUILD_IMAGE=hybriddb-modified:final-integrated hybriddb/scripts/build modified`.
+
+Use `--rows`, `--seconds`, `--clients`, `--rounds` and `--warmup` to
+override the profile. `--run-dir` selects a new experiment directory
+when changing the configuration. Rerun the same command to resume.
+The driver fingerprints images, datasets and harness files, skips
+completed validated trials, and preserves failed attempts alongside
+successful ones. Timing failures retry from a fresh template clone
+once by default. Set `--retries 0` to disable retries. On macOS the
+runner inhibits idle sleep. Keep the Mac plugged in and the lid open.
 
 ```sh
-HYBRIDDB_BENCH_SUITE=ablation hybriddb/scripts/benchmark-core 1000000
+./hybriddb/scripts/benchmark standard --experiment bloom
+./hybriddb/scripts/benchmark standard --experiment writers --clients 8
 ```
 
-The earlier scoped research release completed all 24 comparison trials and
-21 ablation trials. The [research report](docs/research-report.md#sustained-release-results)
-and [timing audit](docs/sustained-results.md) distinguish interrupted
-measurements from the screened results. At one million users, the single
-retained matched round measured 27,513 maintenance-inclusive TPS for
-PostgreSQL and 19,359 for HybridDB.
+Other experiments select `staging`, `buffered` or `adaptive`. The primary
+comparison uses durable staging, buffered indexes, adaptive writes
+and AUTO Bloom for HybridDB, with writer coordination OFF. Both engines
+use matching datasets, indexes, seeds, resource limits and durability
+settings. The `name` field is the synthetic, nonunique username/search
+label. Initial row contents and representative lookup results are compared
+by signature before accepting a trial.
 
-Each ablation changes one setting from the integrated configuration.
-Disabling adaptive writes retains asynchronous staging, and the
-batching control disables cross-transaction coalescing. The Bloom
-variants compare OFF, SINGLE, and DUAL against the AUTO reference.
-
-### Final integrated benchmark
-
-Run from the repository root after the final correctness validation.
-The default research configuration enables durable asynchronous staging,
-buffered secondary indexes, adaptive writes and AUTO Bloom filtering,
-with writer coordination OFF. Both engines use the same checksums,
-fsync, synchronous commit, full-page writes, indexes, 4 CPUs, 4 GiB
-container limit and seeds. The comparison includes twelve workloads.
-
-```sh
-hybriddb/scripts/build baseline
-HYBRIDDB_BUILD_IMAGE=hybriddb-modified:final-integrated hybriddb/scripts/build modified
-HYBRIDDB_MODIFIED_IMAGE=hybriddb-modified:final-integrated \
-  HYBRIDDB_BENCH_SECONDS=60 HYBRIDDB_BENCH_ROUNDS=3 HYBRIDDB_BENCH_CLIENTS=4 \
-  HYBRIDDB_WARMUP=10 caffeinate -is \
-  hybriddb/scripts/benchmark-core 10000 100000 500000 1000000
-```
-
-The 24 comparison cases require 5 hours 36 minutes of measured and
-warmup windows alone. Allow approximately 6–8 hours including loading,
-maintenance and container startup. Run the writer-mode comparisons
-sequentially afterward. Each covers singleton, 32-row and mixed
-read/update/insert workloads at one million initial records, with
-three trials for OFF, ON and AUTO.
-
-```sh
-for clients in 8 16; do
-  HYBRIDDB_MODIFIED_IMAGE=hybriddb-modified:final-integrated \
-    HYBRIDDB_BENCH_SUITE=writer HYBRIDDB_BENCH_CLIENTS="$clients" \
-    HYBRIDDB_BENCH_SECONDS=60 HYBRIDDB_BENCH_ROUNDS=3 HYBRIDDB_WARMUP=10 \
-    caffeinate -is hybriddb/scripts/benchmark-core 1000000 || break
-done
-```
-
-Each writer suite has 31 minutes 30 seconds of warmup and measured
-windows. Allow approximately 40–60 minutes per concurrency. On Linux,
-keep the host awake and omit `caffeinate -is`. The driver prints the
-unique `hybriddb/results/core-matrix.*` path and records each case's
-`hybriddb/results/{baseline,modified}-ROWS-TIMESTAMP.*/benchmark.log`.
-A completed matrix ends with `Benchmark matrix finished successfully`.
-Invalid timing, failed transactions, missing latency samples, or a
-failed server shutdown stop the driver and preserve the logs. Do not
-run the matrices simultaneously.
+Reports are written to `hybriddb/results/latest/` as Markdown,
+standalone HTML, JSON and CSV. Raw trial and server logs remain in the
+run directory. Storage is measured on the starting fixture. Measured
+workloads within each trial run in fixed order, with writes accumulating
+until final maintenance. CPU and memory describe the whole container.
+The [historical research evidence](docs/sustained-results.md) remains
+separate from results produced by the redesigned runner.
 
 ### One-million-user demonstration
 
