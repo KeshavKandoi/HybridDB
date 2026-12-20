@@ -1,67 +1,56 @@
 # HybridDB
 
-HybridDB is a PostgreSQL 17 research engine combining log-structured row storage with native PostgreSQL indexes and transaction processing. It explores durable staging, logical row identifiers and adaptive maintenance on a single node.
+HybridDB is a single-node database research project by **Keshav Kandoi**, built on PostgreSQL 17.12. It investigates how WAL-backed log-structured row storage, native PostgreSQL B-trees and adaptive policies interact under real SQL workloads.
 
-## Key engineering achievements
+[Implementation guide](IMPLEMENTATION.md) · [Benchmark report](hybriddb/results/latest/report.md) · [HTML report](hybriddb/results/latest/report.html) · [Quick start](hybriddb/README.md#build-and-run)
 
-- A WAL-managed LSM table access method with stable logical TIDs and MVCC visibility.
-- Native B-tree integration, including durable buffered maintenance for eligible nonunique integer indexes.
-- Generation-aware append-run lookup and native exact and lossy bitmap scans with run-oriented, pinned-buffer retrieval.
-- Shared adaptive Bloom coverage and an optional concurrent writer coordinator.
-- Crash recovery, physical backup and point-in-time recovery fixtures.
+## Project ownership and upstream attribution
+
+HybridDB is independently developed by Keshav Kandoi on top of PostgreSQL. This repository preserves PostgreSQL source, history, copyright notices and contributor attribution. Upstream contributors and historical commits appear in GitHub history because the project builds on that inherited repository. PostgreSQL's work is distinct from the HybridDB changes described below.
+
+## What I built
+
+- A custom [LSM table access method](src/backend/access/lsm/lsmam.c) with stable logical TIDs and PostgreSQL MVCC.
+- [WAL-managed staging and writer coordination](src/backend/access/lsm/lsm_stage.c), [MemTables](src/backend/access/lsm/lsm_memtable.c) and [asynchronous run materialization](src/backend/access/lsm/lsm_run.c).
+- [Adaptive Bloom coverage](src/backend/access/lsm/lsm_bloom_scan.c), [native B-tree integration](src/backend/access/nbtree/nbtree.c) and [buffered secondary-index scans](src/backend/access/nbtree/nbtsearch.c).
+- A [generation-aware append-run directory](src/backend/access/lsm/lsm_directory.c), [bitmap retrieval and online compaction](src/backend/access/lsm/lsmam.c), and [transactional storage ownership](src/backend/catalog/storage.c).
+- [Recovery and PITR tests](hybriddb/scripts/test-rewrite-pitr) and an [automated benchmark framework](hybriddb/benchmarks/matrix.py).
+
+## Engineering highlights
+
+The committed delta from the pinned PostgreSQL 17.12 ancestor contains **109 added files**, **56 modified files**, **23,100 inserted lines** and **126 deleted lines**. The eight LSM C files and seven LSM access headers contain **7,055 added lines**. Git records **142 post-baseline commits** under Keshav Kandoi's author identity. These counts are scoped and reproducible in the [implementation guide](IMPLEMENTATION.md#repository-delta).
 
 ## Architecture
 
 ```mermaid
 flowchart LR
-    SQL[PostgreSQL SQL and MVCC] --> Index[Native B-tree]
-    SQL --> Stage[WAL-managed staging]
-    Index --> Bloom[Optional Bloom coverage]
+    SQL[SQL executor and MVCC] --> AM[LSM table access method]
+    SQL --> BT[Native B-tree]
+    BT --> Bloom[Optional Bloom coverage]
     Bloom --> TID[Logical TID resolution]
     TID --> Dir[Generation and append-run directory]
     Dir --> Runs[Sorted LSM runs]
+    AM --> Stage[WAL-backed staging]
     Stage --> Runs
-    Runs --> Compact[Capped transactional compaction]
     WAL[PostgreSQL WAL] --> Stage
-    WAL --> Index
+    Runs --> Compact[Capped transactional compaction]
 ```
 
-## LSM storage engine
+## Original implementation and source code navigation
 
-The `lsm` table access method stores row versions in WAL-managed staging and sorted runs. Logical TIDs connect index entries to versions across transactional file replacement. The append-run directory and bitmap retrieval path reduce repeated run discovery for eligible reads.
+Start with the [implementation guide](IMPLEMENTATION.md#reading-order). The main storage code lives in [`src/backend/access/lsm/`](src/backend/access/lsm/), while the [access headers](src/include/access/), [HybridDB scripts and fixtures](hybriddb/scripts/), [benchmark framework](hybriddb/benchmarks/) and [research documentation](hybriddb/docs/) cover integration and evaluation. PostgreSQL core modifications include its B-tree, executor, transaction and storage lifecycle code.
 
-## B-tree indexing
+## Storage engine internals
 
-Primary and unique indexes use synchronous native B-tree insertion. Eligible single-column nonunique `int4` and `int8` indexes support durable pending entries and ordered merged scans. Unsupported pending scan shapes drain entries before using the native path. [Indexing details](hybriddb/results/native-indexing.md).
+The LSM table AM stores row versions in WAL-managed staging and sorted runs. The directory maps logical key ranges to run metadata. Background compaction copies under a writer-compatible lock and reconciles bounded changes before transactional publication. The background scheduler retains a 4,096-block cap.
 
-## Adaptive Bloom filters
+## Read and write execution flow
 
-Shared per-index filters support OFF, SINGLE, DUAL and AUTO modes for eligible equality lookups. Coverage validation falls back to exact lookup when a negative result cannot be established safely. [Bloom design](hybriddb/docs/bloom-filters.md).
+A B-tree supplies logical TIDs that the table AM resolves through the directory and runs before applying MVCC visibility. Native exact and lossy bitmap scans group matching TIDs by run and use validated pinned-buffer views. Writes enter the existing serialized publication path or the optional writer coordinator. Primary and unique indexes remain synchronous. Eligible nonunique integer secondary indexes can use durable buffered maintenance.
 
-## Concurrent writes
+## Performance benchmarks
 
-An optional writer coordinator groups concurrent inserts for ordered WAL publication. `lsm.writer_lanes` supports OFF, ON and AUTO. OFF is the default, and AUTO is opt-in. Earlier matched internal tests found higher bulk throughput with coordination alongside mixed-workload regressions. These are comparisons between HybridDB configurations. [Measurements](hybriddb/DEVELOPMENT.md#adaptive-writer-coordination).
-
-## WAL durability and crash recovery
-
-Staged rows and index changes use PostgreSQL WAL and transaction visibility. The integrated validation covered rollback, savepoints, crash recovery, physical backup and PITR. [Validation record](hybriddb/DEVELOPMENT.md#final-integrated-release-validation).
-
-## One-million-record demonstration
-
-The terminal demonstration loads one million users, exercises primary and email indexes, performs writes and concurrent reads, then checks a full-row indexed signature after immediate shutdown and recovery.
-
-```sh
-hybriddb/scripts/build modified
-./hybriddb/scripts/demo-million
-```
-
-## Performance highlights
-
-In a previous three-pair internal experiment at 16 clients, coordinated 32-row inserts improved median paired throughput by 67.77% over the original HybridDB path. AUTO improved it by 34.86%. Those results describe HybridDB configurations under the tested workload. [Experiment record](hybriddb/DEVELOPMENT.md#adaptive-writer-coordination).
-
-## PostgreSQL benchmark comparison
-
-The latest standard comparison used one million starting users, four clients, three matched rounds, five-second warmups and 15-second measured windows. All six trials and 72 measured windows completed with zero failed transactions. Both engines used the benchmark's matching durability and resource settings.
+The latest standard comparison started each trial with one million users, used four clients and measured three matched rounds with 15-second windows. Six trials and 72 measured windows completed with zero failed transactions. Both engines used matching resource and durability settings.
 
 | Metric | PostgreSQL | HybridDB |
 | --- | ---: | ---: |
@@ -70,13 +59,24 @@ The latest standard comparison used one million starting users, four clients, th
 | 32-row registration TPS | 4,145.8 | 1,372.6 |
 | Primary-key range TPS | 37,527.4 | 22,719.6 |
 
-Median paired throughput changes were −67.7% for username lookup, −66.9% for 32-row registration and −40.5% for primary-key ranges. Primary-key and username misses varied in direction across rounds. Median TPS ratios and median paired changes are distinct calculations.
+Median paired changes were −67.7%, −66.9% and −40.5% for those three workloads. Primary-key and username misses varied in direction across rounds. The [full report](hybriddb/results/latest/report.md), [HTML charts](hybriddb/results/latest/report.html), [CSV](hybriddb/results/latest/results.csv) and [JSON](hybriddb/results/latest/results.json) contain the measured results. Earlier HybridDB-only writer-coordination improvements are documented separately in [DEVELOPMENT.md](hybriddb/DEVELOPMENT.md#adaptive-writer-coordination).
 
-[Full benchmark report](hybriddb/results/latest/report.md) · [Standalone HTML report](hybriddb/results/latest/report.html) · [CSV](hybriddb/results/latest/results.csv) · [JSON](hybriddb/results/latest/results.json) · [Historical timing audit](hybriddb/docs/sustained-results.md)
+## One-million-record demonstration
+
+```sh
+hybriddb/scripts/build modified
+./hybriddb/scripts/demo-million
+```
+
+The terminal demo loads users, exercises indexed reads and writes, runs concurrent transactions, and verifies an indexed full-row signature after immediate shutdown and recovery.
+
+## Durability and crash recovery
+
+PostgreSQL WAL and transaction visibility protect staged rows and indexes. The integrated validation covers concurrent CRUD, savepoints, recovery, physical backup and PITR. The one-million-row fixture updates every row and verifies its indexed signature after restart. [Validation record](hybriddb/DEVELOPMENT.md#final-integrated-release-validation).
 
 ## Installation and quick start
 
-On ARM64 with Docker and Python 3, build the pinned PostgreSQL baseline and HybridDB images from the repository root.
+On ARM64 with Docker and Python 3, run from the repository root.
 
 ```sh
 hybriddb/scripts/build baseline
@@ -84,27 +84,25 @@ HYBRIDDB_BUILD_IMAGE=hybriddb-modified:final-integrated hybriddb/scripts/build m
 ./hybriddb/scripts/benchmark quick
 ```
 
-[Installation and configuration guide](hybriddb/README.md).
+See the [installation and configuration guide](hybriddb/README.md#build-and-run).
 
 ## Testing and reproducibility
 
-The integrated assertion build passed 24 HybridDB fixtures, 229 PostgreSQL SQL regression tests, 131 isolation tests and 632 recovery TAP assertions. The million-row fixture updated all rows and recovered its indexed signature. [Validation details](hybriddb/DEVELOPMENT.md#final-integrated-release-validation).
+The integrated assertion build passed 24 HybridDB fixtures, 229 PostgreSQL SQL regression tests, 131 isolation tests and 632 recovery TAP assertions. Commands, dataset configuration and resume behavior are in the [benchmark guide](hybriddb/README.md#benchmarks).
 
 ```sh
 ./hybriddb/scripts/benchmark standard
 ./hybriddb/scripts/benchmark report
 ```
 
-The [benchmark guide](hybriddb/README.md#benchmarks) describes full runs, component experiments and resuming interrupted trials.
+## Known limitations
 
-## Current limitations
+HybridDB is a research prototype. LSM index-only scans, Serializable isolation, standby reads, external TOAST and cross-partition row moves remain unsupported. Physical locator reuse remains disabled. Writer coordination AUTO is opt-in. [Detailed limitations](hybriddb/README.md#limitations-and-research).
 
-HybridDB is a research prototype. Index-only scans, Serializable isolation, standby reads, external TOAST and cross-partition row moves remain unsupported for LSM tables. Background compaction retains a 4,096-block scheduling cap, and physical locator reuse remains disabled. [Detailed limitations](hybriddb/README.md#limitations-and-research).
+## Roadmap
 
-## Future roadmap
+Future research includes index-only visibility, resumable large-relation compaction and independently published physical runs. [Architecture review](hybriddb/docs/architecture-review.md).
 
-Research opportunities include index-only visibility, resumable large-relation compaction and independently published physical runs. [Architecture review](hybriddb/docs/architecture-review.md).
+## License and acknowledgements
 
-## License
-
-HybridDB builds on PostgreSQL and is distributed under the [PostgreSQL License](COPYRIGHT). PostgreSQL copyright notices and attribution remain in the source distribution.
+HybridDB is distributed under the [PostgreSQL License](COPYRIGHT). PostgreSQL source, contributor notices and upstream history remain part of this repository.
