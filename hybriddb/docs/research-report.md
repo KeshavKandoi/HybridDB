@@ -153,7 +153,7 @@ matrix from the repository root.
 hybriddb/scripts/build baseline
 hybriddb/scripts/build modified
 HYBRIDDB_BENCH_SECONDS=60 HYBRIDDB_BENCH_ROUNDS=3 HYBRIDDB_WARMUP=10 \
-  hybriddb/scripts/benchmark-core 10000 100000 500000 1000000
+  hybriddb/benchmarks/archive/benchmark-core 10000 100000 500000 1000000
 ```
 
 Run the integrated million-record recovery fixture on the optimized
@@ -534,7 +534,7 @@ in each pair. These are foreground results with background workers
 running. They do not establish a universal benefit or a new
 maintenance-inclusive comparison with PostgreSQL.
 
-The [final benchmark commands](../README.md#final-integrated-benchmark)
+The [final benchmark commands](../README.md#benchmarks)
 prepare a three-trial 60-second cross-engine comparison at four scales
 and separate writer-mode comparisons. Earlier sustained results above
 remain historical evidence for their earlier kernel. The final matrix
@@ -576,3 +576,24 @@ and memory, table/index bytes and maintenance-inclusive throughput.
 Fixed-duration writes produce unequal numbers of rows, so total storage
 and maintenance costs must be interpreted alongside successful
 transactions and row counts.
+
+### Unified runner million-row standard result
+
+On December 20, 2026, the unified runner completed three matched
+one-million-row rounds with four clients, 15-second measurement
+windows and five-second warmup. All 72 measured windows passed and
+the initial dataset and representative query signatures matched.
+Writer coordination remained OFF. Median maintenance-inclusive TPS
+was 29,098 for PostgreSQL and 21,945 for HybridDB. Median end-of-trial
+maintenance took 1.811 and 7.245 seconds respectively. The tables
+started at about 122.1 and 199.8 MiB, with about 116 MiB of indexes
+for each. Sustained 60-second results discussed above use a separate
+harness and should be interpreted separately.
+
+The largest median paired HybridDB throughput gaps were existing
+username search (-67.7%), bulk registration (-66.9%) and primary-key
+range retrieval (-40.5%). Primary-key and username misses were within
+1% by median paired change and mixed in direction across rounds.
+The [benchmark guide](../README.md#benchmarks) documents reproduction.
+Detailed local outputs are under `results/latest/` and the underlying
+attempts remain under `results/standard-comparison/`.
