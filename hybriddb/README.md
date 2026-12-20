@@ -168,3 +168,5 @@ remain unsupported for LSM tables.
 HybridDB builds on the PostgreSQL Global Development Group's work
 and uses the [PostgreSQL License](../COPYRIGHT). The upstream
 [README](../README.md) and copyright notices are retained.
+
+See the [archived V1 benchmark](docs/benchmarks/v1/report.md) and the [next-release notes](../RELEASE_NOTES.md) for the staged-write publication experiment.

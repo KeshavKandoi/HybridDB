@@ -2,7 +2,7 @@
 
 HybridDB is a single-node database research project by **Keshav Kandoi**, built on PostgreSQL 17.12. It investigates how WAL-backed log-structured row storage, native PostgreSQL B-trees and adaptive policies interact under real SQL workloads.
 
-[Implementation guide](IMPLEMENTATION.md) · [Benchmark report](hybriddb/results/latest/report.md) · [HTML report](hybriddb/results/latest/report.html) · [Quick start](hybriddb/README.md#build-and-run)
+[Implementation guide](IMPLEMENTATION.md) · [Benchmark report](hybriddb/docs/benchmarks/v1/report.md) · [HTML report](hybriddb/docs/benchmarks/v1/report.html) · [Quick start](hybriddb/README.md#build-and-run)
 
 ## Project ownership and upstream attribution
 
@@ -50,7 +50,7 @@ A B-tree supplies logical TIDs that the table AM resolves through the directory 
 
 ## Performance benchmarks
 
-The latest standard comparison started each trial with one million users, used four clients and measured three matched rounds with 15-second windows. Six trials and 72 measured windows completed with zero failed transactions. Both engines used matching resource and durability settings.
+The published V1 standard comparison started each trial with one million users, used four clients and measured three matched rounds with 15-second windows. Six trials and 72 measured windows completed with zero failed transactions. Both engines used matching resource and durability settings.
 
 | Metric | PostgreSQL | HybridDB |
 | --- | ---: | ---: |
@@ -59,7 +59,9 @@ The latest standard comparison started each trial with one million users, used f
 | 32-row registration TPS | 4,145.8 | 1,372.6 |
 | Primary-key range TPS | 37,527.4 | 22,719.6 |
 
-Median paired changes were −67.7%, −66.9% and −40.5% for those three workloads. Primary-key and username misses varied in direction across rounds. The [full report](hybriddb/results/latest/report.md), [HTML charts](hybriddb/results/latest/report.html), [CSV](hybriddb/results/latest/results.csv) and [JSON](hybriddb/results/latest/results.json) contain the measured results. Earlier HybridDB-only writer-coordination improvements are documented separately in [DEVELOPMENT.md](hybriddb/DEVELOPMENT.md#adaptive-writer-coordination).
+Median paired changes were −67.7%, −66.9% and −40.5% for those three workloads. Primary-key and username misses varied in direction across rounds. The [full report](hybriddb/docs/benchmarks/v1/report.md), [HTML charts](hybriddb/docs/benchmarks/v1/report.html), [CSV](hybriddb/docs/benchmarks/v1/results.csv) and [JSON](hybriddb/docs/benchmarks/v1/results.json) contain the measured results. Earlier HybridDB-only writer-coordination improvements are documented separately in [DEVELOPMENT.md](hybriddb/DEVELOPMENT.md#adaptive-writer-coordination).
+
+See the [next-release notes](RELEASE_NOTES.md) for the staged-write publication experiment.
 
 ## One-million-record demonstration
 

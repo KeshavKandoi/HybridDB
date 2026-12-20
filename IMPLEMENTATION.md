@@ -61,6 +61,8 @@ flowchart LR
 2. Follow [lsm_stage.c](src/backend/access/lsm/lsm_stage.c), [lsm_memtable.c](src/backend/access/lsm/lsm_memtable.c) and [lsm_run.c](src/backend/access/lsm/lsm_run.c) for publication and durable storage.
 3. Read [lsm_directory.c](src/backend/access/lsm/lsm_directory.c), [lsm_block.c](src/backend/access/lsm/lsm_block.c) and the bitmap path in `lsmam.c` for indexed reads.
 4. Review [nbtree.c](src/backend/access/nbtree/nbtree.c), [nbtsearch.c](src/backend/access/nbtree/nbtsearch.c) and [lsm_bloom_scan.c](src/backend/access/lsm/lsm_bloom_scan.c) for index maintenance and filter coverage.
-5. Use [HybridDB tests](hybriddb/scripts/), the [research report](hybriddb/docs/research-report.md) and the [benchmark report](hybriddb/results/latest/report.md) for validation and measured results.
+5. Use [HybridDB tests](hybriddb/scripts/), the [research report](hybriddb/docs/research-report.md) and the [benchmark report](hybriddb/docs/benchmarks/v1/report.md) for validation and measured results.
 
 The background compactor has a 4,096-block scheduling cap. Resumable compaction, independent physical publication and index-only scans remain future work. See [limitations](hybriddb/README.md#limitations-and-research) for the supported scope.
+
+The [next-release notes](RELEASE_NOTES.md) record the staged-write publication experiment and its validation.
