@@ -113,7 +113,7 @@ Completed trials passed timing, transaction accounting and fixture checks. Paire
 
 ```json
 {
-  "run": "/Users/keshavkandoi/HybridDB/hybriddb/results/standard-comparison",
+  "run": "hybriddb/results/standard-comparison",
   "config": {
     "profile": "standard",
     "experiment": null,

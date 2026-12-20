@@ -170,7 +170,7 @@ def report(run):
         for record in records:
             page.append("<tr>" + "".join(f"<td>{html.escape(str(c))}</td>" for c in record) + "</tr>")
         page.append("</tbody></table></section>")
-    diagnostics = json.dumps(dict(run=str(run), config=cfg, incomplete_attempts=invalid), indent=2)
+    diagnostics = json.dumps(dict(run=os.path.relpath(run, PROJECT.parent), config=cfg, incomplete_attempts=invalid), indent=2)
     md.extend(["## Environment and attempt provenance", "", "```json", diagnostics, "```"])
     page.append(f"<section><h2>Environment and attempt provenance</h2><pre>{html.escape(diagnostics)}</pre></section></body></html>")
     (latest / "report.md").write_text("\n".join(md) + "\n")
