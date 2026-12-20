@@ -2165,7 +2165,7 @@ Release checklist:
 - [x] Full correctness, concurrency, physical backup, PITR and recovery validation.
 - [x] One-million-user update fixture and optimized interactive demo with recovery signatures.
 - [x] Final benchmark timing, transaction and shutdown smoke validation.
-- [x] Final comparison commands, expected runtime and output locations in the [guide](README.md#final-integrated-benchmark).
+- [x] Final comparison commands, expected runtime and output locations in the [guide](README.md#benchmarks).
 - [ ] Sustained final four-scale comparison and optional writer-mode trials, intentionally left for the terminal run requested by the maintainer.
 
 Index-only scans, resumable compaction and independent physical
@@ -2174,3 +2174,59 @@ cap and disabled physical locator reuse remain in effect. Build, test,
 demo and audit logs are under `results/final-integrated/`. No sustained
 matrix has been started for this final kernel. The older sustained
 comparison and ablation tables remain labeled as historical evidence.
+
+## Unified benchmark runner
+
+The benchmark command now provides quick, standard, full and report
+profiles. The retired comparison and component drivers are preserved
+under `benchmarks/archive/`. Original research logs, the previous
+interrupted matrix and its resume evidence remain intact. Positional
+engine and workload arguments still dispatch to the legacy driver for
+historical reproductions.
+
+The runner uses existing image IDs, one disposable container per
+engine, and a checksummed fixture per configuration and scale.
+Each trial starts from a fresh FILE_COPY clone and alternates engine
+order by round. Initial row and representative query signatures must
+match. Timing failures retry from a fresh clone with the original
+thresholds. Other failures stop the run and preserve the attempt log.
+Validated cases have atomic completion markers keyed by scale, round
+and variant. Image, dataset and harness fingerprints gate resume.
+
+Exact latency percentiles use an integer-microsecond frequency table
+instead of sorting every transaction. PostgreSQL SQL workload logging
+and transaction reconciliation remain enabled. The four output formats
+are under `results/latest/`. Raw attempts, template setup logs and
+server logs are kept in the corresponding run directory.
+
+The 100K quick screen completed 24 measured windows in about 3 minutes.
+The one-million-row standard comparison completed six trials and 72
+measured windows with zero failed transactions and no rejected windows.
+The first PostgreSQL case was followed by an intentional SIGTERM. The
+same command resumed at the second case and preserved the original
+case JSON checksum and sole attempt log. The reported driver times
+were 4.3 minutes before interruption and 21.3 minutes after restart,
+excluding restart handoff and report generation. Setup logs show three
+CSV loads, including the PostgreSQL reload after the interruption.
+With no interruption this schedule needs two loads. The prior
+per-case initialization needed six. The standard preset schedules
+24 minutes of warmup and measurement for one scale, compared with
+84 minutes at the earlier 60-second/10-second settings. This is a
+60-minute reduction in scheduled windows. No identical-duration
+legacy comparison was run to isolate runner-only wall-time savings.
+
+Median maintenance-inclusive TPS was 29,098.37 for PostgreSQL and
+21,944.69 for HybridDB. The largest throughput gaps were existing
+username search (-67.70% median paired), 32-row registration (-66.89%)
+and primary-key range scan (-40.52%). Bulk registration had median
+P99 of 2.329/5.289 ms and 16,053/25,001 WAL bytes per transaction
+for PostgreSQL/HybridDB. Primary-key and username misses had small
+positive median paired differences with both signs across the trials.
+These windows measure end-to-end workload costs. They do not attribute
+CPU time to individual kernel functions.
+
+The reports are under `results/latest/` and the raw logs are under
+`results/standard-comparison/` and `results/quick-comparison/`.
+The full profile and component schedules were dry-run checked. The
+full comparison and component suites were not run. Existing kernel
+sources and image builds were reused.

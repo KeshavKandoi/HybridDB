@@ -72,16 +72,14 @@ detailed benchmarks](hybriddb/docs/sustained-results.md) identify
 sleep-affected trials and explain the reduced sample sizes.
 
 ```sh
-hybriddb/scripts/build baseline
-hybriddb/scripts/build modified
-HYBRIDDB_MODIFIED_IMAGE=hybriddb-modified:local caffeinate -is \
-  hybriddb/scripts/benchmark-core 10000 100000 500000 1000000
+./hybriddb/scripts/benchmark quick
+./hybriddb/scripts/benchmark standard
+./hybriddb/scripts/benchmark full
+./hybriddb/scripts/benchmark report
 ```
 
-The command uses macOS sleep inhibition. On Linux, use the local
-equivalent or keep the host awake. See the [research report](hybriddb/docs/research-report.md)
-for workload definitions and historical results. The [final benchmark commands](hybriddb/README.md#final-integrated-benchmark)
-include the optional writer-mode comparison and expected runtime.
+See the [benchmark guide](hybriddb/README.md#benchmarks) for setup,
+expected runtimes, component experiments and resume instructions.
 
 ## Correctness and limitations
 
